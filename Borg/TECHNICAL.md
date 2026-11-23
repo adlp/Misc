@@ -2032,6 +2032,64 @@ redémarrage. Jamais à chaque requête ; erreur SQLite ignorée (pur cache).
 balayage plus grand que la borne, le vidage complet jetait aussi les préfixes chauds, recalculés aussitôt. Coût
 amorti O(1) par insertion ; aucune incidence sur la vérification (une entrée n'est mémorisée qu'après validation).
 
+### `TreeFind` et `Search` : déchiffrer moins (1.0.223, story 128)
+
+Sur une base chiffrée de 791 000 chemins par snapshot (audit 2026-11-19), `TreeFind` depuis la racine gardait tous les chemins
+décodés en mémoire (RSS 1,1 Go) et `Search` décodait chaque chemin deux fois (deux snapshots, mémo de 262 144 entrées). Sans
+changement de sécurité ni de format :
+
+- **`DbCodec.decode_split(stored)` -> `(parent logique | None, nom)`.** Seul le DERNIER segment est déchiffré à chaque appel
+  (`PathCodec.decode_segment(prev, part)` : alphabet et forme canonique, longueur, tag HMAC). C'est la SEULE copie de la vérification
+  d'un segment : `PathCodec.decode`, `DbCodec.decode_path_verified` et `decode_split` l'appellent toutes les trois (avant : trois
+  copies). Le dossier parent est servi par `_dir`, qui le déchiffre et le VÉRIFIE segment par segment (racine -> dossier) une fois par
+  chaîne stockée distincte : mémo `_dir_memo` borné en ENTRÉES (`_DIR_MEMO_MAX` = 16 384 dossiers, moitié la plus ancienne retirée par
+  `_memo_evict`), ~1,3 Ko l'un sur la base mesurée (~20 Mo), mais la clé est la chaîne STOCKÉE (19 caractères par segment, soit ~9,5 fois
+  la longueur logique d'un segment d'un octet) : jusqu'à ~43 Ko l'un pour un chemin proche de `PATH_MAX` en segments d'un octet, soit
+  ~700 Mo au pire pour 16 384 entrées (pas une régression : `_memo` garde déjà 262 144 chemins complets). Dernier dossier servi
+  (`_last`, un tuple affecté d'un coup). Les mémos du codec (`_memo`, `_seg_memo`, `_dir_memo`) ne sont pas faits pour être alimentés par
+  plusieurs fils à la fois (le codec est partagé par `_CODEC_CACHE`). Itératif, sans récursion : un chemin de 2 000 segments d'un octet
+  existe sous `PATH_MAX` (3 999 octets), et les contrôles en testent un de 2 500.
+- **Preuve d'équivalence d'intégrité.** Un chemin `s1/…/sn` est valide ssi `tag_i = HMAC(k_path, tag_(i-1), s_i)[:12]` pour tout i
+  (`tag_0` = 12 octets nuls) et chaque segment est en base64 strict canonique. `decode_split` contrôle `tag_n` avec le `tag_(n-1)`
+  VÉRIFIÉ du dossier ; la clé du mémo est la chaîne stockée exacte du dossier : une chaîne altérée est une autre clé, donc
+  revérifiée, et un dossier invalide n'est jamais mémorisé. Chaque chemin lu garde donc la vérification de TOUS ses segments,
+  mêmes `DbCodecError`, mêmes messages, même premier segment fautif POUR UN CHEMIN. Avec plusieurs lignes altérées, le premier défaut
+  rencontré peut différer de 1.0.220 : `TreeFind` lit les supprimés (`diff_index`) avant le snapshot (c'est ce qui permet le flux),
+  1.0.220 lisait le snapshot d'abord (message différent seulement si deux lignes sont altérées de natures différentes ; `Search`
+  garde l'ordre diff_index puis snapshot). Ce n'est PAS la variante « tag du segment précédent lu tel
+  quel, sans vérifier le dossier » (-18 % mesuré par l'audit), qui laisserait passer une altération du corps d'un dossier ; la
+  vérification limitée aux noms retenus reste un choix de sécurité non pris. Le décodage UTF-8 `surrogateescape` coupé aux `/`
+  (octet ASCII, point de resynchronisation) donne le même texte que le décodage du chemin entier.
+- **`TreeFind`** : lignes en flux (plus de liste), motif compilé une fois (`re.compile(fnmatch.translate(...)).match` = `fnmatchcase`).
+  Les supprimés (`diff_index`) sont lus d'abord, seuls ceux dont le NOM correspond sont gardés dans `gone` (chemin stocké -> LISTE
+  d'entrées : une date `archive_new_date` NULL, écrite par DiffBkp sans date de l'archive suivante, fait que `NOT EXISTS` garde
+  plusieurs événements « derniers » pour un même chemin, que 1.0.220 listait chacun) ; le flux du snapshot en retire tout chemin
+  présent, comparé sur la valeur STOCKÉE (plus de décodage pour la présence, aucun ensemble de 791 000 chaînes). Même résultat,
+  trié par `full_path`. La garde `path == préfixe`, jamais vraie (`_psel_under` ne rend que des descendants stricts), est retirée.
+- **`Search` (base chiffrée)** : la requête des snapshots reprend la jointure de la vue `archive_snapshot_v`, dont le texte est
+  PARTAGÉ (`_ARCHIVE_SNAPSHOT_V_FROM`, utilisé par `_ARCHIVE_SNAPSHOT_V_SQL` et par Search : une seule copie, même plan, vérifié par
+  EXPLAIN dans un contrôle) avec `sf.id` en plus. Une version
+  de fichier (id) déjà dans une autre archive est déchiffrée et filtrée UNE fois : non retenue = son id dans un `set` (~55 Mo
+  pour 791 000), retenue = son chemin. Le mode clair garde la requête sur la vue. Un chemin qui change d'archive en archive (2 ids)
+  est décodé une fois par id.
+- **`_b64d`** : la forme canonique se vérifie par les bits de bourrage du dernier caractère (nuls ; 4 bits si longueur = 2 mod 4,
+  2 bits si = 3, aucun si = 0) au lieu de ré-encoder tout le texte (~un quart du coût de `_b64d` ; mesuré en revue : `PathCodec.decode` 65,6 -> 52,3 µs par chemin) :
+  même verdict (testé : exhaustif jusqu'à 3 caractères, 20 000 chaînes aléatoires dans le contrôle, ~700 000 au total en revue).
+
+Contrôles (CodecSelfTest, tous nommés « … (story 128) ») : sorties de `TreeFind` et `Search` == implémentations de RÉFÉRENCE écrites dans
+le contrôle (les algorithmes de 1.0.220 : liste décodée complète, une ligne décodée par ligne), en clair et chiffré, avec supprimés dont
+date NULL, zombie (présent au dernier snapshot, dernier événement « removed »), noms non UTF-8 et lien physique ; deux nicks sur une même
+`diff.db` ; bornes de déchiffrements de `Search` et `TreeFind` mesurées mémos vidés et minuscules (une version déchiffrée une fois, pas une
+fois par ligne) et compte exact sur un arbre connu ; `decode_split` == `PathCodec.decode` == `decode_path_verified` == la boucle de 1.0.220
+recopiée en ligne, oracle indépendant de `decode_segment` (valides, altérés, exhaustif, octets UTF-8 coupés) ; segment valide greffé sous un autre dossier, mémo chaud, deux altérations, échec répété, avec le MESSAGE attendu
+fixé dans le contrôle ; 13 natures d'altération de base avec message attendu fixé ; `_b64d` == ré-encodage ; jointure de Search == vue.
+
+Mesures sur la copie de la base de production (même commande, sortie identique octet pour octet à 1.0.220) : `TreeFind -m hosts`
+depuis la racine, mémoire max 1 128 -> 232 Mo (le processus nu pèse ~201 Mo : reste ~31 Mo), temps CPU 19-25 s -> 15-17 s
+(machine chargée : 41 s -> 24 s) ; `Search hosts -j` CPU 80 s -> 21-24 s (durée 86 -> 25-28 s). Reste : le parcours SQL des
+snapshots (~13 s pour 1,58 M lignes de `Search`, sous-requête `NOT EXISTS` par ligne) et le déchiffrement d'un nom par chemin
+(~12 µs). Décodage en parallèle (plusieurs processus) : non fait, non nécessaire pour les critères ; à mesurer à part.
+
 ### Abonnements push : réalignement des hosts (borgHelperWWW 1.27.4 / UI 1.17.2)
 
 Remplace le gel strict d'AD-4 (`scope_nicks` recalculé seulement au réabonnement). `_push_realign_entry(raw, nicks)`
@@ -2174,7 +2232,7 @@ erreur (`executescript` valide sinon chaque instruction séparément). Utilisé 
 **Contrat (choix utilisateur).** Sur base chiffrée, `_treehist_listing` ne décode — donc ne vérifie — que le
 répertoire listé (son entrée propre, requête `path=?` sur la valeur stockée) et ses **enfants directs**. Un segment
 altéré plus profond n'est détecté qu'en descendant jusqu'à ce qu'il devienne enfant direct, ou par
-`TreeFind`/`Search`/`DuIdx`… (inchangés : décodage complet via `decode_path`). Le répertoire listé et ses enfants
+`TreeFind`/`Search`/`DuIdx`… (décodage complet vérifié ; depuis 1.0.223 `TreeFind`/`Search` par `decode_split`, même vérification, voir plus haut). Le répertoire listé et ses enfants
 restent vérifiés à chaque affichage (préfixe décodé par le mémo par segment, puis un segment par enfant).
 
 **Mécanique.** AD-3 ne chiffre pas le séparateur `/` et l'alphabet stocké est ASCII (`A-Za-z0-9.-` + `/`) :

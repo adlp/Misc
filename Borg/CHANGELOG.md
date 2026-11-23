@@ -1,5 +1,34 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.223 — TreeFind et Search déchiffrent moins (flux, nom seul, une fois par version) — 2026-11-24
+
+Story 128 (audit 2026-11-19, P4/P5). Sur une base chiffrée de 791 000 chemins par snapshot, `TreeFind` depuis la racine prenait
+20-40 s et 1,1 Go de mémoire, `Search` 48-86 s. Aucun changement de sécurité ni de format ; sorties identiques à 1.0.220 (texte, `-j`, ordre).
+
+- **`TreeFind` en flux.** Plus de liste de tous les chemins décodés : mémoire max 1 128 -> 232 Mo (dont ~201 Mo du processus nu).
+  Seul le dernier segment de chaque chemin est déchiffré (`DbCodec.decode_split`) ; le dossier parent est vérifié une fois (mémo de
+  16 384 dossiers au plus) : chaque segment de chaque chemin lu reste vérifié, mêmes erreurs. Les supprimés sont comparés au
+  snapshot sur les chemins stockés, sans décodage.
+- **`Search` (base chiffrée) : une version de fichier = un déchiffrement.** Les deux snapshots portent les mêmes versions (même
+  `snapshot_file.id`) : décodées et filtrées une fois (avant : deux, le mémo de 262 144 entrées étant trop petit). Même plan SQL.
+- **`_b64d`** : forme canonique par les bits de bourrage au lieu d'un ré-encodage, même verdict.
+- **Une seule copie de la vérification d'un segment** (`PathCodec.decode_segment`, appelée par `decode`, `decode_path_verified` et
+  `decode_split`) ; texte de la jointure de la vue partagé (`_ARCHIVE_SNAPSHOT_V_FROM`) avec la requête de Search chiffré.
+- **TreeFind, plusieurs lignes altérées** : les supprimés étant lus avant le snapshot, le premier défaut signalé peut différer de 1.0.220
+  quand deux lignes sont altérées de natures différentes (une seule ligne altérée : même message). Un supprimé à date NULL est listé
+  autant de fois qu'en 1.0.220.
+- Contrôles CodecSelfTest « … (story 128) » : références de 1.0.220 dans le code, messages d'erreur attendus fixés, greffes de segments.
+- Contrôle « borghelper_version : alternance … » (story 129), sous-cas « verrou d'écriture tenu : ancienne » : la durée est mesurée
+  avant l'arrêt du processus qui tient le verrou et comparée à `_READER_WRITE_WAIT` (2 s) au lieu de 1 s. Il a échoué sous Python 3.10
+  avec une machine en forte pression mémoire (1,1-1,5 s, sans aucune attente du code : base non marquée, aucune erreur).
+- Contrôle « fantôme : par tranches … » : après 3 tranches sans avancée, le budget de tranche est doublé (60 s au plus). Sur la même
+  machine en swap, 40 tranches de 6 s n'avaient fait aucune paire (0/3) : aucune unité de diff ne tenait dans le budget.
+- Contrôles A91 et A94 (arbre d'un borg arrêté) : budget de l'Index porté de 6 à 12 s (bornes décalées d'autant). Sous swap, le faux
+  borg n'avait pas fini de lancer son enfant Python à l'échéance : l'enfant mourait avant d'écrire son PID, le contrôle ne voyait
+  aucun arbre.
+- Mesures (copie de la base de production) : `TreeFind` racine CPU 19-25 s -> 15-17 s, mémoire 1 128 -> 232 Mo ; `Search -j` CPU 80 s
+  -> 21-24 s. Détail et preuve d'intégrité : TECHNICAL.md « `TreeFind` et `Search` : déchiffrer moins ».
+
 ## borgHelperWWW 1.36.3 — Cache de réponses : -wal vide ignoré, requêtes identiques simultanées calculées une fois — 2026-11-20
 
 Story 127 (audit 2026-11-19, `work/audit/out/rapport.md` 3.3 et `work/perf/rapport.md`, décision de l'utilisateur, piste P6). Variabilité mesurée

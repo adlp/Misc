@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.222"
+Version="1.0.223"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -3746,6 +3746,13 @@ def _snap_notin(date_from='',date_to='',nick_col='archive_snapshot_v.nick',path_
     # ligne de snapshot, toutes les lignes de diff_index plus récentes (24 M d'instructions contre 96 k sur le bac) ; une recherche (nick,path) suffit
     return f"AND NOT EXISTS(SELECT 1 FROM diff_index d INDEXED BY idx_diff_nick_path WHERE d.nick={nick_col} AND d.path={path_col}{extra})"
 
+def _snap_enc_sql(psql,df,dt):
+    """Requête des snapshots de Search sur une base CHIFFRÉE (1.0.223, story 128) : la jointure de la vue archive_snapshot_v (texte
+    partagé _ARCHIVE_SNAPSHOT_V_FROM) avec l'id de la version (colonne 7) en plus. SEULE copie : search() l'exécute, le contrôle
+    « jointure == vue » (CodecSelfTest) la compare à la vue. Paramètres : nick, puis ceux de psql, puis les dates de _snap_params."""
+    return ("SELECT s.nick,s.archive_date,s.archive,'présent',sf.path,NULL,sf.size,sf.id\n"+_ARCHIVE_SNAPSHOT_V_FROM+" WHERE s.nick=?"+_wh(psql)+" "
+            +_snap_notin(df,dt,'s.nick','sf.path'))
+
 def _snap_params(af_params,archive_from,archive_to):
     date_from=date_to=''
     if archive_from and archive_from!='ALL' and af_params: date_from=af_params[0]
@@ -4486,9 +4493,11 @@ def _help_example_error(cmd,line):
 
 _B64_ALPHABET=frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-')
 _PATH_TAG_LEN=12
+_ZERO_TAG=b'\0'*_PATH_TAG_LEN   # tag « précédent » du premier segment d'un chemin
 _KDF_LEVELS=('light','standard','strong')
 _PATH_ENC_MODES=('siv1','migrating')
 _DEC_MEMO_MAX=262144  # entrées du mémo de décodage (DbCodec.decode_path)
+_DIR_MEMO_MAX=16384  # dossiers vérifiés gardés par DbCodec.decode_split (1.0.223, story 128) : borne en ENTRÉES ; ~1,3 Ko l'un sur la base mesurée (~20 Mo), jusqu'à ~43 Ko l'un pour un chemin proche de PATH_MAX en segments d'un octet (la clé est la chaîne STOCKÉE : 19 caractères par segment), soit ~700 Mo au pire
 
 # Définition de référence de la vue archive_snapshot_v (1.0.131 : source unique, comparée aux bases existantes).
 # history.db (1.0.139, AD-7) : mesures NON régénérables — jamais un chemin, donc jamais chiffrée ; une base par nick,
@@ -4729,10 +4738,11 @@ def _history_path_for(diff_path):
     if _is_shadow(diff_path): diff_path=diff_path[:-len(_SHADOW_SUFFIX)]
     return diff_path[:-len('-diff.db')]+'-history.db' if diff_path.endswith('-diff.db') else diff_path+'.history.db'
 
+_ARCHIVE_SNAPSHOT_V_FROM=("    FROM archive_snapshot s\n"
+    "    JOIN snapshot_file sf ON sf.id=s.file_id")   # jointure de la vue, partagée avec la requête de Search chiffré (1.0.223, story 128) : une seule copie
 _ARCHIVE_SNAPSHOT_V_SQL=("CREATE VIEW archive_snapshot_v AS\n"
     "    SELECT s.nick, s.archive, s.archive_date, sf.path, sf.size, sf.mtime, sf.type, sf.mode, sf.owner\n"
-    "    FROM archive_snapshot s\n"
-    "    JOIN snapshot_file sf ON sf.id=s.file_id")
+    +_ARCHIVE_SNAPSHOT_V_FROM)
 
 def _sql_norm(sql):
     """Texte SQL comparable : espaces fusionnés, casse ignorée, ';' final retiré."""
@@ -4763,6 +4773,7 @@ def _b64e(b):
 # Même alphabet que _B64_ALPHABET (CodecSelfTest vérifie l'égalité) : une regex compilée remplace le
 # test caractère par caractère en Python, qui représentait ~la moitié du coût de décodage (1.0.120).
 _B64_RE=re.compile(r'[A-Za-z0-9.\-]*')
+_B64_VAL={c:i for i,c in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-')}   # valeur de 6 bits de chaque caractère (ordre de _b64e)
 
 def _b64d(s):
     """Décodage strict : alphabet exact, longueur != 1 mod 4, forme canonique (bits de bourrage nuls)."""
@@ -4774,7 +4785,10 @@ def _b64d(s):
         raw=base64.b64decode(s.replace('.','+').replace('-','/')+'='*(-len(s)%4),validate=True)
     except ValueError:
         raise DbCodecError("base64 invalide")
-    if _b64e(raw)!=s:
+    # forme canonique : 1.0.223 (story 128) — sans ré-encoder tout le texte (`_b64e(raw)!=s`, ~un quart du coût de `_b64d` ; `PathCodec.decode` 65,6 -> 52,3 µs par chemin, mesuré en revue) : le texte est
+    # canonique ssi les bits de bourrage du dernier caractère sont nuls (longueur = 2 mod 4 : 4 bits ; = 3 mod 4 : 2 bits ; = 0 : aucun)
+    r=len(s)&3
+    if r and _B64_VAL[s[-1]]&(0x0F if r==2 else 0x03):
         raise DbCodecError("encodage non canonique")
     return raw
 
@@ -4819,14 +4833,22 @@ class PathCodec:
         if stored=='': return ''
         prev=b'\0'*_PATH_TAG_LEN; segs=[]
         for part in stored.split('/'):
-            raw=_b64d(part)
-            if len(raw)<=_PATH_TAG_LEN: raise DbCodecError("segment trop court")
-            tag,ct=raw[:_PATH_TAG_LEN],raw[_PATH_TAG_LEN:]
-            seg=_xor(ct,self._ks(tag,len(ct)))
-            if not hmac.compare_digest(_hmac(self._kp,prev,seg)[:_PATH_TAG_LEN],tag):
-                raise DbCodecError("tag de segment invalide")
-            segs.append(seg); prev=tag
+            seg,prev=self.decode_segment(prev,part)
+            segs.append(seg)
         return b'/'.join(segs).decode('utf-8','surrogateescape')
+
+    def decode_segment(self,prev,part):
+        """Un segment stocké (`part`, b64) dont le tag est chaîné sur `prev` (tag du segment précédent ; _PATH_TAG_LEN octets nuls au
+        premier niveau) -> (segment en octets, son tag). SEULE copie de la vérification d'un segment (1.0.223, story 128 : avant,
+        trois copies — `decode`, `DbCodec.decode_path_verified`, `decode_split` ; les trois l'appellent) : alphabet et forme
+        canonique, longueur, tag HMAC, dans cet ordre ; DbCodecError au premier défaut."""
+        raw=_b64d(part)
+        if len(raw)<=_PATH_TAG_LEN: raise DbCodecError("segment trop court")
+        tag,ct=raw[:_PATH_TAG_LEN],raw[_PATH_TAG_LEN:]
+        seg=_xor(ct,self._ks(tag,len(ct)))
+        if not hmac.compare_digest(_hmac(self._kp,prev,seg)[:_PATH_TAG_LEN],tag):
+            raise DbCodecError("tag de segment invalide")
+        return seg,tag
 
     def prefix_bounds(self,prefix):
         """(bas, haut) tels que enc(x) est sous prefix ssi bas <= enc(x) < haut ('/'+1 = '0')."""
@@ -4858,6 +4880,7 @@ class DbCodec:
         self.path=PathCodec(k['k_path'],k['k_enc']); self.blob=BlobCodec(k['k_blob']); self.k_hdr=k['k_hdr']
         self._memo={}
         self._seg_memo={}  # (prev_tag,segment_chiffré) -> (segment_clair,tag) -- voir decode_path_verified
+        self._dir_memo={}; self._last=(None,None,None)  # dossier stocké -> (chemin logique, tag) ; dernier dossier servi (un tuple affecté d'un coup : jamais un état à moitié écrit) ; voir decode_split. Les mémos ne sont pas faits pour plusieurs fils à la fois (comme _memo)
 
     def decode_path(self,stored):
         """PathCodec.decode avec mémo borné (vidé quand plein) : les mêmes chemins reviennent d'une requête à l'autre.
@@ -4889,17 +4912,58 @@ class DbCodec:
             key=(prev,part)
             hit=self._seg_memo.get(key)
             if hit is None:
-                raw=_b64d(part)
-                if len(raw)<=_PATH_TAG_LEN: raise DbCodecError("segment trop court")
-                tag,ct=raw[:_PATH_TAG_LEN],raw[_PATH_TAG_LEN:]
-                seg=_xor(ct,p._ks(tag,len(ct)))
-                if not hmac.compare_digest(_hmac(p._kp,prev,seg)[:_PATH_TAG_LEN],tag):
-                    raise DbCodecError("tag de segment invalide")
+                hit=p.decode_segment(prev,part)
                 if len(self._seg_memo)>=_DEC_MEMO_MAX: _memo_evict(self._seg_memo)
-                hit=(seg,tag); self._seg_memo[key]=hit
+                self._seg_memo[key]=hit
             seg,tag=hit
             segs.append(seg); prev=tag
         return b'/'.join(segs).decode('utf-8','surrogateescape')
+
+    def _dir(self,d):
+        """Dossier stocké `d` (non vide, sans '/' final) -> (chemin logique, tag du dernier segment), VÉRIFIÉ segment par segment
+        (decode_segment, de la racine vers `d`) ; mémo par chaîne stockée exacte, borné en ENTRÉES (_DIR_MEMO_MAX ; moitié la plus
+        ancienne retirée), pas en octets. Un dossier altéré a une autre chaîne : jamais servi par le mémo d'un autre, jamais
+        mémorisé s'il est invalide. Itératif (un chemin de 2 000 segments existe sous PATH_MAX) : on remonte jusqu'au premier
+        ancêtre connu (déjà vérifié), puis on descend en vérifiant chaque segment manquant. Pas de verrou : les mémos du codec ne
+        sont pas faits pour être alimentés par plusieurs fils à la fois (comme `_memo` et `_seg_memo`)."""
+        memo=self._dir_memo
+        hit=memo.get(d)
+        if hit is not None: return hit
+        chain=[]; base=(None,_ZERO_TAG); cur=d
+        while True:
+            up,sep,part=cur.rpartition('/')
+            chain.append((cur,part))
+            if not sep: break
+            hit=memo.get(up)
+            if hit is not None: base=hit; break
+            cur=up
+        dec=self.path.decode_segment
+        for cur,part in reversed(chain):
+            logical,prev=base
+            seg,tag=dec(prev,part)
+            s=seg.decode('utf-8','surrogateescape')
+            base=(s if logical is None else logical+'/'+s,tag)
+            if len(memo)>=_DIR_MEMO_MAX: _memo_evict(memo)
+            memo[cur]=base
+        return base
+
+    def decode_split(self,stored):
+        """Chemin stocké -> (dossier parent logique ou None au premier niveau, nom) : seul le DERNIER segment est déchiffré à chaque
+        appel ; le dossier vient du mémo `_dir`, déchiffré et vérifié une fois par chaîne stockée distincte (1.0.223, story 128 :
+        TreeFind et Search lisent des centaines de milliers de chemins qui partagent leurs dossiers).
+        Même garantie que `decode_path` : le tag de CHAQUE segment est vérifié — ceux du dossier à son premier passage (la chaîne
+        stockée du dossier est la clé du mémo : une chaîne différente est revérifiée), celui du nom à chaque appel, chaîné sur le
+        tag vérifié du dossier — et mêmes erreurs (DbCodecError, mêmes messages, premier segment fautif). Chemin logique =
+        nom si parent est None, sinon parent+'/'+nom (le décodage UTF-8 surrogateescape coupe aux '/', octet ASCII)."""
+        if stored=='': return None,''
+        up,sep,part=stored.rpartition('/')
+        if not sep:
+            return None,self.path.decode_segment(_ZERO_TAG,part)[0].decode('utf-8','surrogateescape')
+        last=self._last
+        if up==last[0]: parent,tag=last[1],last[2]
+        else:
+            parent,tag=self._dir(up); self._last=(up,parent,tag)
+        return parent,self.path.decode_segment(tag,part)[0].decode('utf-8','surrogateescape')
 
 def _kdf_params(level='standard'):
     """Paramètres KDF réellement utilisés pour un niveau (repli PBKDF2 sans hashlib.scrypt)."""
@@ -12743,19 +12807,42 @@ class BorgHelper:
                     conn=_open_db(db_path,nick=n,role='read',empty_ok=True)
                     af_sql,af_params=self.db._diff_archive_filter(n,archive_from,conn,archive_to)
                     psql,pprm,pyf=_psel_like(conn,sql_pat)
+                    def _sorted(out,key):
+                        # ORDER BY <colonne>,path en Python (NULL en premier comme SQLite ; chemin à l'ordre octet UTF-8)
+                        out.sort(key=lambda r:(r[key] is not None,r[key] or '',_path_sort_key(r[4])))
+                        return out
                     def _fetch(q,params,key):
                         out=[]
                         for r in conn.execute(q,params):
                             r=list(r); r[4]=_path_decode(conn,r[4])
                             if pyf and not pyf(r[4]): continue
                             out.append(tuple(r))
-                        # ORDER BY <colonne>,path en Python (NULL en premier comme SQLite ; chemin à l'ordre octet UTF-8)
-                        out.sort(key=lambda r:(r[key] is not None,r[key] or '',_path_sort_key(r[4])))
-                        return out
+                        return _sorted(out,key)
+                    def _fetch_snap_enc(q,params,key):
+                        """Snapshots d'une base CHIFFRÉE (1.0.223, story 128, audit P5) : une ligne par (archive, version de fichier), et la même
+                        version est dans chaque archive qui ne l'a pas changée — 2 snapshots = 2 x 791 000 lignes pour 791 000 chemins, que le
+                        mémo (262 144 entrées) faisait décoder deux fois. Le chemin d'une version (snapshot_file.id, colonne 7) ne change pas :
+                        il est déchiffré (dernier segment seul, decode_split : même vérification que _path_decode) et filtré UNE fois, le
+                        verdict servi aux autres archives (non retenus : l'id seul, ~55 Mo ; retenus : leur chemin)."""
+                        out=[]; keep={}; skip=set(); split=conn.codec.decode_split
+                        for r in conn.execute(q,params):
+                            fid=r[7]
+                            if fid in skip: continue
+                            p=keep.get(fid)
+                            if p is None:
+                                parent,name=split(r[4])
+                                p=name if parent is None else parent+'/'+name
+                                if not pyf(p): skip.add(fid); continue
+                                keep[fid]=p
+                            out.append((r[0],r[1],r[2],r[3],p,r[5],r[6]))
+                        return _sorted(out,key)
                     n_rows=_fetch("SELECT nick,archive_new_date,archive_new,change_type,path,size_before,size_after FROM diff_index WHERE nick=?"+_wh(psql)+af_sql,[n]+pprm+af_params,1)
                     df,dt=_snap_params(af_params,archive_from,archive_to)
                     snap_extra=[x for x in [df,dt] if x]
-                    n_rows+=_fetch("SELECT nick,archive_date,archive,'présent',path,NULL,size FROM archive_snapshot_v WHERE nick=?"+_wh(psql)+" "+_snap_notin(df,dt),[n]+pprm+snap_extra,2)
+                    if conn.codec is None:
+                        n_rows+=_fetch("SELECT nick,archive_date,archive,'présent',path,NULL,size FROM archive_snapshot_v WHERE nick=?"+_wh(psql)+" "+_snap_notin(df,dt),[n]+pprm+snap_extra,2)
+                    else:   # jointure de la vue archive_snapshot_v avec l'id de la version en plus (_snap_enc_sql, texte de la vue partagé) ; mêmes lignes, même plan
+                        n_rows+=_fetch_snap_enc(_snap_enc_sql(psql,df,dt),[n]+pprm+snap_extra,2)
                     conn.close()
                 except DbCodecError as e:
                     msg=_codec_fail(n,e,conn)
@@ -13230,20 +13317,14 @@ class BorgHelper:
             msg=f"aucun snapshot indexé — lancez : borgHelper -c Index -n {n}"
             return {'error':msg} if as_json else None
         psql,pprm,_=_psel_under(conn,prefix)  # descendants stricts (racine : tout)
-        rows=[(_path_decode(conn,p),t,m,o) for p,t,m,o in
-              conn.execute("SELECT path,type,mode,owner FROM archive_snapshot_v WHERE nick=? AND archive=?"+_wh(psql),[n,latest]+pprm)]
-        present_paths={r[0] for r in rows}   # tout chemin présent — jamais reconsidéré via diff_index,
-                                              # même hors du motif recherché (priorité au snapshot courant)
-        matches=[]
-        for path,ftype,mode,owner in rows:
-            if prefix and path==prefix: continue  # le préfixe lui-même n'est pas un résultat
-            name=path.rsplit('/',1)[-1]
-            if not fnmatch.fnmatchcase(name.casefold(),pat_cf): continue
-            is_dir=(ftype=='d')
-            genre=_TREEHIST_GENRES.get(ftype,'répertoire' if is_dir else 'inconnu (réindexer)')
-            parent=path.rsplit('/',1)[0] if '/' in path else ''
-            matches.append({'name':name,'full_path':path,'parent':parent,'is_dir':is_dir,
-                             'genre':genre,'mode':mode,'owner':owner})
+        # 1.0.223 (story 128, audit P4) : en flux — plus de liste des ~800 000 chemins décodés (950 Mo de mémoire, 34-40 s) —, chaque
+        # chemin n'est déchiffré que par son DERNIER segment (decode_split : dossier vérifié une fois, tag du nom vérifié à chaque
+        # fois : même garantie d'intégrité que l'ancien décodage complet, sur TOUS les chemins lus), et la présence d'un supprimé
+        # dans le snapshot se compare sur les chemins STOCKÉS (aucun décodage). Sorties identiques (tri final par chemin).
+        rx_name=re.compile(fnmatch.translate(pat_cf)).match   # = fnmatch.fnmatchcase(nom,motif), compilé une fois
+        c=conn.codec
+        if c is None: split=lambda s: (s.rsplit('/',1)[0] if '/' in s else None,s.rsplit('/',1)[-1])
+        else: split=c.decode_split
         # Chemins supprimés (diff_index), récursivement sous le préfixe — jamais archive_snapshot_v
         # (purgé selon IDX_SNAP_KEEP, pas fiable ici) : même détection "dernier événement = removed"
         # que _treehist_listing, mais sans restriction à un seul niveau de profondeur.
@@ -13251,23 +13332,38 @@ class BorgHelper:
         # au lieu d'un fenêtrage ROW_NUMBER() sur TOUT diff_index du périmètre — mêmes lignes (vérifié sur le jeu
         # PerfBench 250k : 12 281 lignes identiques), ~970 -> ~360 ms : seules les suppressions sont examinées,
         # chacune par une recherche indexée. Départage à date égale par id, comme le fenêtrage.
-        del_rows=[(_path_decode(conn,r[0]),)+tuple(r[1:]) for r in conn.execute("""
+        # Lus AVANT le snapshot : seuls ceux dont le NOM correspond au motif sont gardés (chemin stocké -> LISTE des entrées) ; le flux
+        # du snapshot retire du dictionnaire tout chemin présent (« jamais reconsidéré via diff_index, même hors du motif recherché :
+        # priorité au snapshot courant »). Une LISTE par chemin, pas une entrée : une date NULL (DiffBkp sans date de l'archive
+        # suivante) fait que NOT EXISTS garde plusieurs événements « derniers » pour un même chemin, que 1.0.220 listait chacun.
+        # Le préfixe lui-même n'est jamais lu : _psel_under ne rend que des descendants stricts (garde `path==prefix` retirée, morte).
+        gone={}
+        for sp,archive_old,archive_new,archive_new_date,size_before,change_type in conn.execute("""
             SELECT d.path,d.archive_old,d.archive_new,d.archive_new_date,d.size_before,d.change_type
             FROM diff_index d WHERE d.nick=?"""+_wh(_psel_under(conn,prefix,col='d.path')[0])+"""
               AND d.change_type IN ("""+','.join('?'*len(_DIFF_REMOVED_TYPES))+""")
               AND NOT EXISTS (SELECT 1 FROM diff_index e WHERE e.nick=d.nick AND e.path=d.path
                     AND (e.archive_new_date>d.archive_new_date OR (e.archive_new_date=d.archive_new_date AND e.id>d.id)))
-        """,[n]+pprm+list(_DIFF_REMOVED_TYPES))]
-        for path,archive_old,archive_new,archive_new_date,size_before,change_type in del_rows:
-            if prefix and path==prefix: continue
-            if path in present_paths: continue  # présent dans le dernier snapshot -> jamais listé deux fois
-            name=path.rsplit('/',1)[-1]
-            if not fnmatch.fnmatchcase(name.casefold(),pat_cf): continue
+        """,[n]+pprm+list(_DIFF_REMOVED_TYPES)):
+            parent,name=split(sp)   # déchiffré (et vérifié) même hors motif, comme avant
+            if not rx_name(name.casefold()): continue
+            path=name if parent is None else parent+'/'+name
+            gone.setdefault(sp,[]).append((name,path,parent,archive_old,size_before,change_type))
+        matches=[]
+        for sp,ftype,mode,owner in conn.execute("SELECT path,type,mode,owner FROM archive_snapshot_v WHERE nick=? AND archive=?"+_wh(psql),[n,latest]+pprm):
+            if gone: gone.pop(sp,None)   # tout chemin présent, même hors du motif — jamais listé comme supprimé
+            parent,name=split(sp)
+            if not rx_name(name.casefold()): continue
+            path=name if parent is None else parent+'/'+name
+            is_dir=(ftype=='d')
+            genre=_TREEHIST_GENRES.get(ftype,'répertoire' if is_dir else 'inconnu (réindexer)')
+            matches.append({'name':name,'full_path':path,'parent':parent if parent is not None else '','is_dir':is_dir,
+                             'genre':genre,'mode':mode,'owner':owner})
+        for name,path,parent,archive_old,size_before,change_type in itertools.chain.from_iterable(gone.values()):
             etype=_diff_entry_type(change_type,size_before)  # type tiré de change_type (1.0.126)
             is_dir=etype=='d'
             genre=_TREEHIST_GENRES.get(etype,'inconnu')
-            parent=path.rsplit('/',1)[0] if '/' in path else ''
-            matches.append({'name':name,'full_path':path,'parent':parent,'is_dir':is_dir,
+            matches.append({'name':name,'full_path':path,'parent':parent if parent is not None else '','is_dir':is_dir,
                              'genre':genre,'mode':None,'owner':None,
                              'deleted':True,'last_seen_archive':archive_old})
         matches.sort(key=lambda e:e['full_path'])
@@ -16791,9 +16887,12 @@ def codec_selftest(pattern=None,list_only=False):
                     try:
                         try: _s129_as(ver,lambda: rd(x,p))
                         except (sqlite3.OperationalError,SystemExit) as e: exc=e
+                        dt=time.monotonic()-t0   # 1.0.223 : chrono arrêté AVANT l'arrêt du détenteur (fullcheck 224, 3.10 sous swap : 1,1-1,5 s avec _rb_killtree compté)
                     finally: _rb_killtree(h)
-                    dt=time.monotonic()-t0; marked=x._reader_skip_fresh(p); got=_s129_stamp(p)
-                    if who=='ancienne': ok=exc is None and dt<1.0 and not marked
+                    marked=x._reader_skip_fresh(p); got=_s129_stamp(p)
+                    # « n'attend pas » = sous _READER_WRITE_WAIT : l'attente fautive dure au moins ce délai (puis marque la base ou lève) ;
+                    # un seuil absolu de 1 s échouait sous forte pression mémoire sans aucune attente du code
+                    if who=='ancienne': ok=exc is None and dt<_READER_WRITE_WAIT and not marked
                     elif kind=='history reader=True': ok=isinstance(exc,sqlite3.OperationalError) and not marked
                     else: ok=exc is None and marked
                     if not ok or got!=stored: bad[f"{kind} verrou d'écriture tenu : {who}"]=(type(exc).__name__ if exc else 'rendue',f"{dt:.1f} s",f"base marquée sautée {marked}",f"tampon {got!r}")
@@ -21157,6 +21256,544 @@ def codec_selftest(pattern=None,list_only=False):
             check("plans (etc) sur connexion chiffrée : aucun LIKE/GLOB, aucun ORDER BY portant sur un chemin",_plans_ok)
         finally:
             globals()['_open_db']=_orig_open
+        # ── story 128 : TreeFind et Search déchiffrent moins — début (bloc extrait tel quel par work/s128/runblock.py) ──
+        # Les implémentations de RÉFÉRENCE (_s128_ref_*) sont les algorithmes de 1.0.220 recopiés ici : liste complète décodée par
+        # _path_decode, présence sur les chemins logiques, une ligne décodée par ligne de snapshot, _b64d par ré-encodage. Aucune copie
+        # figée hors du code. Chaque contrôle rend ses sous-contrôles en dict {clé: True ou détail} et n'affiche que les clés en échec.
+        def _s128_verdict(res):
+            bad={k:v for k,v in res.items() if v is not True}
+            if bad: print(f"    {bad}")
+            return not bad
+        s128_A=('s-a1','s-a2','s-a3'); s128_D=('2026-01-01T00:00:00','2026-01-02T00:00:00','2026-01-03T00:00:00')
+        _s128_NB=lambda b: b.decode('utf-8','surrogateescape')
+        s128_deep=['deep']+['deep/'+'/'.join(f'd{i}' for i in range(k+1)) for k in range(14)]
+        s128_leaf=s128_deep[-1]
+        s128_dirs=['etc','etc/sub','Etc','a%b','a%b/x','home','home/u','home/u/docs','éa','bin','x','many','nb','tmp','tmp/gone','zz128','zz128/dd']+s128_deep
+        s128_files=(['etc/passwd','etc/hosts','etc/hosts.allow','etc/sub/app.log','etc/Hosts.bak','Etc/upper.txt','a%b/x/f.LOG','home/u/docs/r.md',
+                     'home/u/docs/hosts','éa/日本.log','bin/b.log','x/z','x-y','x.y','x0','zz128/dd/hosts','zz128/dd/other',s128_leaf+'/hosts',s128_leaf+'/zz']
+                    +[f'many/f{i:02d}' for i in range(24)])
+        s128_files_nb=[_s128_NB(b'bin/\xff\xfe.log'),_s128_NB(b'nb/\xe6\x97b'),_s128_NB(b'nb/\xe6\x97/hosts'),_s128_NB(b'\xe6\x97/x'),_s128_NB(b'nb/a\xc3'),
+                       _s128_NB(b'nb/\x97hosts'),_s128_NB(b'nb/\xe6/\x97x'),_s128_NB(b'nb/hosts\xe6'),_s128_NB(b'nb/\xf0\x9f\x98\x80/hosts')]
+        s128_dirs_nb=[_s128_NB(b'nb/\xe6\x97'),_s128_NB(b'\xe6\x97'),_s128_NB(b'nb/\xe6'),_s128_NB(b'nb/\xf0\x9f\x98\x80')]
+        s128_extra={'etc/sock':'s','etc/fifo':'p','etc/lnk':'l','etc/chr':'c','etc/blk':'b','etc/unk':None,'etc/hosts.hl':'h'}   # 'h' : lien physique (colonne link)
+        s128_new3=['etc/new.LOG','home/u/old.tmp']                 # absents de s-a1 et s-a2 (home/u/old.tmp : supprimé puis ré-ajouté)
+        s128_gone=[('etc/gone.conf','-'),('etc/hosts.old','-'),('a_b','d'),('a_b/h.tmp','-'),('x/gone','-'),('home/u/old.tmp','-'),('éa/gone','-'),
+                   (s128_leaf+'/gone_hosts','-'),('many/oldhosts','-'),('etc/zombie.hosts','-'),('etc/oldlnk','l')]
+        s128_diffonly=[('tmp/gone/hosts','-'),('tmp/gone/hosts2','-'),('tmp/gone','d'),('Hosts_top','-')]
+        s128_zombie='etc/zombie.hosts'      # présent dans le dernier snapshot ET dernier événement « removed » : le snapshot l'emporte
+        s128_target='zz128/dd/hosts'         # cible des altérations de snapshot (aucun événement : lue par Search sans -b)
+        s128_target_gone='tmp/gone/hosts'   # cible des altérations de diff_index (supprimé, dernier événement de la dernière paire)
+        # Décor PARESSEUX et mémorisé (modèle des blocs 76 et 117-119) : rien n'est écrit ni calculé sous -l, ni pour un run filtré qui ne
+        # sélectionne aucun de ces contrôles — check() n'appelle le contrôle (donc _s128_key / _s128_bases) que s'il est sélectionné.
+        s128_ctx={}; s128_path={}
+        def _s128_key():
+            """Clé de chiffrement du décor (en-tête et DEK), mémorisée : aucun fichier."""
+            if 'dek' not in s128_ctx: s128_ctx['hdr'],s128_ctx['dek']=_enc_header_build('pw','siv1','light')
+            return s128_ctx['dek']
+        def _s128_bases():
+            """Le rc, le dossier de cache et les 4 bases fabriquées (sp claire, se chiffrée, sa et sb chiffrées sur UNE diff.db), mémorisés."""
+            if 'bh' in s128_ctx: return s128_ctx
+            _s128_key()
+            s128rc=os.path.join(tmp,'s128rc'); s128cache=os.path.join(tmp,'s128cache'); os.makedirs(s128cache,exist_ok=True)
+            with open(s128rc,'w') as _s128f:
+                for _s128nk in ('sp','se','sa','sb'):
+                    _s128f.write(f"[{_s128nk}]\nBORG_REPO=/r\nBORG_PASSPHRASE=pw\nSER_NAME=s\nGLOB_ARCH=s-*\nMOUNTPOINT=/m\n"+("DB_NAME=sshared\n" if _s128nk in ('sa','sb') else "")+"\n")
+            os.chmod(s128rc,0o600)
+            s128_ctx['bh']=BorgHelper(cfgfile=s128rc,cache_dir=s128cache)
+            _DB_CFG_READERS[os.path.realpath(s128cache)]=s128_ctx['bh'].borg.cfgread
+            s128_path.update({'sp':_s128_build('sp',False,False),'se':_s128_build('se',True,True)})
+            s128_path['sa']=_s128_build('sa',True,False,0,True); s128_path['sb']=_s128_build('sb',True,False,1,False)
+            return s128_ctx
+        def _s128_build(nick,encrypted,non_utf8,variant=0,fresh=True):
+            """Base fabriquée du nick : trois archives, versions partagées (même id) ou changées (autre id), supprimés, zombie, supprimé à date
+            NULL, noms non UTF-8 (chiffrée seulement), lien physique. variant=1 : autre jeu de versions (second nick d'une diff.db partagée)."""
+            path=s128_ctx['bh'].db.get_diff_db(nick)
+            if fresh:
+                for suf in ('','-wal','-shm'):
+                    if os.path.exists(path+suf): os.unlink(path+suf)
+            s128_ctx['bh'].db.ensure_diff_db(path)
+            if encrypted and fresh:
+                c=_open_db(path,nick=None,role='admin'); _enc_header_write(c,s128_ctx['hdr']); c.close()
+            c=_open_db(path,nick=nick,role='write')
+            try:
+                E=(lambda p: c.codec.path.encode(p)) if c.codec else (lambda p: p)
+                cols={r[1] for r in c.execute("PRAGMA table_info(snapshot_file)")}
+                dirs=list(s128_dirs)+(s128_dirs_nb if non_utf8 else []); files=list(s128_files)+(s128_files_nb if non_utf8 else [])
+                changed=['etc/passwd','etc/hosts','home/u/docs/hosts','many/f07'] if variant==0 else ['etc/hosts.allow','x/z','many/f03']
+                if variant==1: files.append('only-b/hosts'); dirs.append('only-b')
+                ver={}
+                def add(p,t,v=1,link=None):
+                    if (p,v) in ver: return ver[(p,v)]
+                    size=None if t=='d' else (3 if v==1 else 5)
+                    if 'link' in cols: cur=c.execute("INSERT INTO snapshot_file(nick,path,size,mtime,type,mode,owner,link) VALUES(?,?,?,?,?,?,?,?)",(nick,E(p),size,'m',t,'-rw-r--r--','o:g',E(link) if link else None))
+                    else: cur=c.execute("INSERT INTO snapshot_file(nick,path,size,mtime,type,mode,owner) VALUES(?,?,?,?,?,?,?)",(nick,E(p),size,'m',t,'-rw-r--r--','o:g'))
+                    ver[(p,v)]=cur.lastrowid; return cur.lastrowid
+                def snap(a,d,fid): c.execute("INSERT INTO archive_snapshot(nick,archive,archive_date,file_id) VALUES(?,?,?,?)",(nick,a,d,fid))
+                cur_set=[(p,'d') for p in dirs]+[(p,'-') for p in files]+[(p,t) for p,t in s128_extra.items()]
+                for p,t in cur_set:
+                    for a,d in zip(s128_A,s128_D):
+                        if p in s128_new3 and a!=s128_A[2]: continue
+                        snap(a,d,add(p,t,2 if (p in changed and a==s128_A[2]) else 1,link='etc/hosts' if t=='h' else None))
+                for p in s128_new3:
+                    if p not in [x for x,_ in cur_set]: snap(s128_A[2],s128_D[2],add(p,'-'))
+                for p,t in s128_gone:
+                    snap(s128_A[0],s128_D[0],add(p,t))
+                    if p==s128_zombie: snap(s128_A[2],s128_D[2],add(p,t))
+                def ev(ao,an,dn,ct,p,sb,sa): c.execute("INSERT INTO diff_index(nick,archive_old,archive_new,archive_new_date,change_type,path,size_before,size_after) VALUES(?,?,?,?,?,?,?,?)",(nick,ao,an,dn,ct,E(p),sb,sa))
+                for p,t in s128_gone+s128_diffonly:
+                    pair=(s128_A[1],s128_A[2],s128_D[2]) if p==s128_target_gone else (s128_A[0],s128_A[1],s128_D[1])
+                    if t=='d': ev(*pair[:2],pair[2],'removed',p,None,None)
+                    elif t=='l': ev(*pair[:2],pair[2],'removed link',p,None,None)
+                    else: ev(*pair[:2],pair[2],'removed',p,2,None)
+                ev(s128_A[1],s128_A[2],s128_D[2],'added','home/u/old.tmp',None,3)       # supprimé puis ré-ajouté : dernier événement = added
+                ev(s128_A[1],s128_A[2],s128_D[2],'added','etc/new.LOG',None,4)
+                for p in changed: ev(s128_A[1],s128_A[2],s128_D[2],'modified',p,3,5)
+                ev(s128_A[0],s128_A[1],s128_D[1],'modified','etc/hosts',2,3)
+                # date NULL (DiffBkp sans date de l'archive suivante) : deux événements « derniers » pour un même chemin (NOT EXISTS ne retire
+                # pas une ligne dont la date est NULL), que 1.0.220 listait tous les deux
+                ev(s128_A[0],s128_A[1],None,'removed','nullrm/hosts',2,None); ev(s128_A[1],s128_A[2],s128_D[2],'removed','nullrm/hosts',2,None)
+                for ao,an in ((s128_A[0],s128_A[1]),(s128_A[1],s128_A[2])): c.execute("INSERT INTO diff_indexed_pairs(nick,archive_old,archive_new,entry_count) VALUES(?,?,?,0)",(nick,ao,an))
+                for a,d in zip(s128_A,s128_D): c.execute("INSERT INTO archive_stats(nick,archive,archive_date,nfiles) VALUES(?,?,?,1)",(nick,a,d))
+                c.commit()
+            finally: c.close()
+            return path
+        def _s128_json(fn,*a,**k):
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out),contextlib.redirect_stderr(io.StringIO()):
+                try: fn(*a,**k)
+                except SystemExit: pass
+            return out.getvalue()
+        def _s128_run(meth,nick,*a,**k):
+            """Sortie JSON de la commande pour le nick : dict, ou {'error':…} (jamais une exception)."""
+            txt=_s128_json(getattr(s128_ctx['bh'],meth),nick,*a,as_json=True,**k)
+            try: return json.loads(txt)[nick]
+            except (ValueError,KeyError): return {'error':f"sortie illisible : {txt[:200]!r}"}
+        # ── références 1.0.220 ──
+        def _s128_ref_treefind(nick,prefix,pattern):
+            import fnmatch
+            prefix=_norm_lp((prefix or '').strip()); pat=pattern or '*'
+            if '*' not in pat and '?' not in pat: pat=f'*{pat}*'
+            pat_cf=pat.casefold()
+            conn=_open_db(s128_path[nick],nick=nick,role='read',empty_ok=True)
+            try:
+                if not conn.in_transaction: conn.execute("BEGIN")
+                latest=_latest_snapshot_archive(conn,nick)
+                if latest is None: return {'error':'aucun snapshot'}
+                psql,pprm,_=_psel_under(conn,prefix)
+                rows=[(_path_decode(conn,p),t,m,o) for p,t,m,o in
+                      conn.execute("SELECT path,type,mode,owner FROM archive_snapshot_v WHERE nick=? AND archive=?"+_wh(psql),[nick,latest]+pprm)]
+                present_paths={r[0] for r in rows}; matches=[]
+                for path,ftype,mode,owner in rows:
+                    if prefix and path==prefix: continue
+                    name=path.rsplit('/',1)[-1]
+                    if not fnmatch.fnmatchcase(name.casefold(),pat_cf): continue
+                    is_dir=(ftype=='d')
+                    matches.append({'name':name,'full_path':path,'parent':path.rsplit('/',1)[0] if '/' in path else '','is_dir':is_dir,
+                                    'genre':_TREEHIST_GENRES.get(ftype,'répertoire' if is_dir else 'inconnu (réindexer)'),'mode':mode,'owner':owner})
+                del_rows=[(_path_decode(conn,r[0]),)+tuple(r[1:]) for r in conn.execute("""
+                    SELECT d.path,d.archive_old,d.archive_new,d.archive_new_date,d.size_before,d.change_type
+                    FROM diff_index d WHERE d.nick=?"""+_wh(_psel_under(conn,prefix,col='d.path')[0])+"""
+                      AND d.change_type IN ("""+','.join('?'*len(_DIFF_REMOVED_TYPES))+""")
+                      AND NOT EXISTS (SELECT 1 FROM diff_index e WHERE e.nick=d.nick AND e.path=d.path
+                            AND (e.archive_new_date>d.archive_new_date OR (e.archive_new_date=d.archive_new_date AND e.id>d.id)))
+                """,[nick]+pprm+list(_DIFF_REMOVED_TYPES))]
+                for path,archive_old,archive_new,archive_new_date,size_before,change_type in del_rows:
+                    if prefix and path==prefix: continue
+                    if path in present_paths: continue
+                    name=path.rsplit('/',1)[-1]
+                    if not fnmatch.fnmatchcase(name.casefold(),pat_cf): continue
+                    etype=_diff_entry_type(change_type,size_before)
+                    matches.append({'name':name,'full_path':path,'parent':path.rsplit('/',1)[0] if '/' in path else '','is_dir':etype=='d',
+                                    'genre':_TREEHIST_GENRES.get(etype,'inconnu'),'mode':None,'owner':None,'deleted':True,'last_seen_archive':archive_old})
+                matches.sort(key=lambda e:e['full_path'])
+                return {'archive':latest,'scope':prefix,'pattern':pattern or '','matches':matches}
+            except DbCodecError as e: return {'error':f"{nick}: chemin stocké illisible ({e}) — base altérée ou clé incorrecte"}
+            finally: conn.close()
+        def _s128_ref_search(nick,pattern,archive_from=None,archive_to=None):
+            sql_pat=pattern.replace('*','%').replace('?','_')
+            if '%' not in sql_pat and '_' not in sql_pat: sql_pat='%'+sql_pat+'%'
+            conn=_open_db(s128_path[nick],nick=nick,role='read',empty_ok=True)
+            try:
+                af_sql,af_params=s128_ctx['bh'].db._diff_archive_filter(nick,archive_from,conn,archive_to)
+                psql,pprm,pyf=_psel_like(conn,sql_pat)
+                def fetch(q,params,key):
+                    out=[]
+                    for r in conn.execute(q,params):
+                        r=list(r); r[4]=_path_decode(conn,r[4])
+                        if pyf and not pyf(r[4]): continue
+                        out.append(tuple(r))
+                    out.sort(key=lambda r:(r[key] is not None,r[key] or '',_path_sort_key(r[4])))
+                    return out
+                rows=fetch("SELECT nick,archive_new_date,archive_new,change_type,path,size_before,size_after FROM diff_index WHERE nick=?"+_wh(psql)+af_sql,[nick]+pprm+af_params,1)
+                df,dt=_snap_params(af_params,archive_from,archive_to)
+                rows+=fetch("SELECT nick,archive_date,archive,'présent',path,NULL,size FROM archive_snapshot_v WHERE nick=?"+_wh(psql)+" "+_snap_notin(df,dt),[nick]+pprm+[x for x in [df,dt] if x],2)
+                return [{'date':(d or '')[:19],'archive':a,'type':t,'path':p,'size_before':sb,'size_after':sa} for _,d,a,t,p,sb,sa in rows]
+            except DbCodecError as e: return {'error':f"{nick}: chemin stocké illisible ({e}) — base altérée ou clé incorrecte"}
+            finally: conn.close()
+        def _s128_ref_b64d(s):
+            if not isinstance(s,str) or not _B64_RE.fullmatch(s): raise DbCodecError("caractère hors alphabet")
+            if len(s)%4==1: raise DbCodecError("longueur invalide")
+            try: raw=base64.b64decode(s.replace('.','+').replace('-','/')+'='*(-len(s)%4),validate=True)
+            except ValueError: raise DbCodecError("base64 invalide")
+            if _b64e(raw)!=s: raise DbCodecError("encodage non canonique")
+            return raw
+        s128_tf_pre=[None,'etc','Etc','a%b','home/u','éa','nope','/etc','//etc//','deep','deep/d0/d1',s128_leaf,'tmp','tmp/gone','many','nullrm',_s128_NB(b'nb/\xe6\x97'),'zz128/dd']
+        s128_tf_pat=[None,'*','hosts','HOSTS','*.log','h*','日*','?','old','gone','zombie','nope','*\xff*','unk']
+        s128_sr_pat=['hosts','HOSTS','*.LOG','log','x?y','%','etc/*','*','日本','a%b','/etc','old','nb','zz128','nullrm','nope']
+        s128_sr_b=[(None,None),('ALL',None),(s128_A[0],None),(s128_A[1],s128_A[2]),(s128_A[0],s128_A[0]),(None,s128_A[1])]
+        def _s128_equiv_tf(nicks,pres=None,pats=None,floor=60):
+            res={}; n_non_vides=0
+            for nk in nicks:
+                for pre in (pres or s128_tf_pre):
+                    if nk=='sp' and re.search('[\udc80-\udcff]',pre or ''): continue   # base claire : TEXT SQLite, pas d'octets non UTF-8
+                    for pat in (pats or s128_tf_pat):
+                        r=json.loads(json.dumps(_s128_ref_treefind(nk,pre,pat))); n=_s128_run('treefind',nk,pre,pat)
+                        if r!=n: res[f"{nk} {pre!r} {pat!r}"]=(len(r.get('matches',[])),len(n.get('matches',[])),str(n.get('error'))[:80])
+                        n_non_vides+=bool(n.get('matches'))
+            res['couverture : résultats non vides']=n_non_vides>=floor or n_non_vides
+            return res
+        def _s128_matches(nick,pre,pat): return _s128_run('treefind',nick,pre,pat).get('matches',[])
+        def _s128_anchors_tf(nick):
+            res={}; m=_s128_matches(nick,None,'hosts')
+            got_p={x['full_path'] for x in m if not x.get('deleted')}; got_g={x['full_path'] for x in m if x.get('deleted')}
+            exp_p={'etc/hosts','etc/hosts.allow','etc/Hosts.bak','home/u/docs/hosts','zz128/dd/hosts',s128_leaf+'/hosts','etc/hosts.hl',s128_zombie}
+            exp_g={'etc/hosts.old','many/oldhosts','tmp/gone/hosts','tmp/gone/hosts2','Hosts_top',s128_leaf+'/gone_hosts','nullrm/hosts'}
+            if nick=='se': exp_p|={_s128_NB(b'nb/\xe6\x97/hosts'),_s128_NB(b'nb/\xf0\x9f\x98\x80/hosts'),_s128_NB(b'nb/\x97hosts'),_s128_NB(b'nb/hosts\xe6')}
+            res['présents']=got_p==exp_p or sorted(got_p^exp_p)[:5]
+            res['supprimés']=got_g==exp_g or sorted(got_g^exp_g)[:5]
+            z=[x for x in m if x['full_path']==s128_zombie]
+            res['zombie présent, jamais « supprimé »']=len(z)==1 and not z[0].get('deleted')
+            res['parent vide au premier niveau']=[x['parent'] for x in m if x['full_path']=='Hosts_top']==['']
+            nul=[x for x in m if x['full_path']=='nullrm/hosts']
+            res['date NULL : deux entrées supprimées (comme 1.0.220)']=sorted(x['last_seen_archive'] for x in nul)==[s128_A[0],s128_A[1]] or [x['last_seen_archive'] for x in nul]
+            return res
+        def _s128_tf_equiv_check():
+            _s128_bases()
+            res=_s128_equiv_tf(('sp','se'))
+            for nk in ('sp','se'): res.update({f"{nk} {k}":v for k,v in _s128_anchors_tf(nk).items()})
+            return _s128_verdict(res)
+        check("TreeFind clair et chiffré : sortie == implémentation de référence du code (liste décodée complète, présence logique), supprimés dont date NULL, zombie, noms non UTF-8 (story 128)",_s128_tf_equiv_check)
+        def _s128_equiv_sr(nicks,pats=None,bounds=None,floor=60):
+            res={}; n_non_vides=0
+            for nk in nicks:
+                for pat in (pats or s128_sr_pat):
+                    for b,B in (bounds or s128_sr_b):
+                        r=json.loads(json.dumps(_s128_ref_search(nk,pat,b,B))); n=_s128_run('search',nk,pat,b,B)
+                        if r!=n: res[f"{nk} {pat!r} {b} {B}"]=(len(r) if isinstance(r,list) else r,len(n) if isinstance(n,list) else n)
+                        n_non_vides+=bool(isinstance(n,list) and n)
+            res['couverture : résultats non vides']=n_non_vides>=floor or n_non_vides
+            return res
+        def _s128_sr_equiv_check():
+            _s128_bases()
+            res=_s128_equiv_sr(('sp','se'))
+            for nk in ('sp','se'):
+                deep=[r for r in _s128_run('search',nk,'hosts','ALL',None) if r['path']==s128_leaf+'/hosts' and r['type']=='présent']
+                res[f"{nk} fichier inchangé : une ligne « présent » par archive"]=sorted(r['archive'] for r in deep)==list(s128_A) or len(deep)
+            return _s128_verdict(res)
+        check("Search clair et chiffré : sortie == implémentation de référence du code (une ligne par archive, bornes -b et -B, motifs) (story 128)",_s128_sr_equiv_check)
+        def _s128_shared_check():
+            _s128_bases()
+            res={}
+            res['une seule diff.db pour sa et sb']=s128_ctx['bh'].db.get_diff_db('sa')==s128_ctx['bh'].db.get_diff_db('sb') or 'bases distinctes'
+            for nk in ('sa','sb'):
+                res.update({f"{nk} TreeFind {k}":v for k,v in _s128_equiv_tf((nk,),[None,'etc','deep','tmp/gone','nullrm','many'],[None,'hosts','HOSTS','*','old'],floor=10).items()})
+                res.update({f"{nk} Search {k}":v for k,v in _s128_equiv_sr((nk,),['hosts','*','old','nullrm'],[(None,None),('ALL',None),(s128_A[1],s128_A[2])],floor=6).items()})
+            ma=[x['full_path'] for x in _s128_matches('sa',None,'hosts')]; mb=[x['full_path'] for x in _s128_matches('sb',None,'hosts')]
+            res['sa ne voit pas les fichiers de sb']='only-b/hosts' not in ma
+            res['sb voit les siens']='only-b/hosts' in mb
+            sa_rows=_s128_run('search','sa','hosts','ALL',None); sb_rows=_s128_run('search','sb','hosts','ALL',None)
+            res['Search : lignes propres à chaque nick']=(not any(r['path']=='only-b/hosts' for r in sa_rows)) and any(r['path']=='only-b/hosts' for r in sb_rows)
+            return _s128_verdict(res)
+        check("deux nicks sur une même diff.db chiffrée (DB_NAME partagé) : TreeFind et Search de chaque nick == référence, aucune ligne de l'autre nick (story 128)",_s128_shared_check)
+        # ── comptes de déchiffrements ──
+        class _S128Count:
+            def __enter__(self):
+                self.o=PathCodec.decode_segment; self.n=0
+                def w(s,prev,part): self.n+=1; return self.o(s,prev,part)
+                PathCodec.decode_segment=w; return self
+            def __exit__(self,*a): PathCodec.decode_segment=self.o
+        def _s128_count_check():
+            _s128_bases()
+            res={}
+            def fresh():
+                # TOUS les mémos du codec vidés (chemins complets, segments, dossiers) : un mémo réchauffé par le calcul des bornes ci-dessous
+                # servait l'ancien algorithme sans un seul déchiffrement (revue 2, R2-2 : « Search par ligne » survivait)
+                for cod in list(_CODEC_CACHE.values()): cod._dir_memo.clear(); cod._last=(None,None,None); cod._memo.clear(); cod._seg_memo.clear()
+            c=_open_db(s128_path['se'],nick='se',role='read')
+            try:
+                n_rows=c.execute("SELECT COUNT(*) FROM archive_snapshot WHERE nick='se'").fetchone()[0]
+                n_ids=c.execute("SELECT COUNT(DISTINCT file_id) FROM archive_snapshot WHERE nick='se'").fetchone()[0]
+                latest=_latest_snapshot_archive(c,'se')
+                n_last=c.execute("SELECT COUNT(*) FROM archive_snapshot_v WHERE nick='se' AND archive=?",(latest,)).fetchone()[0]
+                n_diff=c.execute("SELECT COUNT(*) FROM diff_index WHERE nick='se'").fetchone()[0]
+                n_read=c.execute("SELECT COUNT(DISTINCT sf.id)\n"+_ARCHIVE_SNAPSHOT_V_FROM+" WHERE s.nick='se' "+_snap_notin('','','s.nick','sf.path')).fetchone()[0]   # versions que Search lit
+                n_dirs=len({os.path.dirname(c.codec.decode_path(r[0])) for r in c.execute("SELECT path FROM snapshot_file WHERE nick='se'")})
+                n_segs=max(len(c.codec.decode_path(r[0]).split('/')) for r in c.execute("SELECT path FROM snapshot_file WHERE nick='se'"))
+            finally: c.close()
+            old_dec=globals()['_DEC_MEMO_MAX']; globals()['_DEC_MEMO_MAX']=2   # mémo de chemins complets minuscule : l'ancien algorithme décode chaque ligne, segment par segment
+            try:
+                fresh()
+                with _S128Count() as k: _s128_run('search','se','hosts')
+                res['Search : moins de déchiffrements que de lignes de snapshot, mémos vidés et minuscules']=k.n<n_rows or (k.n,n_rows)
+                res['Search : au moins un déchiffrement par version lue']=k.n>=n_read or (k.n,n_read)
+                res['Search : <= une fois par version + un par dossier distinct + les segments des lignes de diff_index']=k.n<=n_ids+n_dirs*n_segs+n_diff*n_segs or (k.n,n_ids,n_dirs,n_diff)
+                res['Search : plus d\'un déchiffrement par ligne de snapshot : jamais']=k.n<2*n_rows
+                fresh()
+                with _S128Count() as k2: _s128_run('treefind','se',None,'hosts')
+                res['TreeFind : au moins un déchiffrement par chemin du dernier snapshot']=k2.n>=n_last or (k2.n,n_last)
+                res['TreeFind : un nom par chemin + les dossiers + les supprimés, pas un par segment']=k2.n<=n_last+n_dirs*n_segs+n_diff or (k2.n,n_last,n_dirs,n_diff)
+                fresh()
+                with _S128Count() as k3: _s128_run('treefind','se',None,'hosts'); first=k3.n; _s128_run('treefind','se',None,'hosts')
+                res['dossiers : revérifiés zéro fois quand le mémo est chaud']=(k3.n-first)<=n_last+n_diff or (k3.n-first,n_last)
+            finally: globals()['_DEC_MEMO_MAX']=old_dec
+            # comptes EXACTS sur un arbre connu : chaque dossier distinct est déchiffré une fois, y compris sous un ancêtre déjà mémorisé
+            cdx=DbCodec(s128_ctx['dek']); chain=[f'd{i}' for i in range(14)]
+            enc=lambda *segs: cdx.path.encode('/'.join(segs))
+            reqs=[enc('deep',*chain,'f1'),enc('deep',*chain,'f2'),enc('deep','d0','f'),enc('deep','d0','x1','f'),enc('deep','d0','x1','g'),enc('deep','d0','x2','y','f')]
+            with _S128Count() as kx:
+                for r in reqs: cdx.decode_split(r)
+            res['dossiers : 18 dossiers distincts + 6 noms = 24 déchiffrements, chacun une fois (mémo ascendant, ancêtre déjà vu)']=kx.n==24 or kx.n
+            return _s128_verdict(res)
+        check("Search chiffré : une version de fichier est déchiffrée une fois ; TreeFind : un nom par chemin plus un par dossier, mémo chaud sans revérification (story 128)",_s128_count_check)
+        # ── decode_split contre les trois autres décodeurs ──
+        def _s128_out(fn,s):
+            try: return ('ok',fn(s))
+            except DbCodecError as e: return ('err',str(e))
+            except Exception as e: return ('exc',type(e).__name__)   # toute sortie anormale = un verdict, jamais l'arrêt du contrôle
+        def _s128_split_join(cd): return lambda s: (lambda pn: pn[1] if pn[0] is None else pn[0]+'/'+pn[1])(cd.decode_split(s))
+        def _s128_ref_decode(pc):
+            """Boucle de PathCodec.decode de 1.0.220 recopiée EN LIGNE (ni decode_segment ni le _b64d courant) : oracle indépendant de la
+            vérification d'un segment, que decode, decode_path_verified et decode_split partagent depuis la row 6."""
+            def f(stored):
+                if stored=='': return ''
+                prev=b'\0'*_PATH_TAG_LEN; segs=[]
+                for part in stored.split('/'):
+                    raw=_s128_ref_b64d(part)
+                    if len(raw)<=_PATH_TAG_LEN: raise DbCodecError("segment trop court")
+                    tag,ct=raw[:_PATH_TAG_LEN],raw[_PATH_TAG_LEN:]
+                    seg=_xor(ct,pc._ks(tag,len(ct)))
+                    if not hmac.compare_digest(_hmac(pc._kp,prev,seg)[:_PATH_TAG_LEN],tag):
+                        raise DbCodecError("tag de segment invalide")
+                    segs.append(seg); prev=tag
+                return b'/'.join(segs).decode('utf-8','surrogateescape')
+            return f
+        def _s128_decoders(dek):
+            cd=DbCodec(dek); pc=cd.path
+            return {'PathCodec.decode':lambda s: pc.decode(s),'decode_path_verified':lambda s: cd.decode_path_verified(s),'decode_split':_s128_split_join(cd),
+                    'boucle 1.0.220 en ligne':_s128_ref_decode(pc)}
+        _s128_ALPHA='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-'
+        def _s128_mut(rnd,s):
+            k=rnd.randrange(6); i=rnd.randrange(len(s)) if s else 0
+            if k==0: return s[:i]+rnd.choice(_s128_ALPHA)+s[i+1:]
+            if k==1: return s[:i]+s[i+1:]
+            if k==2: return s[:i]+rnd.choice(_s128_ALPHA+'/+=')+s[i:]
+            if k==3: return s[:i]+rnd.choice('/+= é\x00')+s[i+1:]
+            if k==4: return s+rnd.choice(['/','//','/x',''])
+            return rnd.choice(['/','','//'])+s
+        def _s128_decode_check():
+            import random
+            _s128_key()
+            res={}; rnd=random.Random(128); dek=s128_ctx['dek']
+            dec=_s128_decoders(dek); pc=DbCodec(dek).path
+            old_max=globals()['_DIR_MEMO_MAX']; globals()['_DIR_MEMO_MAX']=7   # évictions à chaque pas
+            try:
+                valid=[]
+                for _ in range(300):
+                    segs=[bytes(rnd.choice(b'abcXYZ019 .-_%\xe6\x97\xff\xc3\xf0\x9f\x98\x80') for _ in range(rnd.randint(1,20))) for _ in range(rnd.choice([1,1,2,3,5,8,12,30]))]
+                    valid.append(_s128_NB(b'/'.join(segs)))
+                valid+=['a','a/b','é/日本']+[_s128_NB(bytes([b])) for b in range(1,256) if b!=47]
+                rnd.shuffle(valid); bad=[]
+                for p in valid:
+                    e=pc.encode(p)
+                    if not e: continue
+                    outs={k:_s128_out(f,e) for k,f in dec.items()}
+                    if len(set(outs.values()))!=1 or outs['PathCodec.decode']!=('ok',p): bad.append((p[:20],outs))
+                res['valides : 4 décodeurs, même chemin']=not bad or bad[:2]
+                res['chaîne vide']=all(_s128_out(f,'')==('ok','') for f in dec.values())
+                base=[pc.encode(p) for p in ['etc/hosts','a/b/c/d','é/日本/x.log','x','deep/d0/d1/d2/d3/hosts','a/b','nb/'+_s128_NB(b'\xe6\x97')+'/hosts']]
+                bad=[]; n_err=0
+                for it in range(3000):
+                    s=rnd.choice(base)
+                    for _ in range(rnd.choice([1,1,1,2])): s=_s128_mut(rnd,s)
+                    outs={k:_s128_out(f,s) for k,f in dec.items()}
+                    n_err+=outs['PathCodec.decode'][0]=='err'
+                    if len(set(outs.values()))!=1: bad.append((s[:40],outs))
+                    if it%7==0: _s128_out(dec['decode_split'],rnd.choice(base))      # le mémo se remplit de dossiers valides entre les altérés
+                res['altérés (1 ou 2 mutations) : même verdict et même message']=not bad or bad[:2]
+                res['altérés : la plupart détectés (le fuzz n\'est pas vide)']=n_err>750 or n_err
+                bad=[]
+                for p in ['a/b/c','é/日本/x','deep/dd/ee/ff']:
+                    e=pc.encode(p)
+                    for i in range(len(e)):
+                        for ch in _s128_ALPHA+'/+= ':
+                            s=e[:i]+ch+e[i+1:]
+                            o_={k:_s128_out(f,s) for k,f in dec.items()}
+                            if len(set(o_.values()))!=1: bad.append((p,i,ch,o_))
+                res['exhaustif : tout caractère à toute position de 3 chemins']=not bad or bad[:3]
+                parts=[b'\xe6\x97',b'\x97',b'\xe6',b'\xf0\x9f',b'\x98\x80',b'a',b'\xc3',b'\xa9',b'\xff']; bad=[]
+                for a in parts:
+                    for b in parts:
+                        for c in parts:
+                            e=pc.encode(_s128_NB(a+b'/'+b+b'/'+c))
+                            o_={k:_s128_out(f,e) for k,f in dec.items()}
+                            if len(set(o_.values()))!=1: bad.append((a,b,c,o_))
+                res['octets UTF-8 coupés aux « / » (729 combinaisons) : même texte']=not bad or bad[:2]
+                deep='/'.join(['s']*2500)
+                res['chemin de 2 500 segments : itératif']=_s128_out(dec['decode_split'],pc.encode(deep))==('ok',deep)
+            finally: globals()['_DIR_MEMO_MAX']=old_max
+            return _s128_verdict(res)
+        check("decode_split == PathCodec.decode == decode_path_verified == boucle 1.0.220 en ligne : valides, altérés, exhaustif, octets UTF-8 coupés, 2 500 segments, mémo de 7 dossiers (story 128)",_s128_decode_check)
+        # ── greffes, mémo chaud, deux altérations, échec répété : messages attendus FIXÉS ici (pas lus d'une référence) ──
+        def _s128_flip(s,i): return s[:i]+('A' if s[i]!='A' else 'B')+s[i+1:]
+        def _s128_graft_check():
+            _s128_key()
+            res={}; cd=DbCodec(s128_ctx['dek']); pc=cd.path
+            def msg(codec,stored):
+                try: codec.decode_split(stored); return 'accepté'
+                except DbCodecError as e: return str(e)
+                except Exception as e: return 'exception '+type(e).__name__
+            A=pc.encode('p1/q/hosts').split('/'); B=pc.encode('p2/zz/hosts').split('/')
+            cd.decode_split('/'.join(A)); cd.decode_split('/'.join(B))     # mémo chaud : les deux dossiers valides sont mémorisés
+            res['segment de dossier valide greffé sous un autre dossier']=msg(cd,'/'.join([B[0],A[1],A[2]]))=="tag de segment invalide" or msg(cd,'/'.join([B[0],A[1],A[2]]))
+            res['nom valide greffé sous un autre dossier valide']=msg(cd,'/'.join([B[0],B[1],A[2]]))=="tag de segment invalide" or msg(cd,'/'.join([B[0],B[1],A[2]]))
+            res['dossier de 1er niveau greffé sous un autre']=msg(cd,'/'.join([A[1],A[2]]))=="tag de segment invalide" or msg(cd,'/'.join([A[1],A[2]]))
+            cd2=DbCodec(s128_ctx['dek']); cd2.decode_split(pc.encode('d/e/f'))   # seul « d » (et « d/e ») sont mémorisés
+            e=pc.encode('d/e/f').split('/'); e2=_s128_flip(e[1],len(e[1])-2)   # corps du 2e niveau altéré (avant-dernier caractère : hors du tag de 16 caractères), tag intact
+            res['descendant altéré sous un ancêtre mémorisé']=msg(cd2,'/'.join([e[0],e2,e[2]]))=="tag de segment invalide" or msg(cd2,'/'.join([e[0],e2,e[2]]))
+            cd3=DbCodec(s128_ctx['dek']); cd3.decode_split(pc.encode('d/e'))
+            res['corps de dossier altéré, tag intact, mémo chaud']=msg(cd3,'/'.join([e[0],e2,e[2]]))=="tag de segment invalide" or msg(cd3,'/'.join([e[0],e2,e[2]]))
+            cd4=DbCodec(s128_ctx['dek']); cd4.decode_split('/'.join(A))
+            res['tag de dossier altéré, mémo chaud']=msg(cd4,'/'.join([_s128_flip(A[0],0)]+A[1:]))=="tag de segment invalide" or msg(cd4,'/'.join([_s128_flip(A[0],0)]+A[1:]))
+            tamp_dir='/'.join([A[0]+'!',A[1],A[2]])    # dossier hors alphabet, nom valide (sous le vrai dossier)
+            cd5=DbCodec(s128_ctx['dek']); cd5.decode_split('/'.join(A))
+            r1=msg(cd5,tamp_dir); r2=msg(cd5,tamp_dir); r3=msg(cd5,'/'.join(A))
+            res['échec répété : même message, jamais accepté']=(r1==r2=="caractère hors alphabet" and r3=='accepté') or (r1,r2,r3)
+            cd6=DbCodec(s128_ctx['dek'])
+            res['deux altérations : dossier (tag) puis nom (hors alphabet) -> le dossier d\'abord']=msg(cd6,'/'.join([_s128_flip(A[0],0),A[1],A[2]+'!']))=="tag de segment invalide" or msg(cd6,'/'.join([_s128_flip(A[0],0),A[1],A[2]+'!']))
+            res['deux altérations : dossier (hors alphabet) puis nom (tag) -> le dossier d\'abord']=msg(cd6,'/'.join([A[0]+'!',A[1],_s128_flip(A[2],0)]))=="caractère hors alphabet" or msg(cd6,'/'.join([A[0]+'!',A[1],_s128_flip(A[2],0)]))
+            other=DbCodec(_enc_header_build('autre','siv1','light')[1])
+            m_other=msg(other,'/'.join(A))
+            res['mémos isolés entre codecs de clés différentes : refus, mémos distincts et restés vides']=(m_other=="tag de segment invalide" and other._dir_memo is not cd._dir_memo
+                and not other._dir_memo and other._last==(None,None,None)) or (m_other,other._dir_memo is cd._dir_memo,len(other._dir_memo))
+            cd7=DbCodec(s128_ctx['dek']); cd7.decode_split('/'.join(A))
+            res['nom altéré (tag) sous le dernier dossier servi']=msg(cd7,'/'.join([A[0],A[1],_s128_flip(A[2],0)]))=="tag de segment invalide" or msg(cd7,'/'.join([A[0],A[1],_s128_flip(A[2],0)]))
+            res['nom altéré (corps) sous le dernier dossier servi']=msg(cd7,'/'.join([A[0],A[1],_s128_flip(A[2],len(A[2])-2)]))=="tag de segment invalide" or msg(cd7,'/'.join([A[0],A[1],_s128_flip(A[2],len(A[2])-2)]))
+            res['un chemin valide reste accepté après tous ces échecs']=msg(cd7,'/'.join(A))=='accepté'
+            return _s128_verdict(res)
+        check("greffes de segments valides sous un autre dossier, mémo chaud, deux altérations, échec répété : messages attendus fixés (story 128)",_s128_graft_check)
+        # ── altérations de bases : message attendu FIXÉ par nature, TreeFind et Search ──
+        def _s128_alterations():
+            _s128_bases()
+            sg=lambda s: s.rsplit('/',1)[-1]
+            def tag_last(s): i=len(s)-len(sg(s)); return _s128_flip(s,i)
+            def body_last(s): return _s128_flip(s,len(s)-2)
+            def tag_dir(s): return _s128_flip(s,0)
+            def body_dir(s): p=s.split('/'); return '/'.join([_s128_flip(p[0],len(p[0])-2)]+p[1:])
+            def mid_dir(s): p=s.split('/'); return '/'.join(p[:1]+[_s128_flip(p[1],len(p[1])-2)]+p[2:])
+            def off_alpha(s): return s[:-1]+'!'
+            def noncanon(s): return s[:-1]+'B'
+            def empty_seg(s): return s.replace('/','//',1)
+            def trailing(s): return s+'/'
+            def leading(s): return '/'+s
+            def too_short(s): return s.rsplit('/',1)[0]+'/AAAA'
+            def len1(s): p=sg(s); k=(1-len(p))%4; return s+'A'*(k if k else 4)
+            def permuted(s): return '/'.join(reversed(s.split('/')))
+            M=[('tag du nom',tag_last,"tag de segment invalide"),('corps du nom',body_last,"tag de segment invalide"),('tag du 1er dossier',tag_dir,"tag de segment invalide"),
+               ('corps du 1er dossier',body_dir,"tag de segment invalide"),('corps du dossier du milieu',mid_dir,"tag de segment invalide"),
+               ('hors alphabet',off_alpha,"caractère hors alphabet"),('non canonique',noncanon,"encodage non canonique"),('segment vide',empty_seg,"segment trop court"),
+               ('« / » final',trailing,"segment trop court"),('« / » initial',leading,"segment trop court"),('segment trop court',too_short,"segment trop court"),
+               ('longueur = 1 mod 4',len1,"longueur invalide"),('segments permutés',permuted,"tag de segment invalide")]
+            res={}
+            def attempt(table,col,logical,fn,nick,cmds,expect,label):
+                pc=DbCodec(s128_ctx['dek']).path; enc=pc.encode(logical)
+                cn=sqlite3.connect(s128_path[nick])
+                try:
+                    rid,orig=cn.execute(f"SELECT id,{col} FROM {table} WHERE {col}=?",(enc,)).fetchone()
+                    cn.execute(f"UPDATE {table} SET {col}=? WHERE id=?",(fn(orig),rid)); cn.commit()
+                finally: cn.close()
+                try:
+                    want=f"{nick}: chemin stocké illisible ({expect}) — base altérée ou clé incorrecte"
+                    for what,meth,args in cmds:
+                        got=_s128_run(meth,nick,*args)
+                        ref=(_s128_ref_treefind(nick,*args) if meth=='treefind' else _s128_ref_search(nick,*args))
+                        if got!={'error':want}: res[f"{label} {what}"]=('attendu',expect,'obtenu',str(got.get('error',got))[:90] if isinstance(got,dict) else 'liste')
+                        elif ref!={'error':want}: res[f"{label} {what} (référence 1.0.220)"]=str(ref)[:90]
+                finally:
+                    cn=sqlite3.connect(s128_path[nick])
+                    try: cn.execute(f"UPDATE {table} SET {col}=? WHERE id=?",(orig,rid)); cn.commit()
+                    finally: cn.close()
+            snapcmds=[('TreeFind','treefind',(None,'*')),('Search','search',('hosts',None,None)),('Search ALL','search',('*','ALL',None))]
+            for name,fn,expect in M:
+                attempt('snapshot_file','path',s128_target,fn,'se',snapcmds,expect,f"snapshot {name}")
+            diffcmds=[('TreeFind','treefind',(None,'*')),('Search','search',('hosts',None,None))]
+            for name,fn,expect in M:
+                attempt('diff_index','path',s128_target_gone,fn,'se',diffcmds,expect,f"supprimé {name}")
+            # deux lignes altérées : le snapshot (segment trop court) ET un supprimé (tag invalide) — TreeFind lit les supprimés d'abord
+            # (flux, 1.0.223 : le premier défaut rencontré peut différer de 1.0.220, qui lisait le snapshot d'abord), Search : diff_index d'abord
+            pc=DbCodec(s128_ctx['dek']).path
+            cn=sqlite3.connect(s128_path['se'])
+            try:
+                rs,os_=cn.execute("SELECT id,path FROM snapshot_file WHERE path=?",(pc.encode(s128_target),)).fetchone()
+                rd,od=cn.execute("SELECT id,path FROM diff_index WHERE path=?",(pc.encode(s128_target_gone),)).fetchone()
+                cn.execute("UPDATE snapshot_file SET path=? WHERE id=?",(too_short(os_),rs)); cn.execute("UPDATE diff_index SET path=? WHERE id=?",(tag_last(od),rd)); cn.commit()
+            finally: cn.close()
+            try:
+                for meth,args in (('treefind',(None,'*')),('search',('hosts',None,None))):
+                    got=_s128_run(meth,'se',*args)
+                    if got!={'error':"se: chemin stocké illisible (tag de segment invalide) — base altérée ou clé incorrecte"}: res[f"deux lignes altérées {meth}"]=str(got)[:100]
+            finally:
+                cn=sqlite3.connect(s128_path['se'])
+                try: cn.execute("UPDATE snapshot_file SET path=? WHERE id=?",(os_,rs)); cn.execute("UPDATE diff_index SET path=? WHERE id=?",(od,rd)); cn.commit()
+                finally: cn.close()
+            res['base restaurée : TreeFind == référence']=_s128_run('treefind','se',None,'hosts')==json.loads(json.dumps(_s128_ref_treefind('se',None,'hosts'))) or 'écart'
+            return _s128_verdict(res)
+        check("bases altérées : TreeFind et Search rendent le message attendu fixé par nature d'altération (13 natures, snapshot et supprimés), deux lignes altérées (story 128)",_s128_alterations)
+        # ── _b64d ──
+        def _s128_b64_check():
+            import random
+            res={}; rnd=random.Random(64); n=0; bad=[]
+            def out(f,s):
+                try: return ('ok',f(s))
+                except DbCodecError as e: return ('err',str(e))
+                except Exception as e: return ('exc',type(e).__name__)
+            for L in (0,1,2,3):
+                for t in itertools.product(_s128_ALPHA,repeat=L):
+                    s=''.join(t); n+=1
+                    if out(_s128_ref_b64d,s)!=out(_b64d,s): bad.append(s)
+            res['exhaustif jusqu\'à 3 caractères']=not bad or bad[:3]; bad=[]
+            for _ in range(20000):
+                L=rnd.randint(4,40); s=''.join(rnd.choice(_s128_ALPHA) for _ in range(L))
+                if rnd.random()<0.1: i=rnd.randrange(L); s=s[:i]+rnd.choice('+/=! é\n')+s[i+1:]
+                n+=1
+                if out(_s128_ref_b64d,s)!=out(_b64d,s): bad.append(s)
+            res['aléatoires, avec caractères hors alphabet']=not bad or bad[:3]; bad=[]
+            for L in (2,3,6,7,10,11,18,19):
+                for last in _s128_ALPHA:
+                    s=''.join(rnd.choice(_s128_ALPHA) for _ in range(L-1))+last
+                    if out(_s128_ref_b64d,s)!=out(_b64d,s): bad.append(s)
+            res['chaque dernier caractère, longueurs 2 et 3 mod 4 : bits de bourrage']=not bad or bad[:3]
+            res['types étrangers (None, bytes, int, \\n final)']=all(out(_s128_ref_b64d,s)==out(_b64d,s) for s in (None,b'AA',12,'AA\n','A\n'))
+            return _s128_verdict(res)
+        check("_b64d : forme canonique par les bits de bourrage == ré-encodage (référence dans le code), exhaustif court, aléatoire, derniers caractères (story 128)",_s128_b64_check)
+        # ── jointure de Search == vue ──
+        def _s128_join_check():
+            _s128_bases()
+            res={}
+            res['la vue est construite sur le texte partagé']=_ARCHIVE_SNAPSHOT_V_SQL.endswith(_ARCHIVE_SNAPSHOT_V_FROM) or 'texte différent'
+            for nk in ('sp','se'):
+                c=_open_db(s128_path[nk],nick=nk,role='read')
+                try:
+                    q_view="SELECT nick,archive_date,archive,'présent',path,NULL,size FROM archive_snapshot_v WHERE nick=? "+_snap_notin('','')
+                    q_join=_snap_enc_sql('','','')   # la requête que search() exécute, pas une copie
+                    a=sorted(c.execute(q_view,[nk]).fetchall(),key=repr); b=sorted((r[:7] for r in c.execute(q_join,[nk])),key=repr)
+                    res[f"{nk} mêmes lignes (vue et jointure)"]=(a==b and len(a)>100) or (len(a),len(b))
+                    pa=[r[-1] for r in c.execute("EXPLAIN QUERY PLAN "+q_view,[nk])]; pb=[r[-1] for r in c.execute("EXPLAIN QUERY PLAN "+q_join,[nk])]
+                    res[f"{nk} même plan"]=pa==pb or (pa,pb)
+                    res[f"{nk} aucun balayage de archive_snapshot_v ni de snapshot_file"]=not [x for x in pb if re.search(r'SCAN (sf|snapshot_file)\b',x)] or pb
+                finally: c.close()
+            return _s128_verdict(res)
+        check("Search chiffré : la jointure partage le texte de la vue archive_snapshot_v, mêmes lignes, même plan (story 128)",_s128_join_check)
+        # ── story 128 : fin ──
         def _pragma_ok():
             cp=_open_db(bhq.db.get_diff_db('qp'),nick='qp'); ce=_open_db(bhq.db.get_diff_db('qe'),nick='qe')
             try: return cp.execute("SELECT 'a' LIKE 'A'").fetchone()[0]==1 and ce.execute("SELECT 'a' LIKE 'A'").fetchone()[0]==0
@@ -33955,7 +34592,7 @@ print(json.dumps(dict(pw=pw)))
                 except OSError: return False
             def gone(): time.sleep(0.5); k=kids(); return k,bool(kids(False)) and not any(alive(x) for x in k)
             try:
-                t0=time.monotonic(); ko=_q_run(b.index,'ix',budget=6,natures=['diff']); dt=time.monotonic()-t0; k,ok=gone()
+                t0=time.monotonic(); ko=_q_run(b.index,'ix',budget=12,natures=['diff']); dt=time.monotonic()-t0; k,ok=gone()   # 1.0.223 : 12 s (6 s : sous swap, l'enfant Python tué avant d'écrire son PID, fullcheck 226)
                 # 1.0.181 (revue) : tête (borg) morte au SIGTERM, seuls ses descendants tués -> jamais « arrêté par SIGKILL »
                 res['Index : diff tué, arbre']=(ok and bool(kids(True)) and dt<35 and 'arrêt des diffs en cours' in ko
                                               and 'arrêté par SIGKILL' not in ko,round(dt,1),k)
@@ -34046,9 +34683,9 @@ print(json.dumps(dict(pw=pw)))
                 for x in kids():
                     with contextlib.suppress(OSError): os.kill(x,9)
                 with contextlib.suppress(OSError): os.unlink(pidf)
-                t0=time.monotonic(); ko=_q_run(b.index,'ix',budget=6,natures=['diff']); dt=time.monotonic()-t0; k,ok=gone()
-                # budget 6 s + délai de grâce ≥ 4 s avant SIGKILL (revue : borne basse)
-                res['Index : borg récolté, enfant restant']=(ok and 10<=dt<40 and 'arrêt des diffs en cours' in ko
+                t0=time.monotonic(); ko=_q_run(b.index,'ix',budget=12,natures=['diff']); dt=time.monotonic()-t0; k,ok=gone()   # 1.0.223 : 12 s (6 s : sous swap, l'enfant Python tué avant d'écrire son PID, fullcheck 226)
+                # budget 12 s + délai de grâce ≥ 4 s avant SIGKILL (revue : borne basse)
+                res['Index : borg récolté, enfant restant']=(ok and 16<=dt<46 and 'arrêt des diffs en cours' in ko
                                                              and 'arrêté par SIGKILL' not in ko,round(dt,1),k)   # borg sorti : pas dit
             finally:
                 for x in kids():
@@ -35317,7 +35954,7 @@ print(json.dumps(dict(pw=pw)))
             _q_run(b.index,'rb'); ref=_rb_outs(b,'rb'); live=b.db.get_diff_db('rb'); sp=_rb_sp(b,'rb')
             l0=_rb_rows(live,_RB_LIVE)
             _ix_slow(ctx,'ALL',0.4)
-            runs=0; same=True; mono=True; seen=False; prev={}; st_ok=False
+            runs=0; same=True; mono=True; seen=False; prev={}; st_ok=False; stall=0; last_prog=None
             try:
                 bud=6   # 1.0.145 : 3 s ne couvrent plus borg list + point de taille + une unité (~1,1 s par borg ralenti sous charge)
                 while runs<40:
@@ -35329,10 +35966,15 @@ print(json.dumps(dict(pw=pw)))
                     st_ok=st_ok or bool(st and st.get('state')=='partial')
                     # fantôme complet : budget large pour la bascule (sous charge, 3 s ne couvrent plus le borg list final)
                     if st and st.get('state')=='complete': bud=60
+                    # 1.0.223 : 3 tranches sans avancée -> budget doublé (60 s au plus) ; fullcheck 225 (3.10, machine en swap) : 40 tranches
+                    # de 6 s, pairs_done 0/3 — aucune unité ne tenait dans le budget, chaque tranche refaisait la même
+                    prog=st and (st.get('pairs_done'),st.get('stats_done'),st.get('snapshot'),st.get('state'))
+                    stall=stall+1 if prog==last_prog else 0; last_prog=prog
+                    if stall>=3: bud=min(bud*2,60); stall=0
             finally: _ix_slow(ctx,None,0)
             st_after=b._status_one('rb').get('rebuild')
             ok=(runs>1 and seen and same and mono and st_ok and st_after is None and not os.path.exists(sp) and _rb_outs(b,'rb')==ref)
-            if not ok: print(f"  tranches : {runs} tranches, servie intacte {same}, monotone {mono}, Status {st_ok}/{st_after}, "
+            if not ok: print(f"  tranches : {runs} tranches (dernier budget {bud} s), servie intacte {same}, monotone {mono}, Status {st_ok}/{st_after}, "
                              f"fantôme {os.path.exists(sp)}, identique {_rb_outs(b,'rb')==ref}")
             return ok
         def _rb_restricted_warn():
