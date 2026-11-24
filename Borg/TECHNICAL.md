@@ -1695,6 +1695,62 @@ Chaque nick est évalué indépendamment — un rapport multi-nick peut mixer de
 
 ---
 
+## `Report --summary` : le résumé seul (1.0.225, story 104c)
+
+Besoin (étude de la page de garde de borgHelperWWW, `work/s104/etude.md` § 1.3, 2.4) : la page de garde ne lit que `summary`, mais
+`Report -o -j` calculait les comptes de modifications de TOUTES les archives (`_diff_stats_for_nick` sur tout `diff_index`, `_hl_get`/`_hl_adjust`
+par paire, comptes par inode à la volée pour chaque paire sans valeur gardée) et sérialisait toutes les archives.
+
+**Un seul code, deux profondeurs.** `report_offline(…, summary_only=True)` joue LA MÊME boucle que le Report complet (mêmes lignes d'état
+sur stderr, mêmes codes de sortie, pour ce qui concerne la dernière archive — écarts voulus plus bas —, mêmes marques : `_bkp_live`, `_report_space`, `_report_space_mark`, `_bkp_absent_mark`, dépôt absent,
+`_stats_error`, nick en erreur isolé) ; seules changent les lectures de `prep_report_from_db(nick, summary_only=True)` :
+
+| | Report -o | Report --summary |
+|---|---|---|
+| `archive_stats` | même SELECT (même ordre, mêmes égalités de date), toutes les lignes | même SELECT, seules les deux dernières lignes servent (dernière + précédente pour `size_delta_last`) |
+| mesures (`history.db`), `repo_stats`, `dfRepo` | inchangés | inchangés |
+| comptes de modifications | `_diff_stats_for_nick(nick)` : toutes les archives | `_diff_stats_for_nick(nick, archives=[dernière])` : `_hl_get(archives=[dernière])`, donc `_hl_adjust` de cette paire seule si sa valeur n'est pas gardée |
+| `backups`, `Prunable`, `Totaux` par nick, `filtrer_lignes` | calculés, affichés | jamais construits (`tbkps` vide) |
+
+La ligne est la même valeur pour valeur : la correction par inode d'une paire ne dépend que de ses deux archives et de leurs snapshots (`nick_h`,
+`snap_miss` sont relus pour le nick entier dans les deux chemins). `--summary` ajoute une clé privée `_raw` ({archive, last_date}) à la ligne,
+retirée par `report_offline` avant toute mise en forme.
+
+**Sortie.** Texte : `prettyTabelise(reshos)` — le premier tableau du Report complet, sans les listes de sauvegardes (`-l` : sa table de tête).
+`-j` : `{borghelper_version, summary, raw}` — `summary` == celui de `Report -o -j` (clés, ordre, valeurs), `raw` par nick à ligne ordinaire
+(pas pour « diff.db absent », « Aucune archive indexée », base illisible, ligne d'erreur, ni quand la dernière archive n'a pas de date :
+`d2DateNSince` ne saurait qu'en faire) : `archive`, `last_date` (ISO, tel que `archive_stats`), `max_age_bkp` (flottant,
+`report_max_age(cfg)`, valeur EFFECTIVE du nick : clé du nick, puis `[DEFAULT]`, défaut 25 ; `null` pour `inf` et `nan`
+(acceptés par `float()`, mais NaN et Infinity ne sont pas du JSON : l'appelant prend « jamais en retard », `float('inf')`) ; `-inf` (toujours en
+retard) est ramené à `-1e308`, même verdict), `depuis_h` (flottant, à l'instant
+du calcul).
+
+**Écarts voulus avec `Report -o`** (le résumé lit moins) : (a) une erreur SQLite réelle qui ne touche que des lignes d'une paire plus ancienne
+(`diff_index`, snapshots lus par `_hl_adjust` en arriéré, exclus) donne `[ERREUR] SQLite error` et « — » dans le Report complet, rien dans le
+résumé ; (b) `DISPLAY_BKP` illisible : le Report complet lève `ValueError` (`int()` sur la dernière valeur du rc, après le résumé), `--summary`
+répond 0 (contrôle : nick `p1`, écart écrit en dur). Option `--s` : `getopt` la tient pour ambiguë (`--sans-ecraser`, `--summary`) ; `_getopt_msg` dit
+lesquelles, code 2 ; `--sa` et `--su` sont résolues. `-N` est sans effet. `--summary` implique `-o` : jamais `report()`, jamais borg.
+
+**Mise en forme partagée (fonctions jumelles interdites).** « depuis » (`%.2f h`), le retard (`depuis > MAX_AGE_BKP`, strict) et la marque
+`***<nick>` (ou nick en rouge en HTML) sont posés par `report_age_mark(row, nick, depuis, maxage, htrep, errhost)` — appelée une fois par
+`report_offline` et une fois par `report` (plus aucune copie) —, la clé par `report_max_age(cfg)`. borgHelperWWW (story 104d) reçoit le
+résumé calculé à un instant T avec `raw` ; au service il refait `since = d2DateNSince(raw['last_date'])['since']` puis
+`report_age_mark(ligne, nick, since, raw['max_age_bkp'])` : le même texte et le même retard que le Report complet de ce moment, sans
+recalcul de la facette (`max_age_bkp` null : passer `float('inf')`). La fonction ne retire jamais un `***` déjà posé (l'heure ne fait qu'avancer) ;
+en HTML (`htrep`) `errhost` est obligatoire — `ValueError` sinon, jamais un retard sans marque.
+
+**Coût** (mesuré, `work/s104/mesure-104c.md`) : le Report est proportionnel au nombre d'archives (comptes de toutes les paires, JSON de
+toutes les archives) ; le résumé seul ne lit que la dernière paire et n'écrit que la ligne de chaque nick.
+
+**Contrôles** « … (story 104c) » : résumé seul == summary du Report complet nick par nick sur 20 bases (sans base, sans archive, chiffré,
+dépôt absent, comptes par inode arriérés / gardés / gardés sauf la dernière paire / snapshot absent, stockage presque plein, Bkp en cours,
+en retard, MAX_AGE_BKP propre, comptes illisibles, base illisible, une seule archive, MAX_AGE_BKP `inf`/`nan`, dernière archive sans date, deux dernières archives de même date, `DISPLAY_BKP` illisible) et sur un balayage de 8 bases tirées au hasard ; une comparaison en processus NEUFS (stderr, code, summary) ;
+une seule paire lue (espions de `_diff_stats_for_nick`, `_hl_get`, `_hl_adjust` et relevé SQL de chaque connexion) ; CLI ; mise en forme
+partagée et contrat de la 104d. Aucun ne dépend de la vitesse de la machine : heure de référence, df, état d'alerte et minute du Bkp
+fixés (`d2DateNSince`, `_bkp_running_readable`, `_state_cites`, df factice remplacés), aucune échéance.
+
+---
+
 ## Chiffrement des bases — fondations (1.0.100)
 
 Règle : le code métier ne manipule que des chemins logiques, seul le chemin stocké entre en SQL, et le mode d'une base

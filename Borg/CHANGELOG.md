@@ -1,5 +1,51 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.225 — `Report --summary` : le résumé seul (dernière archive, hors ligne), mise en forme du retard partagée — 2026-11-24
+
+Story 104c (étude de la page de garde de borgHelperWWW, `work/s104/etude.md` § 1.3, 2.4 ; décisions de l'utilisateur du 2026-11-24 : option
+`--summary` (Q104c-1), texte aussi = le tableau de résumé seul (Q104c-2 A), `--summary` implique `-o` (Q104c-3 A) ; `--s` refusé). Sans l'option, la
+sortie du Report (texte, `-j`, `-l`, `-o`) et ses codes de sortie sont inchangés octet pour octet.
+
+- **`Report --summary`** (nouvelle option longue de Report) : la ligne de résumé de chaque nick — dernière archive, précédente pour le delta de taille —
+  sans la liste des sauvegardes. **Toujours hors ligne** (base seule, jamais borg ni `report()`), avec ou sans `-o`. Texte : le premier tableau du
+  Report (`-o`), ligne pour ligne ; `-l` : sa table de tête ; `-N` sans effet. **Mêmes codes de sortie et mêmes lignes d'état (stderr) que `Report -o`
+  pour ce qui concerne la dernière archive** (c'est la même boucle `report_offline`, avec `summary_only=True` : `_bkp_live`, stockage presque plein, dépôt
+  absent, client absent, comptes illisibles, nick en erreur isolé…). Deux écarts voulus, le résumé lisant moins : une erreur de lecture qui ne touche que
+  des archives plus anciennes n'apparaît que dans le Report complet ; une `DISPLAY_BKP` illisible fait échouer le Report complet (après le résumé), pas `--summary`.
+- **`-j --summary`** : `{borghelper_version, summary, raw}`. `summary` = l'objet `summary` de `Report -o -j` (mêmes clés, même ordre, mêmes valeurs, même
+  `XX%nb / taille` : les deux `_fmt_stats` ne bougent pas) ; `raw`, par nick à ligne ordinaire : `archive`, `last_date` (ISO de `archive_stats`),
+  `max_age_bkp` (MAX_AGE_BKP effectif, flottant ; **`null` pour `inf` et `nan`** — NaN et Infinity ne sont pas du JSON : jamais en retard ; `-inf`, toujours en retard, devient `-1e308`) et `depuis_h` —
+  de quoi refaire « depuis » et le retard au service sans relancer le rapport (borgHelperWWW, story 104d). Pas d'entrée `raw` quand la dernière archive n'a
+  pas de date (la ligne est servie telle quelle). `backups` n'existe pas : ~14,5 Ko à 30 nicks, contre 150 à 450 Ko pour le Report complet des petits bacs de
+  mesure (530 Ko à 30 nicks réalistes).
+- **Une seule paire lue.** `prep_report_from_db(nick, summary_only=True)` ne garde que les deux dernières lignes d'`archive_stats` (même SELECT, donc même
+  dernière archive, égalités de date comprises : contrôle) et appelle `_diff_stats_for_nick(nick, archives=[dernière])` : `_hl_get` et, pour une paire sans valeur
+  gardée (arriéré des comptes par inode), `_hl_adjust` de cette paire seulement ; aucune liste de sauvegardes ni totaux par nick.
+- **Mesure** (`work/s104/mesure-104c.md`, petits bacs : `df` à 95 %, R30 non rejoué ; en processus, 30 nicks) : le résumé seul coûte 0,46-0,52 s de CPU quel que
+  soit le volume (prototype C de l'étude : 0,44 s) ; le Report complet 0,57 s (gardé) à 1,31 s (arriéré) sur le profil U30, soit x2,8 à l'arriéré ; octets
+  x10 à x31. **Attendu d'après l'étude à 30 nicks réalistes (R30) : x4,6 de CPU (gardé), bien davantage à l'arriéré — non mesuré ici.**
+- **Une seule mise en forme du retard (fonctions jumelles interdites).** `report_age_mark(row, nick, depuis, maxage, htrep, errhost)` pose « depuis »
+  (`%.2f h`), la marque `***<nick>` (ou le nick en rouge en HTML) et rend 1 en retard — appelée par `report_offline`, par `report` et, plus tard, par
+  borgHelperWWW avec `d2DateNSince(raw['last_date'])['since']` et `raw['max_age_bkp']` (null : `float('inf')`) ; en HTML `errhost` est obligatoire
+  (`ValueError` : jamais un retard sans marque) ; `report_max_age(cfg)` lit MAX_AGE_BKP (clé du nick ou `[DEFAULT]`, défaut 25, flottant). Plus aucune copie de
+  cette logique dans `report` et `report_offline` (contrôle de source). Le retard reste strict (`depuis > MAX_AGE_BKP`) et ne se défait jamais.
+- Aide `-H Report` (option, exemple, description), `_CLI_LONG_OWNER` (`--summary` réservé à Report : « [ERREUR] Stats : --summary réservé à Report », code 2), README
+  (option, sortie), TECHNICAL (« `Report --summary` : le résumé seul »), LIBRARY (`report_offline(summary_only=…)`, `report_age_mark`, `report_max_age`).
+  **`--s` seul est refusé** (ambigu entre `--sans-ecraser` et `--summary`) : « option --s ambiguë (plusieurs options longues commencent ainsi : --sans-ecraser ou
+  --summary) », code 2 ; `--su` suffit pour `--summary`, `--sa` est `--sans-ecraser` (refusé par Report). Toute option longue ambiguë dit maintenant ses candidates.
+- **Contrôles** « … (story 104c) » (5) : résumé seul == `summary` du Report complet, nick par nick, sur 21 bases (sans base, sans archive, chiffré, dépôt absent,
+  comptes par inode arriérés / gardés / gardés sauf la dernière paire / snapshot absent, stockage presque plein, Bkp en cours, en retard, MAX_AGE_BKP propre,
+  `inf`, `nan` et `-inf`, comptes illisibles, base illisible, une seule archive, dernière archive sans date, deux dernières archives de même date, `DISPLAY_BKP`
+  illisible), JSON strict, texte et HTML (ligne rouge du retard comprise) ; balayage de 8 bases tirées au hasard ; une seule paire lue (espions
+  `_diff_stats_for_nick`, `_hl_get`, `_hl_adjust`, relevé SQL de chaque connexion, témoin du Report complet) ; CLI (`--summary` sans `-o` hors ligne, Report en
+  direct et borg piégés ; `-j`, `-l`, `-N`, refus hors de Report, aide, `--s`/`--sa`/`--su`, comparaison en processus neufs) ; mise en forme partagée et contrat de la
+  104d (ligne + `raw` + `report_age_mark`, 30 h plus tard, == Report complet de ce moment). **Sécurité** : le rc du décor pose `BORG_EXE` = un faux borg qui
+  laisse une trace (jamais un vrai borg, même sous mutant), trace absente affirmée ; les processus neufs ont l'environnement des enfants du selftest (sans `BORG_*`
+  ni `XDG_*` hérités, audit du selftest et `CLEANUP_HOME` gardés, ni DSN Sentry ni passphrase d'exécution). Aucun ne dépend de la vitesse de la machine ni de
+  l'heure réelle : heure de référence, df, état d'alerte et minute du Bkp fixés ; dans les processus neufs, « depuis », « reste » et la marque `***` de `nom`
+  (retard : elle dépend de l'heure) sont écartés de la comparaison ; aucune échéance. Chaque contrôle imprime, en échec, le dict de ses seuls sous-contrôles en échec
+  sur une ligne `{…}` ; une exception inattendue ne laisse que la ligne `FAIL … (erreur)`.
+
 ## borgHelper 1.0.224 — Le rc est analysé une seule fois par processus et par état du fichier (coût quadratique en nombre de nicks retiré) — 2026-11-24
 
 Story 104b (étude de la page de garde de borgHelperWWW, `work/s104/etude.md` § 1.4 ; décision de l'utilisateur du 2026-11-23). Aucune

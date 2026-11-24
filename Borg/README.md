@@ -1421,7 +1421,40 @@ borgHelper -c Report -n ALL -j             # sortie JSON
 borgHelper -c Report -n ALL -o             # mode offline : même résumé que Report, toutes machines (même sans index), aucun appel borg
 borgHelper -c Report -n ALL -o -j          # offline + JSON
 borgHelper -c Report -n ALL -o -N 10       # offline + 10 dernières archives
+borgHelper -c Report -n ALL --summary      # résumé seul (1.0.225) : le tableau de tête, sans listes de sauvegardes, hors ligne
+borgHelper -c Report -n ALL --summary -j   # résumé seul en JSON : {borghelper_version, summary, raw}
 ```
+
+**`--summary`** (1.0.225) : la ligne de résumé de chaque nick — celle de la dernière archive, avec la précédente pour le delta de taille —
+sans la liste des sauvegardes. **Toujours hors ligne** (diff.db et history.db seules, jamais borg), avec ou sans `-o` ; `-N` est sans effet.
+En texte, c'est le premier tableau de `Report -o`, ligne pour ligne ; `-l` : sa table de tête ; **codes de sortie et lignes d'état (stderr)
+identiques à ceux de `Report -o` pour ce qui concerne la dernière archive**, avec deux écarts voulus : une erreur de lecture propre aux
+archives plus anciennes (que `--summary` ne lit pas) n'apparaît que dans `Report -o`, et une `DISPLAY_BKP` illisible fait échouer `Report -o`
+(après le résumé) mais pas `--summary`. Les comptes de modifications ne lisent que la dernière paire d'archives : bien moins de lectures et de
+calcul que `Report -o` quand les archives sont nombreuses (page de garde, supervision). En `-j`, `summary` est exactement celui de
+`Report -o -j` (mêmes clés, mêmes valeurs, même `XX%nb / taille`), et `raw` donne, pour chaque nick à ligne ordinaire, les valeurs brutes
+dont un appelant a besoin pour refaire « depuis » et le retard plus tard sans relancer le rapport :
+
+```json
+{"borghelper_version": "1.0.225",
+ "summary": {"mon-serveur": {"nom": "mon-serveur", "date derniere": "2026/11/24 03:12:08", "depuis": "2.00 h", "duree": "5.50 min",
+                             "derniere": "7.00 MB (+1%)", "taille": "123.46 MB", "recuperable": "", "reste": "1000.00 MB",
+                             "modifications": "50%nb / 6.24 KB"},
+             "Totaux": {"duree": "5.50 min", "derniere": "7.00 MB", "taille": "123.46 MB", "recuperable": "0.00 B", "nom": "Totaux"}},
+ "raw": {"mon-serveur": {"archive": "mon-serveur-2026-11-24T03:12:08", "last_date": "2026-11-24T03:12:08.000000",
+                         "max_age_bkp": 25.0, "depuis_h": 2.0}}}
+```
+
+`raw.last_date` : date ISO de la dernière archive ; `raw.max_age_bkp` : `MAX_AGE_BKP` effectif du nick (heures ; défaut 25 ; **`null`** pour `inf`
+et `nan` — NaN et Infinity ne sont pas du JSON : jamais en retard, l'appelant passe `float('inf')` — ; `-inf` (toujours en retard) devient `-1e308`) ; `raw.depuis_h` : le « depuis » à l'instant du calcul. Pas d'entrée
+`raw` pour un nick sans archive, sans base, en erreur ou à base illisible, ni quand la dernière archive n'a pas de date (sa ligne de `summary` est servie
+telle quelle). En Python (`import borgHelper`) : `report_age_mark(ligne, nick, depuis_h, max_age_bkp, htrep=False, errhost=None)` — `depuis_h` vient
+de `d2DateNSince(raw['last_date'])['since']` — pose « depuis » (`%.2f h`) et la marque `***` de retard exactement comme le rapport ; en HTML (`htrep`),
+`errhost` (liste) est obligatoire (`ValueError` sinon).
+
+Options longues : `--s` seul est ambigu entre `--sans-ecraser` (Restore) et `--summary` : refusé (« option --s ambiguë … : --sans-ecraser ou --summary »,
+code 2). `--su` suffit pour `--summary` ; `--sa` est `--sans-ecraser` (Restore : refusé par Report, « réservé à Restore »). Toute option longue ambiguë
+dit désormais ses candidates (`--h` : « --help ou --history »).
 
 Code retour 1 si un dépôt dépasse `MAX_AGE_BKP` heures depuis la dernière sauvegarde, ou (1.0.209) si le dépôt d'un nick dépasse
 le seuil d'alerte de son stockage (« ⚠ stockage presque plein » dans `reste`, nick en alerte `***`, ligne rouge en HTML — voir

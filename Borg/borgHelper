@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.224"
+Version="1.0.225"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -3617,6 +3617,31 @@ def d2DateNSince(datepourrie):
     since=(now-datelisible).total_seconds()/60/60
     return {'since':since,'date':datelisible.strftime("%Y/%m/%d %H:%M:%S")}
 
+def report_max_age(cfg):
+    """1.0.225 (story 104c) : MAX_AGE_BKP EFFECTIF d'un nick, en heures (clé du nick ou de [DEFAULT], défaut 25) — la valeur dont
+    Report décide du retard. Une valeur illisible lève ValueError, comme avant. Seule lecture de la clé pour Report, avec
+    report -o, report et `Report --summary` ; borgHelperWWW lit la valeur effective dans la sortie `-j --summary` (clé raw)."""
+    maxage=25.0
+    if "MAX_AGE_BKP" in cfg: maxage=float(cfg["MAX_AGE_BKP"])
+    return maxage
+
+def report_age_mark(row,nick,depuis,maxage,htrep=False,errhost=None):
+    """1.0.225 (story 104c) : UNE mise en forme de la fraîcheur d'une ligne de Report — colonne `depuis` « %.2f h » et nick en retard
+    (depuis > maxage : « ***<nick> » en texte et JSON ; HTML : nick ajouté à errhost, ligne en rouge). Rend 1 (en retard : code 1
+    de Report) ou 0. Appelée par report_offline, report (Report complet, `-o`, `--summary`) et, avec la date brute de `raw` de
+    `-j --summary` (d2DateNSince(raw['last_date'])['since']) et son max_age_bkp, par borgHelperWWW au service : jamais une
+    seconde copie de « depuis / *** / %.2f h » (fonctions jumelles, AGENTS.md). Ne retire jamais un « *** » déjà posé (stockage,
+    dépôt absent) : l'heure ne fait qu'avancer, le retard ne se défait pas. En HTML (htrep) `errhost` (liste) est OBLIGATOIRE :
+    sans elle le retard ne laisserait aucune marque visible — ValueError (revue 1 de la story 104c)."""
+    if htrep and errhost is None: raise ValueError("report_age_mark : errhost (liste) obligatoire avec htrep (HTML)")
+    late=depuis>maxage
+    if late:
+        if htrep:
+            if errhost is not None: errhost.append(nick)
+        else: row['nom']=f"***{nick}"
+    row['depuis']=f"{depuis:.2f} h"
+    return 1 if late else 0
+
 def _age_readable(since_hours):
     """'il y a XhYY' depuis un nombre d'heures (float, voir d2DateNSince) — utilisé par Status pour
     l'âge du dernier backup connu."""
@@ -3880,7 +3905,7 @@ def _lower_priority():
 # _CLI_OPTAB[cmd] (ou de _CLI_EARLY[cmd]) hors communes -C -c -d -P, ni plus ni moins (contrôlé par CodecSelfTest) ; chaque
 # exemple est accepté par l'analyseur de main (_help_example_error : getopt, _cli_options, _cli_required).
 _CLI_SHORTOPTS="c:hH:s:n:k:p:r:m:b:B:f:w:W:A:dvjlILC:FSN:ox:DP:RyKXt:T:"
-_CLI_LONGOPTS=["help","rebuild","keys","history","fidele","creux","liens-en-dossiers","par-nom","sans-ecraser"]
+_CLI_LONGOPTS=["help","rebuild","keys","history","fidele","creux","liens-en-dossiers","par-nom","sans-ecraser","summary"]
 # Options acceptées par commande (seule source des options) — contenu inchangé depuis _cli_main (déplacé en 1.0.206).
 _CLI_OPTAB={k:v+'P' for k,v in {
     'stats':'Ccdn','login':'Ccdsnkprm','mount':'Ccdnb','umount':'Ccdn',
@@ -3894,7 +3919,8 @@ _CLI_OPTAB={k:v+'P' for k,v in {
     'storage':'Ccdnj'}.items()}
 # Options longues de commande : réservées à une seule commande (_cli_options).
 _CLI_LONG_OWNER={'--rebuild':'index','--keys':'borgcleanup','--history':'borgcleanup',
-                 '--fidele':'restore','--creux':'restore','--liens-en-dossiers':'restore','--par-nom':'restore','--sans-ecraser':'restore'}   # Restore : 1.0.214 (story 114), --sans-ecraser : story 113
+                 '--fidele':'restore','--creux':'restore','--liens-en-dossiers':'restore','--par-nom':'restore','--sans-ecraser':'restore',   # Restore : 1.0.214 (story 114), --sans-ecraser : story 113
+                 '--summary':'report'}   # Report : 1.0.225 (story 104c), résumé seul
 _RESTORE_LONG=('--fidele','--creux','--liens-en-dossiers','--par-nom','--sans-ecraser')
 # Commandes traitées par _cli_main AVANT _CLI_OPTAB (aucune base, aucun rc) : options lues par leur branche.
 _CLI_EARLY={'codecselftest':'fl','perfbench':'nK'}
@@ -4132,16 +4158,23 @@ _HELP={
          ("brut, en JSON","borgHelper -c DiffTop -n mon-serveur -j"))),
     # ── RAPPORTS ET ÉTAT ──
     'report':_H('Report',3,"Rapport des sauvegardes (tailles, fraîcheur, mouvements)",
-        "-c Report [-n nick|a,b|ALL] [-N n] [-l] [-j] [-o]",
-        (_HNALL,('-N <n>',"les n dernières archives (remplace DISPLAY_BKP)"),('-l',"HTML"),('-j',"JSON"),
-         ('-o',"hors ligne : diff.db seule, aucun appel borg")),
+        "-c Report [-n nick|a,b|ALL] [-N n] [-l] [-j] [-o | --summary]",
+        (_HNALL,('-N <n>',"les n dernières archives (remplace DISPLAY_BKP ; sans effet avec --summary)"),('-l',"HTML"),('-j',"JSON"),
+         ('-o',"hors ligne : diff.db seule, aucun appel borg"),
+         ('--summary',"résumé seul : la ligne de la dernière archive de chaque nick, sans la liste des sauvegardes (implique -o)")),
         (("tous les nicks, texte","borgHelper -c Report -n ALL"),
          ("5 dernières archives d'un nick","borgHelper -c Report -n mon-serveur -N 5"),
-         ("hors ligne, en JSON","borgHelper -c Report -n ALL -o -j"),
+         ("résumé seul (hors ligne), en JSON","borgHelper -c Report -n ALL --summary -j"),
          ("page HTML","borgHelper -c Report -n ALL -l")),
         long=("Code 1 : un dépôt dépasse MAX_AGE_BKP heures sans sauvegarde, ou son stockage est presque plein",
               "(« ⚠ stockage presque plein », 1.0.209) ; code 2 : un dépôt inaccessible, ou erreur d'arguments.",
-              "Dépôt distant : « reste » = dernière place mesurée à la fin d'un Bkp (« ~ » : capacité déclarée).")),
+              "Dépôt distant : « reste » = dernière place mesurée à la fin d'un Bkp (« ~ » : capacité déclarée).",
+              "--summary (1.0.225) : toujours hors ligne (base seule, jamais borg, avec ou sans -o) ; texte et -l : le tableau de",
+              "résumé du Report, ligne pour ligne, sans les listes de sauvegardes ; -j : {borghelper_version, summary, raw} — summary =",
+              "celui de Report -o -j, raw = par nick {archive, last_date, max_age_bkp, depuis_h} (max_age_bkp null si inf ou nan ; aucun",
+              "raw sans date de dernière archive) ; mêmes codes de sortie et même stderr que Report -o pour ce qui concerne la dernière",
+              "archive (écarts : une erreur de lecture d'archives plus anciennes n'est vue que par Report -o, DISPLAY_BKP illisible aussi).",
+              "--su suffit (--sa = --sans-ecraser, Restore) ; --s seul est ambigu : refusé, le message liste les candidates.")),
     'status':_H('Status',3,"État rapide par nick (dernier backup, Bkp en cours), sans borg","-c Status [-n nick|a,b|ALL] [-j]",
         (_HNALL,('-j',"JSON, toujours une liste [{nick,last_backup,bkp_running,bkp_stale,bkp_absent,priority_op_running,build,rebuild},…]")),
         (("un seul nick, texte","borgHelper -c Status -n mon-serveur"),
@@ -15105,8 +15138,12 @@ class BorgHelper:
             except: pass
         finally: _close_quiet(conn)   # 1.0.203 (story 81, D161) : fermée par le finally, erreurs comprises
 
-    def prep_report_from_db(self,nick,maxp=None):
-        """Comme prep_report() mais lit uniquement l'index SQLite — utilisé quand le dépôt est occupé."""
+    def prep_report_from_db(self,nick,maxp=None,summary_only=False):
+        """Comme prep_report() mais lit uniquement l'index SQLite — utilisé quand le dépôt est occupé.
+        summary_only (1.0.225, story 104c : `Report --summary`) : la ligne de résumé SEULE — dernière archive (et la précédente pour
+        size_delta_last), comptes de modifications de la seule dernière paire (_diff_stats_for_nick(archives=[dernière]) : _hl_get et
+        _hl_adjust de cette paire seulement), mesures et stats de dépôt inchangées ; tbkps vide ; `_raw` ({archive, last_date}) en
+        plus dans la ligne (retiré par report_offline). Même ligne que sans l'option, valeur pour valeur."""
         db_path=self.db.get_diff_db(nick)
         st,err=_db_probe(db_path,_READER_WRITE_WAIT)
         if st=='illisible':   # 1.0.171 (story 34, décision de l'utilisateur) : erreur réelle, plus jamais « absent » (DB corrompue
@@ -15126,6 +15163,7 @@ class BorgHelper:
             conn.close()
         if not rows:
             return {nick:{'nom':nick,'_msg':f"Aucune archive indexée — lancez : borgHelper -c Index -n {nick}"}},{}
+        if summary_only: rows=rows[-2:]   # 1.0.225 (story 104c) : même SELECT (même ordre, mêmes égalités de date), seules les deux dernières servent
         # Taille dédupliquée mesurée au Bkp (history.db, 1.0.139) préférée à celle d'archive_stats (borg info) : sorties
         # identiques à avant la migration (décision utilisateur, story 2 du chantier reconstruction).
         measures=self.db.get_archive_measures(nick)
@@ -15136,7 +15174,7 @@ class BorgHelper:
         # 1.0.179 (story 42, A92, décision de l'utilisateur) : base illisible pour les comptes (passphrase, DbEncrypt en cours,
         # en-tête altéré) -> ligne du nick gardée, « Modifications » vide, erreur dite, code 1 (jumelles prep_report/_from_db)
         stats_err=False
-        try: diff_stats=self.db._diff_stats_for_nick(nick)
+        try: diff_stats=self.db._diff_stats_for_nick(nick,archives=[rows[-1][0]]) if summary_only else self.db._diff_stats_for_nick(nick)
         except (DbKeyError,DbModeError,DbTamperError,DbCodecError) as e:
             printer(f"[ERREUR] {nick}: comptes de modifications illisibles — {type(e).__name__} : {e}"); diff_stats={}; stats_err=True
         def _fmt_stats(s,nf,total_sz=0,summary=False):
@@ -15174,6 +15212,10 @@ class BorgHelper:
             kept[all_arches[idx-1]]['original_size'] if idx>0 else None)
             for idx,arch in enumerate(all_arches)}
         tcmpl[nick]['size_delta_last']=size_delta_map.get(last_arch,'—')
+        if summary_only:   # 1.0.225 (story 104c) : ni liste de sauvegardes ni totaux — la ligne de résumé et ses valeurs brutes
+            tcmpl[nick]['_raw']={'archive':last_arch,'last_date':last_date}
+            if stats_err: tcmpl[nick]['_stats_error']=True   # comme plus bas : retiré par report_offline, code 1
+            return tcmpl,{}
         tbkps={'Prunable':{'name':'Prunable','original_size':0,'compressed_size':0,'deduplicated_size':0}}
         display_keys=all_arches
         if maxp is not None: display_keys=display_keys[-maxp:]
@@ -15669,8 +15711,16 @@ class BorgHelper:
         un Bkp vivant (revue story 50 : un seul exemplaire)."""
         return tcmpl[nick] if htrep else {'nom':f"*** {nick}",'duree':tcmpl[nick]['_msg'],'depuis':'','derniere':'','taille':'','recuperable':'','reste':'','modifications':''}
 
-    def report_offline(self,nicks,htrep=False,debug=0,maxp=None,as_json=False):
-        reshos={}; resbck={}; reshosto={}; errcode=0; errhost=[]
+    def report_offline(self,nicks,htrep=False,debug=0,maxp=None,as_json=False,summary_only=False):
+        """Report hors ligne (diff.db seule, jamais borg). summary_only (1.0.225, story 104c : `Report --summary`) : le tableau de
+        résumé SEUL — même boucle, mêmes lignes, mêmes codes et mêmes lignes d'état que le Report complet pour ce qui concerne la
+        dernière archive (écarts : une erreur de lecture propre aux archives non lues n'apparaît que dans le Report complet ; une
+        DISPLAY_BKP illisible ne fait échouer que lui), mais dernière archive seulement (prep_report_from_db(summary_only=True)) et
+        aucune liste de sauvegardes (maxp sans effet) ; -j : {borghelper_version, summary, raw} — `raw` : par nick à ligne ordinaire dont
+        la dernière archive a une date, {archive, last_date (ISO de archive_stats), max_age_bkp (effectif, report_max_age ; null si
+        la valeur est inf ou nan : jamais en retard ; -inf : -1e308), depuis_h (flottant, à l'instant du calcul)} pour que l'appelant refasse « depuis » et le
+        retard avec report_age_mark."""
+        reshos={}; resbck={}; reshosto={}; errcode=0; errhost=[]; raw={}
         self._storage_light_memo=None   # 1.0.209 : sections du rc relues pour ce Report
         for i in ['duree','derniere','taille','recuperable']: reshosto[i]=0
         reshosto['nom']='Totaux'; _orph=False
@@ -15680,7 +15730,7 @@ class BorgHelper:
             live=self._bkp_live(nick,debug=debug) or self._bkp_neighbor(nick)   # 1.0.183 (story 50) : jumelle de report()
             mk=_print_mark()
             try:
-                (tcmpl,tbkps)=self.prep_report_from_db(nick,maxp=maxp)
+                (tcmpl,tbkps)=self.prep_report_from_db(nick,maxp=maxp,summary_only=True) if summary_only else self.prep_report_from_db(nick,maxp=maxp)
             except (Exception,SystemExit) as e:
                 _orph=True   # 1.0.182 (story 48) : libérées au nick suivant ou après la boucle, hors de l'except
                 # 1.0.166 (story 29) : base illisible (« DB corrompue » + sys.exit des ensure_*) : ligne du nick en erreur,
@@ -15705,12 +15755,10 @@ class BorgHelper:
                 self._bkp_absent_mark(nick,reshos[nick],as_json)   # 1.0.217 (story 118, jumelles)
                 if live: self._bkp_live_mark(nick,reshos[nick],live,errhost,htrep,as_json)   # 1.0.183 : aucune archive = déjà alerte, code 1
                 resbck[nick]={}; continue
-            maxage=25
-            if "MAX_AGE_BKP" in cfg: maxage=float(cfg["MAX_AGE_BKP"])
-            if tcmpl[nick]['depuis']>maxage:
-                errcode=max(errcode,1)
-                if htrep: errhost.append(nick)
-                else: tcmpl[nick]['nom']=f"***{nick}"
+            maxage=report_max_age(cfg)
+            _raw=tcmpl[nick].pop('_raw',None)   # 1.0.225 (story 104c) : valeurs brutes de `--summary`, avant la mise en forme
+            if _raw is not None and _raw['last_date']: raw[nick]={**_raw,'max_age_bkp':None if (maxage!=maxage or maxage==float('inf')) else max(maxage,-1e308),'depuis_h':tcmpl[nick]['depuis']}   # revue 1 et 2 : ni NaN/Infinity (JSON invalide : null pour nan et inf, jamais en retard ; -inf -> -1e308, toujours en retard) ni date vide dans raw
+            errcode=max(errcode,report_age_mark(tcmpl[nick],nick,tcmpl[nick]['depuis'],maxage,htrep,errhost))   # 1.0.225 : « depuis », *** (une seule mise en forme)
             for i in ['duree','derniere','taille','recuperable']: reshosto[i]+=(tcmpl[nick][i] or 0)
             unk=tcmpl[nick].pop('_prune_unknown',False)   # 1.0.175 (A75) ; jumelles report/report_offline
             if tcmpl[nick].pop('_stats_error',False): errcode=max(errcode,1)   # 1.0.179 (A92) : comptes illisibles, ligne gardée
@@ -15728,7 +15776,6 @@ class BorgHelper:
             self._bkp_absent_mark(nick,tcmpl[nick],as_json)   # 1.0.217 (story 118, jumelles) : client absent, sans alerte
             sd=tcmpl[nick].pop('size_delta_last','—')
             if sd!='—': tcmpl[nick]['derniere']+=f" ({sd})"
-            tcmpl[nick]['depuis']=f"{tcmpl[nick]['depuis']:.2f} h"
             tcmpl[nick]['duree']=f"{tcmpl[nick]['duree']:.2f} min"
             for i in tbkps.keys():
                 for j in ['original_size','compressed_size','deduplicated_size']:
@@ -15747,6 +15794,14 @@ class BorgHelper:
                     valeur_name=nested_dict.pop("name")
                     nested_dict={outer_key:valeur_name,**nested_dict}
                     inner_dict[inner_key]=nested_dict
+        if summary_only:   # 1.0.225 (story 104c) : le tableau de résumé seul, tel que le Report complet l'affiche en tête
+            if as_json: print(json.dumps({'borghelper_version':Version,'summary':reshos,'raw':raw},ensure_ascii=False,indent=2))
+            elif htrep:
+                print("<!DOCTYPE html>\n<html>\n  <body bgcolor=\"#ffffff\">\n    <br>")
+                print(htmlTabelise(reshos,colnames=['nom','duree','depuis','derniere','taille','recuperable','reste','modifications'],errhost=errhost))
+                print('  </body>\n</html>')
+            else: print(prettyTabelise(reshos))
+            return errcode
         resshortbck={}
         for nick in resbck.keys():
             disp=0
@@ -15834,12 +15889,8 @@ class BorgHelper:
                 self._bkp_absent_mark(nick,tcmpl[nick],as_json)   # 1.0.217 (story 118)
                 tcmpl[nick].setdefault('modifications','—')
                 reshos[nick]=tcmpl[nick]; resbck[nick]={}; continue
-            maxage=25
-            if "MAX_AGE_BKP" in cfg: maxage=float(cfg["MAX_AGE_BKP"])
-            if tcmpl[nick]['depuis']>maxage:
-                errcode=max(errcode,1)
-                if htrep: errhost.append(nick)
-                else: tcmpl[nick]['nom']=f"***{nick}"
+            maxage=report_max_age(cfg)
+            errcode=max(errcode,report_age_mark(tcmpl[nick],nick,tcmpl[nick]['depuis'],maxage,htrep,errhost))   # 1.0.225 (story 104c) : jumelle de report_offline
             for i in ['duree','derniere','taille','recuperable']: reshosto[i]+=(tcmpl[nick][i] or 0)
             unk=tcmpl[nick].pop('_prune_unknown',False)   # 1.0.175 (A75) ; jumelles report/report_offline
             if tcmpl[nick].pop('_stats_error',False): errcode=max(errcode,1)   # 1.0.179 (A92) : comptes illisibles, ligne gardée
@@ -15857,7 +15908,6 @@ class BorgHelper:
             self._bkp_absent_mark(nick,tcmpl[nick],as_json)   # 1.0.217 (story 118, jumelles) : client absent, sans alerte
             sd=tcmpl[nick].pop('size_delta_last','—')
             if sd!='—': tcmpl[nick]['derniere']+=f" ({sd})"
-            tcmpl[nick]['depuis']=f"{tcmpl[nick]['depuis']:.2f} h"
             tcmpl[nick]['duree']=f"{tcmpl[nick]['duree']:.2f} min"
             for i in tbkps.keys():
                 for j in ['original_size','compressed_size','deduplicated_size']:
@@ -25543,6 +25593,403 @@ def codec_selftest(pattern=None,list_only=False):
             if not ok: print(f"    {res}")
             return ok
         check("rc : entrée plus vieille que la durée de vie purgée à l'accès d'un autre rc, passphrases comprises (story 104b)",_rcm_purge)
+        # ── Report --summary : résumé seul (1.0.225, story 104c) ───────────────────────────────────────────────────────────────────
+        # Décor commun : un rc de 15 nicks (sans base, sans archive, chiffré, dépôt absent, comptes par inode arriérés / gardés / snapshot
+        # absent, stockage presque plein, Bkp en cours, en retard, MAX_AGE_BKP propre, comptes illisibles, base illisible, une seule
+        # archive), bases écrites par la bibliothèque (jamais borg). Heure de référence, df, état d'alerte et minute du Bkp FIXÉS :
+        # aucune comparaison ne dépend de l'horloge ni de la vitesse de la machine (ni échéance, ni durée mesurée).
+        _s104c={}
+        _S104C_PW='pw104c'
+        def _s104c_env():
+            if _s104c: return _s104c
+            import random as _rd
+            from datetime import datetime as _D,timedelta as _TD
+            REF=_D(2026,11,24,12,0,0)
+            d=os.path.join(tmp,'s104c'); shutil.rmtree(d,ignore_errors=True); os.makedirs(d); rc=os.path.join(d,'rc')
+            nicks=['v1','v2','e1','a1','h1','h2','h3','h4','s1','b1','r1','k1','x1','z1','o1','f1','f2','f3','d1','t1','q1']; pre=['p1']; sweep=[f'w{i}' for i in range(8)]   # sweep : balayage de _s104c_sweep, hors des listes des autres contrôles
+            fb=os.path.join(d,'fakeborg'); trace=os.path.join(d,'fakeborg.trace')   # BORG_EXE de TOUS les nicks : jamais un vrai borg ; chaque appel laisse une trace
+            with open(fb+'.tmp','w') as f_: f_.write(f"#!/bin/sh\necho \"$@\" >> '{trace}'\nexit 2\n")
+            os.chmod(fb+'.tmp',0o700); os.replace(fb+'.tmp',fb)
+            extra={'e1':"DB_ENCRYPT=true\n",'r1':"MAX_AGE_BKP=1\n",'k1':"MAX_AGE_BKP=48\n",'f1':"MAX_AGE_BKP=inf\n",'f2':"MAX_AGE_BKP=nan\n",'f3':"MAX_AGE_BKP=-inf\n",'p1':"DISPLAY_BKP=abc\n"}   # p1 : DISPLAY_BKP illisible (écart attendu, listé en tête du rc : seul le DERNIER nick fixe DISPLAY_BKP d'un rapport)
+            repo=lambda n: os.path.join(d,'r-'+n)
+            for n in pre+nicks+sweep:
+                if n!='a1': os.makedirs(repo(n))
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nBORG_EXE={fb}\nCACHE_DIR={os.path.join(d,'cache')}\nBORG_PASSPHRASE={_S104C_PW}\nSER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\nBORG_ARCHNAME=t\n"
+                        f"EXCLUDE=--exclude-caches\nDB_ENCRYPT=false\nDB_KDF=light\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\n\n"
+                        +''.join(f"[{n}]\nBORG_REPO={repo(n)}\n"+extra.get(n,'')+("DB_ENCRYPT=true\n" if n in sweep and int(n[1:])%4==3 else '')+"\n" for n in pre+nicks+sweep))
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            base=[_D(2026,11,21,10,0,0),_D(2026,11,22,10,0,0),_D(2026,11,23,10,0,0),_D(2026,11,24,10,0,0)]   # A0..A3 ; la dernière : 2 h avant REF
+            iso=lambda t: t.strftime('%Y-%m-%dT%H:%M:%S.000000')
+            MAST=[f"home/m{i}" for i in range(12)]; NEWS=[f"home/n{i}" for i in range(4)]; SECS=[f"home/h{i}" for i in range(6)]   # h<i> : second nom de m<i>
+            def build(n,seed=1,enc=False,hl=True,store=False,snaps=(1,2,3),narch=4,late=False,measure=True,nulldate=False,tie=False):
+                """Base du nick n : narch archives (A<4-narch>..A3), contenu des archives tiré de seed (maîtres, nouveaux fichiers, seconds
+                noms de liens physiques si hl), diff de chaque paire = différences de contenu (ajoutés, supprimés, modifiés au hasard),
+                snapshots (sentinelle) des archives numéro `snaps`, comptes par inode gardés si store."""
+                rnd=_rd.Random(seed); p=b.db.get_diff_db(n); b.db.ensure_diff_db(p)
+                if enc:
+                    hdr,_dek=_enc_header_build(_S104C_PW,'siv1','light'); c=_open_db(p,nick=None,role='admin'); _enc_header_write(c,hdr); c.close()
+                conn=_open_db(p,nick=n,passphrase=_S104C_PW if enc else None,role='write',timeout=60)
+                E=(lambda x: conn.codec.path.encode(x)) if conn.codec else (lambda x: x)
+                ks=list(range(4-narch,4)); shift=_TD(days=10) if late else _TD(0)
+                name=lambda k: f"{n}-A{k}"; date=lambda k: iso(base[3 if (tie and k==2) else k]-shift)   # tie : A2 et A3 de MÊME date
+                cur=set(rnd.sample(MAST,8)); mem={}
+                for k in ks:
+                    if k!=ks[0]:
+                        cur=set(cur)
+                        for x in MAST+NEWS:
+                            if rnd.random()<0.25: cur^={x}
+                    mem[k]=set(cur)|({s for s in SECS if hl and 'home/m'+s[6:] in cur and rnd.random()<0.6})
+                allp=sorted(set().union(*mem.values()))
+                for pth in allp:
+                    sec=pth in SECS
+                    conn.execute("INSERT INTO snapshot_file(nick,path,size,mtime,type,mode,owner,link) VALUES(?,?,?,?,?,?,?,?)",
+                                 (n,E(pth),0 if sec else 100+len(pth),'2026-11-01T00:00:00','-','hrw-r--r--' if sec else '-rw-r--r--','1000:1000',
+                                  E('home/m'+pth[6:]) if sec else None))
+                fid={r[0]:r[1] for r in ((conn.codec.path.decode(r[0]) if conn.codec else r[0],r[1]) for r in conn.execute("SELECT path,id FROM snapshot_file WHERE nick=?",(n,)))}
+                for k in (ks[:-2]+ks[::-1][:2] if tie else ks):   # tie : A3 inséré avant A2 (l'ordre des égalités de date suit le rowid)
+                    nf=len([x for x in mem[k] if x not in SECS])
+                    conn.execute("INSERT INTO archive_stats(nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles) "
+                                 "VALUES(?,?,?,?,?,?,?,?)",(n,name(k),None if (nulldate and k==3) else date(k),300+10*k,10**9+k*10**7,6*10**8,5*10**6+k*10**5,nf+(0 if hl else 20)))
+                    if hl and k in snaps:
+                        conn.executemany("INSERT INTO archive_snapshot(nick,archive,archive_date,file_id) VALUES(?,?,?,?)",[(n,name(k),date(k),fid[x]) for x in sorted(mem[k])])
+                        conn.execute("INSERT OR IGNORE INTO archive_snapshot_indexed (nick,archive,entry_count) VALUES (?,?,?)",(n,name(k),len(mem[k])))
+                for k0,k1 in zip(ks,ks[1:]):
+                    rows=[]
+                    for x in sorted(mem[k1]-mem[k0]): rows.append((n,name(k0),name(k1),date(k1),'added',E(x),None,50+rnd.randrange(900)))
+                    for x in sorted(mem[k0]-mem[k1]): rows.append((n,name(k0),name(k1),date(k1),'removed',E(x),50+rnd.randrange(900),None))
+                    for x in sorted(mem[k0]&mem[k1]):
+                        if rnd.random()<0.3: rows.append((n,name(k0),name(k1),date(k1),'modified',E(x),50+rnd.randrange(900),50+rnd.randrange(900)))
+                    if not rows: rows.append((n,name(k0),name(k1),date(k1),'modified',E(sorted(mem[k1])[0]),10,20))
+                    conn.executemany("INSERT INTO diff_index(nick,archive_old,archive_new,archive_new_date,change_type,path,size_before,size_after) "
+                                     "VALUES(?,?,?,?,?,?,?,?)",rows)
+                    conn.execute("INSERT OR IGNORE INTO diff_indexed_pairs(nick,archive_old,archive_new,entry_count) VALUES(?,?,?,?)",(n,name(k0),name(k1),len(rows)))
+                conn.commit(); conn.close()
+                h=b.db.get_history_db(n); b.db.ensure_history_db(h)
+                if measure:
+                    for k in ks: b.db.store_archive_measure(n,name(k),date(k),7*10**6+k*1000,0,0,db_path=h,borg_version='1.2.6',borg_server_version='1.2.6')
+                b.db.store_repo_stats(n,'bkp',123456789,500000000,300000000,db_path=h)
+                if store:
+                    with mock.patch.dict(os.environ,{'BORGHELPERC_RUNTIME_PASSPHRASE':_S104C_PW}): _hl_store_pass(p,n,budget=10**6)
+                    if n=='h4':   # gardé pour les paires d'avant, absent pour la dernière (archive arrivée depuis le dernier Index) : à la volée
+                        c=sqlite3.connect(p); c.execute("DELETE FROM diff_pair_hl WHERE nick=? AND archive_new=?",(n,name(3))); c.commit(); c.close()
+                return mem
+            mems={}
+            with contextlib.redirect_stderr(io.StringIO()),contextlib.redirect_stdout(io.StringIO()):
+                mems['e1']=build('e1',seed=3,enc=True,store=True)
+                mems['h1']=build('h1',seed=3)                       # arriéré : aucune valeur gardée, tout à la volée
+                mems['h2']=build('h2',seed=3,store=True)            # gardé (comme un Index)
+                mems['h3']=build('h3',seed=3,snaps=(1,3))           # snapshot de A2 absent : « ~ »
+                mems['h4']=build('h4',seed=3,store=True)            # gardé sauf la dernière paire (calculée à la volée)
+                for i,n in enumerate(sweep):   # balayage : contenu, snapshots, valeurs gardées, nombre d'archives, chiffrement tirés de la graine
+                    r_=_rd.Random(100+i); mems[n]=build(n,seed=20+i,enc=(i%4==3),store=bool(i%2==0),snaps=tuple(sorted(r_.sample([1,2,3],r_.choice([0,1,2,3])))),narch=r_.choice([2,3,4]))
+                for n,sd in (('a1',5),('s1',6),('b1',7),('r1',8),('k1',9),('x1',10),('q1',11)): mems[n]=build(n,seed=sd,hl=False,late=(n=='r1'),measure=(n!='k1'))
+                mems['o1']=build('o1',seed=12,hl=False,narch=1)
+                mems['f1']=build('f1',seed=13,hl=False); mems['f2']=build('f2',seed=14,hl=False); mems['f3']=build('f3',seed=18,hl=False)   # MAX_AGE_BKP inf, nan (raw.max_age_bkp : null), -inf (en retard : -1e308)
+                mems['d1']=build('d1',seed=16,hl=False,narch=1,nulldate=True,measure=False)   # seule archive sans date (NULL trie en premier : sinon jamais la dernière) : aucune entrée raw
+                mems['t1']=build('t1',seed=17,hl=False,tie=True)                                    # deux dernières archives de même date
+                mems['p1']=build('p1',seed=15,hl=False)
+                b.db.ensure_diff_db(b.db.get_diff_db('v2'))         # v2 : base sans archive ; v1 : aucune base
+            z=b.db.get_diff_db('z1'); b.db.ensure_diff_db(z); raw_=open(z,'rb').read()
+            with open(z,'wb') as f: f.write(raw_[:100]+b'\x5a'*(len(raw_)-100))   # z1 : pages illisibles -> ligne du nick en erreur, code 2
+            df={os.path.realpath(repo(n)):[10**9,2*10**9,10**9] for n in pre+nicks+sweep if n!='a1'}
+            _sp_base(); _sp_dfset(df)
+            with _sp_ctx():
+                _sp_seed(b,'s1'); _sp_meas(b,'s1')
+            _s104c.update(d=d,rc=rc,trace=trace,fakeborg=fb,b=b,nicks=nicks,pre=pre,sweep=sweep,REF=REF,mem=mems,name=lambda n,k: f"{n}-A{k}",repo=repo,df=df)
+            return _s104c
+        @contextlib.contextmanager
+        def _s104c_ctx(e,ref=None):
+            """df factice (par dépôt), heure de référence, état d'alerte du stockage, minute du Bkp et comptes illisibles de x1 FIXÉS ;
+            Sentry neutralisé (_sp_ctx). Rend rien : les sorties sont celles du bloc `with` de l'appelant."""
+            REF=ref or e['REF']; from datetime import datetime as _D
+            def since(s):
+                t=_D.strptime(s,"%Y-%m-%dT%H:%M:%S.%f"); return {'since':(REF-t).total_seconds()/3600,'date':t.strftime("%Y/%m/%d %H:%M:%S")}
+            orig=BorgHelperDB._diff_stats_for_nick
+            def stats(self,nick,archives=None,conn=None):
+                if nick=='x1': raise DbKeyError("passphrase absente (décor 104c)")
+                return orig(self,nick,archives=archives,conn=conn)
+            _sp_dfset(e['df'])
+            with _sp_ctx(),mock.patch.dict(globals(),{'d2DateNSince':since,'_bkp_running_readable':lambda s: '09:00 (3h00min)',
+                                                       '_state_cites':lambda st,nick,rk: nick=='s1'}), \
+                 mock.patch.object(BorgHelperDB,'_diff_stats_for_nick',stats):
+                yield
+        @contextlib.contextmanager
+        def _s104c_session(e):
+            """Bkp en cours de b1 (ligne bkp_status ouverte + marqueur d'un processus vivant, comme rl1) ; retiré à la sortie."""
+            # le processus vit jusqu'à la sortie du bloc (tué par le finally) : aucune limite de durée
+            b=e['b']; child=_rb_popen(['sleep','infinity']); h=b.db.get_history_db('b1'); rid='4'.rjust(32,'0'); mk=f"{b.db._bkp_marker_base('b1')}.{rid}"
+            try:
+                b.db.store_bkp_status_start('b1',rid,db_path=h)
+                with open(mk,'w') as f: f.write(str(child.pid))
+                yield
+            finally:
+                try: os.remove(mk)
+                except OSError: pass
+                c=sqlite3.connect(h); c.execute("DELETE FROM bkp_status WHERE nick='b1'"); c.commit(); c.close()
+                _rb_killtree(child)
+        def _s104c_childenv(e,nodsn):
+            """Environnement d'un borgHelper enfant, comme _rb_cli_env(bb) (défini plus loin dans le selftest : repris ici) : aucune clé BORG_*
+            ni XDG_* héritée (BORGHELPERC_* gardées : audit du selftest, CLEANUP_HOME), BORG_BASE_DIR du test, TMPDIR du selftest, ni DSN Sentry ni
+            passphrase d'exécution, Sentry neutralisé ; HOME du décor ; BORG_EXE = le faux borg de l'rc (trace)."""
+            env={k:v for k,v in os.environ.items() if not k.startswith(('BORG_','XDG_'))}
+            env.update(BORG_BASE_DIR=os.path.join(e['d'],'bb'),TMPDIR=tmp,BORG_RELOCATED_REPO_ACCESS_IS_OK='yes',BORG_EXIT_CODES='legacy',
+                       HOME=e['d'],BORGHELPERC_SENTRY_FILE=nodsn,BORGHELPERC_NO_CLEANUP_NOTICE='1')
+            for k in ('BORGHELPERC_SENTRY_DSN','BORGHELPERC_RUNTIME_PASSPHRASE'): env.pop(k,None)
+            return env
+        def _s104c_json(t):
+            """json.loads STRICT : NaN, Infinity et -Infinity refusés (JSON invalide, FastAPI les refuse : 500)."""
+            def refuse(c): raise ValueError(f"constante JSON invalide : {c}")
+            return json.loads(t,parse_constant=refuse)
+        def _s104c_run(fn,*a,**k):
+            o,er=io.StringIO(),io.StringIO()
+            with contextlib.redirect_stdout(o),contextlib.redirect_stderr(er):
+                try: code=fn(*a,**k)
+                except (Exception,SystemExit) as x: code=f"{type(x).__name__}: {x}"
+            return code,o.getvalue(),er.getvalue()
+        # codes attendus EN DUR (Report -o, un nick seul) : v1 sans base 1, v2 sans archive 1, a1 dépôt absent 2, s1 stockage presque plein 1,
+        # r1 en retard 1, x1 comptes illisibles 1, z1 base illisible 2, les autres 0 (b1 : Bkp en cours, reste gardé)
+        _S104C_CODES={'v1':1,'v2':1,'e1':0,'a1':2,'h1':0,'h2':0,'h3':0,'h4':0,'s1':1,'b1':0,'r1':1,'k1':0,'x1':1,'z1':2,'o1':0,'f1':0,'f2':0,'f3':1,'d1':0,'t1':0,'q1':0}
+        def _s104c_equal():
+            """Résumé seul == summary du Report -o complet : nick par nick (code, stderr, ligne du résumé, ordre des clés) et pour tous
+            ensemble (JSON : summary identique, ni `backups` ni autre clé que raw ; texte : le tableau de tête du Report ; HTML : sa
+            table de tête) ; codes attendus en dur ; décor effectif (comptes par inode qui changent le résultat, « ~ », arriéré)."""
+            e=_s104c_env(); b=e['b']; res={}; allk=','.join(e['nicks']); bad=[]
+            with _s104c_ctx(e),_s104c_session(e):
+                _s104c_run(b.report_offline,allk,as_json=True)   # chauffe : avertissements dits une fois par processus
+                for n in e['nicks']+[allk]:
+                    cf,of,ef=_s104c_run(b.report_offline,n,as_json=True); cs,os_,es=_s104c_run(b.report_offline,n,as_json=True,summary_only=True)
+                    try: jf=_s104c_json(of); js=_s104c_json(os_)
+                    except ValueError as x: bad.append((n,'JSON',str(x),of[-80:],os_[-80:])); continue
+                    ok=(cf==cs and ef==es and js['summary']==jf['summary'] and [(k,list(v)) for k,v in js['summary'].items()]==[(k,list(v)) for k,v in jf['summary'].items()]
+                        and set(js)=={'borghelper_version','summary','raw'} and js['borghelper_version']==jf['borghelper_version'])
+                    if n!=allk and cf!=_S104C_CODES[n]: ok=False
+                    if n==allk and cf!=2: ok=False
+                    if not ok: bad.append((n,cf,cs,ef[-120:],es[-120:],jf['summary'].get(n)))
+                cf,of,ef=_s104c_run(b.report_offline,allk); cs,os_,es=_s104c_run(b.report_offline,allk,summary_only=True)
+                nl=len(e['nicks'])+1+4   # tableau : 3 lignes de tête, une ligne par nick et Totaux, bordure finale
+                txt=(cf==cs and ef==es and of.startswith(os_) and len(os_.splitlines())==nl and os_.splitlines()[-1].startswith('+')
+                     and 'Totaux' in os_ and '-A3' not in os_ and len(of.splitlines())>nl+10)
+                ch,oh,eh=_s104c_run(b.report_offline,allk,htrep=True); cj,oj,ej=_s104c_run(b.report_offline,allk,htrep=True,summary_only=True)
+                tail='  </body>\n</html>\n'
+                red=lambda h,n: re.search(rf"background:#FF6161;'>{n}<",h) is not None   # nick en retard : ligne en rouge (errhost)
+                html=(ch==cj and eh==ej and oj.endswith(tail) and oh.startswith(oj[:-len(tail)]) and oj.count('<table')==1 and oh.count('<table')==len(e['nicks'])+1
+                      and red(oj,'r1') and red(oh,'r1') and not red(oj,'k1'))
+                # décor effectif : liens physiques — h1 (arriéré) et h2 (gardé) rendent la même ligne ; les comptes par inode diffèrent
+                # des comptes par nom ; h3 (snapshot absent) « ~ »
+                jf=json.loads(_s104c_run(b.report_offline,allk,as_json=True)[1])['summary']
+                m=lambda n: jf[n]['modifications']
+                def byname(n):
+                    c=sqlite3.connect(b.db.get_diff_db(n))
+                    try: return c.execute("SELECT COUNT(*) FROM diff_index WHERE nick=? AND archive_new=? AND change_type='added'",(n,e['name'](n,3))).fetchone()[0]
+                    finally: c.close()
+                st=lambda n: b.db._diff_stats_for_nick(n,archives=[e['name'](n,3)])[e['name'](n,3)]
+                dec=(st('h1')['added']<byname('h1') and st('h2')==st('h1') and m('h3').startswith('~') and not m('h1').startswith('~')
+                     and m('x1')=='—' and jf['v1']['nom']=='*** v1' and jf['a1']['reste']=='⚠ dépôt absent'
+                     and jf['s1']['reste'].endswith('⚠ stockage presque plein') and jf['r1']['nom']=='***r1'
+                     and '⏳ Bkp en cours' in jf['b1']['reste'] and jf['k1']['nom']=='k1')
+                # deux dernières archives de même date (revue 1, row 7) : la dernière du résumé est celle du Report complet
+                bt=json.loads(_s104c_run(b.report_offline,'t1',as_json=True)[1])['backups']['t1']; lastfull=[k for k in bt if k not in ('Prunable','Totaux')][-1]
+                rt=json.loads(_s104c_run(b.report_offline,'t1',as_json=True,summary_only=True)[1])['raw']['t1']
+                c_=sqlite3.connect(b.db.get_diff_db('t1'))
+                try: dates=[r[0] for r in c_.execute("SELECT archive_date FROM archive_stats WHERE nick='t1' AND archive IN ('t1-A2','t1-A3')")]
+                finally: c_.close()
+                tie=(len(dates)==2 and dates[0]==dates[1] and rt['archive']==lastfull and rt['archive'] in ('t1-A2','t1-A3'))
+                # DISPLAY_BKP illisible (row 4) : le Report complet échoue après le résumé (int()), le résumé non — écart attendu, en dur
+                cp_f,op_f,ep_f=_s104c_run(b.report_offline,'p1',as_json=True); cp_s,op_s,ep_s=_s104c_run(b.report_offline,'p1',as_json=True,summary_only=True)
+                disp=(str(cp_f).startswith('ValueError: invalid literal for int()') and cp_s==0 and 'p1' in json.loads(op_s)['summary'] and op_f=='')
+            res['JSON, nick par nick et ensemble']=(not bad,bad[:3])
+            res['texte : tableau de tête du Report']=(txt,cf,cs,len(os_.splitlines()),nl)
+            res['HTML : table de tête']=(html,)
+            res['égalité de date : même dernière archive que le Report complet']=(tie,lastfull,rt['archive'],dates)
+            res['DISPLAY_BKP illisible : le Report complet échoue, le résumé répond 0 (écart attendu)']=(disp,cp_f,cp_s)
+            res['aucun borg lancé : trace du faux borg absente']=(not os.path.exists(e['trace']),)
+            res['décor effectif']=(dec,m('h1'),m('h2'),m('h3'),m('e1'),m('x1'),jf['b1']['reste'])
+            ok=all(v[0] for v in res.values())
+            if not ok: print(f"{ {k:v for k,v in res.items() if not v[0]} }")
+            return ok
+        check("Report --summary : résumé seul == summary du Report -o complet, nick par nick (sans base, sans archive, chiffré, dépôt absent, comptes par inode arriérés/gardés/snapshot absent, stockage, Bkp en cours, retard, illisible), JSON, texte et HTML (story 104c)",_s104c_equal)
+        def _s104c_sweep():
+            """Balayage (graines fixes) : 8 bases de liens physiques tirées au hasard (contenu des archives, snapshots présents ou non,
+            comptes par inode gardés ou à la volée, 2 à 4 archives, une sur quatre chiffrée) — résumé seul == summary du Report complet,
+            code et stderr identiques ; le balayage varie vraiment (au moins 4 lignes de modifications distinctes, un « ~ »)."""
+            e=_s104c_env(); b=e['b']; mods=set(); bad=[]
+            with _s104c_ctx(e):
+                _s104c_run(b.report_offline,','.join(e['sweep']),as_json=True)
+                for n in e['sweep']:
+                    cf,of,ef=_s104c_run(b.report_offline,n,as_json=True); cs,os_,es=_s104c_run(b.report_offline,n,as_json=True,summary_only=True)
+                    try: jf=_s104c_json(of)['summary']; js=_s104c_json(os_)['summary']
+                    except ValueError: bad.append((n,of[-80:],os_[-80:])); continue
+                    mods.add(jf[n]['modifications'])
+                    if not (cf==cs and ef==es and js==jf and jf[n]['modifications']!=''): bad.append((n,cf,cs,jf[n],js[n],ef[-100:],es[-100:]))
+            fails={}
+            if bad: fails['écarts']=bad[:2]
+            if not (len(mods)>=4 and any(m.startswith('~') for m in mods)): fails['diversité']=sorted(mods)
+            if fails: print(f"{fails}")
+            return not fails
+        check("Report --summary : balayage de 8 bases de liens physiques tirées au hasard (snapshots absents, valeurs gardées ou à la volée, 2 à 4 archives, chiffrées) — résumé seul == Report complet (story 104c)",_s104c_sweep)
+        def _s104c_pairs():
+            """Une seule paire lue : pour le résumé seul, _diff_stats_for_nick reçoit [dernière archive] une fois, _hl_get et _hl_adjust
+            seulement cette archive (arriéré : un seul calcul à la volée, gardé : aucun), et aucune requête sur diff_index, diff_indexed_pairs
+            ou diff_pair_hl ne cite une autre archive que la dernière paire (relevé SQL de chaque connexion) ; le Report complet, lui, les
+            lit toutes (témoin : le décor lirait sinon trop peu pour prouver quoi que ce soit)."""
+            import re as _re
+            e=_s104c_env(); b=e['b']; bad={}; g=globals(); seen={}
+            o_get,o_adj,o_open=g['_hl_get'],g['_hl_adjust'],g['_open_db']
+            def sp_get(conn,nick,archives=None,pair=None,news=()):
+                seen['get'].append(None if archives is None else list(archives)); return o_get(conn,nick,archives=archives,pair=pair,news=news)
+            def sp_adj(conn,nick,archives=None,pair=None,restrict=None):
+                seen['adj'].append(None if archives is None else list(archives)); return o_adj(conn,nick,archives=archives,pair=pair,restrict=restrict)
+            def sp_open(path,*a,**k):
+                c=o_open(path,*a,**k)
+                try: c.set_trace_callback(seen['sql'].append)
+                except sqlite3.Error: pass
+                return c
+            def probe(n,summary):
+                for k in ('stats','get','adj','sql'): seen[k]=[]
+                cur=BorgHelperDB._diff_stats_for_nick
+                def sp_st(self,nick,archives=None,conn=None):
+                    seen['stats'].append(None if archives is None else list(archives)); return cur(self,nick,archives=archives,conn=conn)
+                with mock.patch.dict(g,{'_hl_get':sp_get,'_hl_adjust':sp_adj,'_open_db':sp_open}),mock.patch.object(BorgHelperDB,'_diff_stats_for_nick',sp_st):
+                    code,o,er=_s104c_run(b.report_offline,n,as_json=True,summary_only=summary)
+                names={int(m) for s_ in seen['sql'] if _re.search(r'diff_index|diff_indexed_pairs|diff_pair_hl',s_) for m in _re.findall(rf"{n}-A(\d)",s_)}
+                return code,{k:list(v) for k,v in seen.items()},names
+            with _s104c_ctx(e):
+                _s104c_run(b.report_offline,'h1',as_json=True)
+                for n,want_adj in (('h1',1),('h2',0),('h3',1),('h4',1),('q1',1),('o1',0)):
+                    last=[e['name'](n,3)]
+                    code,sn,names=probe(n,True)
+                    if sn['stats']!=[last]: bad.setdefault('stats',[]).append((n,sn['stats']))
+                    if any(a!=last for a in sn['get']) or (n!='o1' and not sn['get']): bad.setdefault('_hl_get',[]).append((n,sn['get']))
+                    if len(sn['adj'])!=want_adj or any(a!=last for a in sn['adj']): bad.setdefault('_hl_adjust',[]).append((n,sn['adj'],want_adj))
+                    if not names or not names<={2,3}: bad.setdefault('SQL',[]).append((n,sorted(names)))
+                for n in ('h1','h3'):   # témoin : le Report complet lit toutes les paires (comptes à la volée de l'arriéré compris)
+                    code,sn,names=probe(n,False)
+                    if sn['stats']!=[None] or not sn['adj'] or len(sn['adj'][0] or [])<2 or names!={0,1,2,3}: bad.setdefault('témoin',[]).append((n,sn['stats'],sn['adj'],sorted(names)))
+            if bad: print(f"{bad}")
+            return not bad
+        check("Report --summary : une seule paire lue — comptes de la dernière archive seulement (stats, _hl_get, _hl_adjust à la volée ou gardé, requêtes SQL), le Report complet les lit toutes (story 104c)",_s104c_pairs)
+        def _s104c_cli():
+            """CLI : --summary (sans -o) = hors ligne, ni Report en direct ni borg (piégés) ; texte, -j et -l = le Report -o (codes, stderr,
+            tableau de tête, summary) ; -N sans effet ; refusé hors de Report ; aide -H Report."""
+            e=_s104c_env(); b=e['b']; res={}
+            nodsn=os.path.join(e['d'],'nodsn'); open(nodsn,'w').close()
+            def cli(*argv):
+                saved=sys.argv[:]; o,er=io.StringIO(),io.StringIO(); code=0
+                try:
+                    sys.argv=['borgHelper','-C',e['rc'],*argv]
+                    with mock.patch.dict(os.environ,{'HOME':e['d'],'BORGHELPERC_SENTRY_FILE':nodsn,'BORGHELPERC_NO_CLEANUP_NOTICE':'1'}),contextlib.redirect_stdout(o),contextlib.redirect_stderr(er):
+                        os.environ.pop('BORGHELPERC_SENTRY_DSN',None)
+                        try: _cli_entry()
+                        except SystemExit as x: code=x.code if isinstance(x.code,int) else (0 if x.code is None else 1)
+                        except Exception as x: code=f"{type(x).__name__}: {x}"
+                finally: sys.argv=saved
+                return code,o.getvalue(),er.getvalue()
+            def boom(*a,**k): raise RuntimeError('borg ou Report en direct appelé')
+            ALL=['-c','Report','-n','ALL']
+            with _s104c_ctx(e),_s104c_session(e):
+                cli(*ALL,'-o')   # chauffe
+                with mock.patch.object(BorgHelper,'report',boom),mock.patch.object(BorgRunner,'boex',boom):
+                    full=cli(*ALL,'-o'); summ=cli(*ALL,'--summary'); both=cli(*ALL,'--summary','-o'); nn=cli(*ALL,'--summary','-N','2')
+                    fj=cli(*ALL,'-o','-j'); sj=cli(*ALL,'--summary','-j'); fh=cli(*ALL,'-o','-l'); sh=cli(*ALL,'--summary','-l')
+                    one=cli('-c','Report','-n','h1','--summary','-j'); oneo=cli('-c','Report','-n','h1','-o','-j')
+                st=cli('-c','Stats','-n','h1','--summary'); hp=cli('-H','Report')
+                amb=cli(*ALL,'--s'); su=cli(*ALL,'--su'); sa=cli(*ALL,'--sa')   # row 6 : --s refusé (ambigu), --su et --sa résolus
+            # processus NEUFS (row 10) : Report -o -j et --summary -j, chacun dans son processus, sans tour de chauffe ni décor simulé (horloge réelle :
+            # « depuis », « reste » et la marque *** de « nom » — retard, elle dépend de l'heure — écartés de la comparaison) ; environnement de
+            # _s104c_childenv, BORG_EXE = faux borg de l'rc : trace absente affirmée (jamais un vrai borg, même sous mutant)
+            me=os.path.realpath(__file__); env_=_s104c_childenv(e,nodsn)
+            def fresh(*a):
+                p_=_rb_run([sys.executable,me,'-C',e['rc'],'-c','Report','-n','ALL',*a],3600,env=env_); return p_.returncode,p_.stdout,p_.stderr
+            fo=fresh('-o','-j'); fs=fresh('--summary','-j')
+            def masked(o):
+                d_=_s104c_json(o)['summary']
+                for r_ in d_.values():
+                    r_.pop('depuis',None); r_.pop('reste',None)
+                    if 'nom' in r_: r_['nom']=str(r_['nom']).replace('*','').strip()
+                return d_
+            try: fresh_ok=fo[0]==fs[0]==2 and fo[2]==fs[2] and fo[2]!='' and masked(fo[1])==masked(fs[1])
+            except ValueError: fresh_ok=False
+            allnicks=e['pre']+e['nicks']+e['sweep']; nl=len(allnicks)+1+4   # -n ALL : tous les nicks du rc, balayage compris
+            res['code 2 (dépôt absent, base illisible), texte : tableau de tête, stderr identique']=(full[0]==summ[0]==2 and full[2]==summ[2] and full[1].startswith(summ[1])
+                and len(summ[1].splitlines())==nl and '-A3' not in summ[1] and 'dépôt absent' in summ[1],full[0],summ[0],len(summ[1].splitlines()))
+            res['--summary -o et -N 2 = --summary']=(both==summ and nn==summ,)
+            try: ja=_s104c_json(fj[1]); jb=_s104c_json(sj[1]); jo=_s104c_json(one[1]); jp=_s104c_json(oneo[1])
+            except ValueError: ja=jb=jo=jp=None
+            res['-j : summary == celui de -o -j, sans backups, avec raw']=(ja is not None and fj[0]==sj[0] and fj[2]==sj[2] and jb['summary']==ja['summary'] and 'backups' not in jb
+                and sorted(jb['raw'])==sorted(n for n in allnicks if n not in ('v1','v2','z1','d1')) and list(jb)==['borghelper_version','summary','raw']
+                and jo['summary']==jp['summary'] and one[0]==oneo[0]==0,fj[0],sj[0])
+            tail='  </body>\n</html>\n'
+            res['-l : table de tête']=(fh[0]==sh[0] and fh[2]==sh[2] and sh[1].endswith(tail) and fh[1].startswith(sh[1][:-len(tail)]) and sh[1].count('<table')==1,)
+            res['refusée hors de Report']=(st[0]==2 and '[ERREUR] Stats : --summary réservé à Report' in st[2] and st[1]=='',st[0],st[2][-200:])
+            res['processus neufs : code, stderr et summary identiques (Report -o -j, --summary -j)']=(fresh_ok,fo[0],fs[0],fo[2][-150:],fs[2][-150:])
+            res['aucun borg lancé : BORG_EXE factice, trace absente (processus neufs et en processus)']=(not os.path.exists(e['trace']),open(e['trace']).read()[-200:] if os.path.exists(e['trace']) else '')
+            res['--s refusé (ambigu), --su = --summary, --sa résolu en --sans-ecraser (réservé à Restore)']=(amb[0]==2 and amb[1]=='' and 'option --s ambiguë' in amb[2]
+                and '--sans-ecraser ou --summary' in amb[2] and su==summ and sa[0]==2 and '--sans-ecraser réservé à Restore' in sa[2],amb[0],amb[2][-200:],sa[2][-120:])
+            hl=hp[1].splitlines()
+            res['aide -H Report']=(hp[0]==0 and any(l.startswith('  --summary  ') and 'résumé seul' in l for l in hl) and any('toujours hors ligne' in l for l in hl)
+                and any(l.endswith('--summary -j') for l in hl) and any('--s seul est ambigu' in l for l in hl) and any('--su suffit (--sa = --sans-ecraser, Restore)' in l for l in hl),hp[0])
+            ok=all(v[0] for v in res.values())
+            if not ok: print(f"{ {k:v for k,v in res.items() if not v[0]} }")
+            return ok
+        check("Report --summary en CLI : sans -o hors ligne (Report en direct et borg piégés), texte, -j, -l, -N, refus hors de Report, aide -H Report (story 104c)",_s104c_cli)
+        def _s104c_age():
+            """Mise en forme partagée : report_age_mark (« depuis », *** ou nick en rouge, retard strict) et report_max_age (clé du nick ou
+            de [DEFAULT], défaut 25, illisible -> ValueError) ; report_offline et report n'en ont plus de copie (source) ; et le contrat
+            de la 104d : la ligne de `-j --summary` + raw + report_age_mark, plus tard, == le Report complet de ce moment-là."""
+            import inspect as _insp,copy as _cp
+            from datetime import timedelta as _TD
+            e=_s104c_env(); b=e['b']; res={}; bad=[]
+            for dep,mx,late in ((2.0,25.0,False),(25.0,25.0,False),(25.004,25.0,True),(242.0,1.0,True),(0.0,25.0,False),(1e-9,0.0,True)):
+                for html in (False,True):
+                    row={'nom':'n','depuis':dep}; eh=[]; r=report_age_mark(row,'n',dep,mx,html,eh)
+                    if not (r==int(late) and row['nom']==('n' if html or not late else '***n') and row['depuis']==f"{dep:.2f} h" and eh==(['n'] if html and late else [])):
+                        bad.append((dep,mx,html,r,row,eh))
+            row={'nom':'n'}; report_age_mark(row,'n',99.0,1.0)   # texte/JSON sans errhost : accepté
+            res['report_age_mark : errhost obligatoire en HTML (jamais un retard sans marque)']=(raises(ValueError,lambda: report_age_mark({'nom':'n'},'n',99.0,1.0,True))
+                and raises(ValueError,lambda: report_age_mark({'nom':'n'},'n',0.0,1.0,True)) and row['nom']=='***n',row)
+            cp=configparser.ConfigParser(); cp.optionxform=str; cp.read_string("[DEFAULT]\nMAX_AGE_BKP=30\n[a]\nMAX_AGE_BKP=0.5\n[b]\nX=1\n[c]\nMAX_AGE_BKP=zz\n")
+            mx=(report_max_age({}),report_max_age({'MAX_AGE_BKP':'12'}),report_max_age(cp['a']),report_max_age(cp['b']),report_max_age(cp['DEFAULT']))
+            res['report_age_mark, report_max_age']=(not bad and mx==(25.0,12.0,0.5,30.0,30.0) and all(type(x) is float for x in mx)
+                and raises(ValueError,lambda: report_max_age(cp['c'])),bad[:2],mx)
+            srcs=[_insp.getsource(f) for f in (BorgHelper.report_offline,BorgHelper.report)]
+            res['plus de copie dans report et report_offline']=(all('***{nick}' not in s_ and 'MAX_AGE_BKP' not in s_ and ':.2f} h' not in s_ and s_.count('report_age_mark(')==1
+                and s_.count('report_max_age(')==1 for s_ in srcs),)
+            nicks=e['nicks']; allk=','.join(nicks); dates=lambda n: '2026-11-14T10:00:00.000000' if n=='r1' else '2026-11-24T10:00:00.000000'
+            with _s104c_session(e):   # UNE session pour les deux heures : started_at du Bkp (datetime('now')) identique des deux côtés
+                with _s104c_ctx(e):
+                    _s104c_run(b.report_offline,allk,as_json=True)
+                    cs,os_,es=_s104c_run(b.report_offline,allk,as_json=True,summary_only=True)
+                    try: js=_s104c_json(os_); strict=''
+                    except ValueError as x: js=json.loads(os_); strict=str(x)   # NaN/Infinity : le sous-contrôle « raw » échoue (et le dit), le contrôle ne lève pas
+                raw=js['raw']
+                okraw=(not strict and sorted(raw)==sorted(n for n in nicks if n not in ('v1','v2','z1','d1')) and all(set(raw[n])=={'archive','last_date','max_age_bkp','depuis_h'} for n in raw)
+                       and all(raw[n]['archive']==e['name'](n,2 if n=='t1' else 3) and raw[n]['last_date']==dates(n) for n in raw)   # t1 : égalité de date, la dernière du SELECT est A2
+                       
+                       and all(raw[n]['max_age_bkp']==({'k1':48.0,'r1':1.0,'f1':None,'f2':None,'f3':-1e308}.get(n,25.0)) and (raw[n]['max_age_bkp'] is None or type(raw[n]['max_age_bkp']) is float) for n in raw)
+                       and all(raw[n]['depuis_h']==(242.0 if n=='r1' else 2.0) for n in raw) and js['summary']['d1']['depuis']=='0.00 h')
+                res['raw : archive, date ISO, MAX_AGE_BKP effectif (null si non fini), depuis ; ni NaN ni Infinity, aucune entrée sans date']=(okraw,strict,{n:raw.get(n) for n in ('k1','r1','o1','f1','f2','f3','d1')})
+                later=e['REF']+_TD(hours=30)   # 32 h après la dernière archive : tous en retard sauf k1 (48 h)
+                with _s104c_ctx(e,ref=later):
+                    cf,of,ef=_s104c_run(b.report_offline,allk,as_json=True)
+                    try: jf=_s104c_json(of)['summary']
+                    except ValueError as x: jf=json.loads(of)['summary']; miss0=[('JSON invalide',str(x))]
+                    else: miss0=[]
+                    miss=list(miss0); late=[]
+                    for n,row in js['summary'].items():
+                        r=_cp.deepcopy(row)
+                        try:
+                            if n in raw and report_age_mark(r,n,d2DateNSince(raw[n]['last_date'])['since'],float('inf') if raw[n]['max_age_bkp'] is None else raw[n]['max_age_bkp']): late.append(n)   # null : valeur non finie, jamais en retard
+                        except (TypeError,ValueError,KeyError) as x: r={'erreur':f"{type(x).__name__}: {x}"}
+                        if r!=jf[n]: miss.append((n,r,jf[n]))
+            res['104d : ligne + raw + report_age_mark plus tard == Report complet de ce moment']=(not miss and 'k1' not in late and 'f1' not in late and 'o1' in late and len(late)==len(raw)-3
+                and jf['k1']['nom']=='k1' and jf['o1']['nom']=='***o1' and jf['o1']['depuis']=='32.00 h',miss[:1],late)
+            ok=all(v[0] for v in res.values())
+            if not ok: print(f"{ {k:v for k,v in res.items() if not v[0]} }")
+            return ok
+        check("Report --summary : mise en forme partagée (report_age_mark, report_max_age) sans copie dans report/report_offline, raw (date ISO, MAX_AGE_BKP effectif) suffisant pour refaire « depuis » et le retard plus tard (story 104c)",_s104c_age)
+        # ── fin Report --summary (story 104c) ──
         def _cli_rc_unreadable():
             """1.0.212 (story 96, reports 87a et 84, Q96-1/Q96-2) : rc illisible -> une seule ligne [ERREUR] « <rc> illisible, ligne N :
             nature » (ou « illisible : nature »), égalité exacte, code 2, stdout vide, jamais le contenu de la ligne (secret absent de
@@ -40370,7 +40817,9 @@ def _getopt_msg(err):
     if 'not recognized' in str(err): return f"option {o} inconnue"
     if 'requires argument' in str(err): return f"option {o} : valeur attendue"
     if 'must not have an argument' in str(err): return f"option {o} : sans valeur"
-    if 'not a unique prefix' in str(err): return f"option {o} ambiguë (plusieurs options longues commencent ainsi)"
+    if 'not a unique prefix' in str(err):   # revue 1 de la story 104c (décision de l'utilisateur) : dire lesquelles
+        c=[f"--{x}" for x in _CLI_LONGOPTS if x.startswith(o.lstrip('-'))]
+        return f"option {o} ambiguë (plusieurs options longues commencent ainsi" + (f" : {' ou '.join(c)}" if c else '') + ")"
     return str(err)
 
 def _cli_guess_cmd(argv):
@@ -40523,7 +40972,9 @@ def _cli_main():
         sys.exit(bh.key(nick,debug=debug))
     elif cmd=='report':
         _maxp=int(options['-N']) if '-N' in options else None
-        if '-o' in options:
+        if '--summary' in options:   # 1.0.225 (story 104c, Q104c-3) : résumé seul, hors ligne même sans -o
+            errcmd=bh.report_offline(nick,as_json=('-j' in options),htrep=('-l' in options),maxp=_maxp,debug=debug,summary_only=True)
+        elif '-o' in options:
             errcmd=bh.report_offline(nick,as_json=('-j' in options),htrep=('-l' in options),maxp=_maxp,debug=debug)
         elif '-j' in options:
             errcmd=bh.report(nick,as_json=True,maxp=_maxp,debug=debug)
