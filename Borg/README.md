@@ -3644,8 +3644,9 @@ normalisation, toute comparaison scopée échoue silencieusement et un appelant 
 jamais aucun résultat, pour aucun nick (trouvé en investigation d'implémentation, avant tout
 déploiement — fail-closed, jamais une fuite, mais un vrai bug fonctionnel).
 
-⚠️ **`GROUPS_PATHS` est relu, et donc revalidé, à chaque appel** — `.borghelperrc` n'est jamais mis
-en cache côté config (`cfgread()` relit le fichier depuis le disque à chaque fois). Une valeur
+⚠️ **`GROUPS_PATHS` est relu, et donc revalidé, à chaque appel** — `.borghelperrc` est revalidé à
+chaque appel (`cfgread()` fait un `stat` : un rc modifié est relu ; l'analyse n'est gardée que pour un état inchangé du fichier et
+au plus 5 s — rc sur NFS/CIFS/sshfs : modification vue avec 5 s de retard au plus, plus le cache d'attributs du client). Une valeur
 `GROUPS_PATHS` rendue ambiguë (séparateur réservé dans un nom de groupe ou un chemin) **pendant que
 le process tourne** échoue donc bruyamment dès le prochain appel qui résout un périmètre pour ce
 nick — `500` non catché, jamais une réponse silencieusement dégradée. Depuis 1.20.0 (accès direct
@@ -3765,12 +3766,24 @@ page de l'interface web (visible sur toutes les pages, y compris la page de conn
 `borgHelperWWW_ui.html`, obligatoirement à côté du script). Titre **borgHelperWWW**, lien vers `/`,
 répété dans l'en-tête et le pied de page — visible sur toutes les pages.
 
-1. **Connexion** : saisie de la clé `X-API-Key`. Vérifiée par un appel `Report` hors-ligne ; conservée en
-   `sessionStorage` (effacée à la fermeture de l'onglet, jamais persistée sur disque). Bouton
+1. **Connexion** : saisie de la clé `X-API-Key`. Vérifiée par `GET /access` (UI ≥ 1.29.0 ; avant : un `Report` hors-ligne jeté) —
+   401 : « Clé API invalide. », erreur réseau : le message de la requête ; la page s'ouvre aussitôt, sans attendre la liste.
+   Conservée en `sessionStorage` (effacée à la fermeture de l'onglet, jamais persistée sur disque). Bouton
    **Serveurs** dans l'en-tête (à côté de **Déconnexion**), visible sur toutes les pages sauf
    Connexion et Serveurs elle-même, pour revenir directement à la liste des serveurs.
 2. **Serveurs** : liste des nicks avec un rapport sommaire hors-ligne (aucune passphrase requise pour
-   cette liste — lecture SQLite uniquement). Ligne de **liens rapides** au-dessus de la liste (un par
+   cette liste — lecture SQLite uniquement). **Affichage progressif** (UI ≥ 1.29.0) : un seul `GET /access` et un seul
+   `GET /report` (ALL, ou la liste des nicks lisibles avec l'autorisation par groupes) par chargement — jamais un appel par
+   carte. Les **cartes** (nom, badges connus de `/access` : Bkp en cours, base non chiffrée, client absent…) sont dessinées dès
+   la réponse de `/access`, avec « ⏳ » à la place de la ligne ; la **ligne** (dernière, depuis, durée, taille, récupérable,
+   espace restant, modifs) et les badges qui en dépendent (retard, erreur `***`) arrivent avec la réponse de `/report`, **sur
+   place** (un clic ou un groupe déplié pendant l'attente ne sont pas perdus ; `aria-busy` sur la liste pendant l'attente). Un rapport
+   partiel est dessiné et dit : « Serveurs absents du rapport : X, Y » (nicks lisibles de `/access` absents du résumé de `/report`) et les lignes
+   `[ERREUR]` du `stderr` (délai d'un fichier de conf du mode dossier…), une ligne chacune, à la suite des autres messages (« Serveur inconnu… »,
+   « droits/périmètre indisponibles ») ; jamais les `[WARN]` ni les lignes d'état (« Bkp en cours », base non chiffrée…), ordinaires même en
+   code 1 ou 2. Le
+   `/access` de l'ouverture de la page (ou de la connexion) est réutilisé par la liste ; **Rafraîchir** (et le bouton
+   **Serveurs**) rejoue `/access`, `/report` et `/storage`. Ligne de **liens rapides** au-dessus de la liste (un par
    serveur) : clic → défilement direct vers la carte de ce serveur (utile quand la liste est longue).
    Nom en **rouge** (lien ET titre de la carte) si `Report` remonte une erreur pour ce serveur (`nom`
    préfixé par `***` — diff.db absent, dernière sauvegarde plus ancienne que `MAX_AGE_BKP`, ou erreur
@@ -3781,10 +3794,10 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
    enregistrée, sinon celle du `.borghelperrc` si présente — avertissement sinon) ; la liste se
    rafraîchit automatiquement une fois terminé. Bouton **🗂 Explorer** juste à côté pour accéder
    directement à l'explorateur d'arborescence de ce serveur, sans passer par la page de détail.
-   Tableau des **10 dernières sauvegardes** (durée, taille originale, Δ taille, compressée,
-   dédupliquée, nb fichiers, modifications) affiché **automatiquement** sous chaque carte — `Report -o
-   -N 10 -j` hors-ligne, aucune passphrase requise, chargé au rendu de la liste, aucun clic requis.
-   Bouton **📜 Historique complet** juste à côté pour ouvrir la vue Historique (point 5) de ce serveur.
+   Plus de tableau des 10 dernières sauvegardes sous chaque carte (UI ≥ 1.29.0, story 104 : il coûtait un `Report`
+   par carte à chaque chargement) : bouton **📜 Historique complet** juste à côté pour ouvrir la vue Historique (point 5)
+   de ce serveur (toutes les archives, graphiques, actions) ; la page du serveur est inchangée. Fin d'un Bkp vu par la
+   relecture de `/access` (toutes les 30 s) : la ligne de la carte est rechargée (`/report` du nick).
    Badge **🔓 base non chiffrée** (UI ≥ 1.17.0) sur la carte et la page d'un serveur dont une base (`diff.db`,
    `cache.db`) est restée en clair alors que `DB_ENCRYPT` est actif et qu'une passphrase est disponible — noms de
    fichiers en clair sur disque ; la bulle donne la commande `DbEncrypt`. Aucun badge pour une base chiffrée ni pour
@@ -3874,12 +3887,12 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
    - **Erreurs** (UI ≥ 1.24.1) : la raison donnée par borgHelper (stderr) ou par le serveur (refus `403` : son message),
      sinon « exitcode <n> » (explorateur et recherche, erreur de borgHelper sans stderr), sinon « HTTP <code> » ; le
      tableau et les entrées du répertoire précédent sont effacés. Même message (« Erreur : … ») sur la liste des
-     serveurs, l'erreur de droits/périmètre (`/access` en 5xx), la carte, l'Historique complet et ses graphiques.
+     serveurs, l'erreur de droits/périmètre (`/access` en 5xx), l'Historique complet et ses graphiques (la carte n'a plus de bloc d'historique : UI ≥ 1.29.0).
      Le refus `require_user` (« Identité utilisateur absente … ») survient quand l'en-tête utilisateur manque aux appels
      d'API : proxy d'authentification qui l'injecte sur la page mais pas sur `/api/…`, ou session du proxy expirée.
 5. **Historique complet** (bouton **📜 Historique complet** sur la page Serveurs) : toutes les archives
-   indexées en base pour ce serveur (`Report -o -j`, sans limite `-N`), mêmes colonnes que le tableau
-   des 10 dernières, plus une colonne **Actions** par archive :
+   indexées en base pour ce serveur (`Report -o -j`, sans limite `-N`) : durée, tailles, nb fichiers,
+   modifications, version de borg, plus une colonne **Actions** par archive :
    - **🗂 Explorer** : ouvre l'explorateur d'arborescence (point 4) **épinglé sur cette archive** —
      seuls les événements propres à cette sauvegarde sont affichés (`TreeHist -b <archive> -B
      <archive>`), pas ceux des autres archives. Depuis borgHelper 1.0.219, quand le snapshot de cette archive est

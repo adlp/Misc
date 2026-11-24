@@ -1,5 +1,74 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.224 — Le rc est analysé une seule fois par processus et par état du fichier (coût quadratique en nombre de nicks retiré) — 2026-11-24
+
+Story 104b (étude de la page de garde de borgHelperWWW, `work/s104/etude.md` § 1.4 ; décision de l'utilisateur du 2026-11-23). Aucune
+sortie ne change (texte, `-j`, codes de sortie : octet pour octet).
+
+- **Constat.** `BorgRunner.cfgread` et `cfgreadnicks` relisaient et analysaient TOUT le fichier rc à chaque appel ; `get_db_nick` (clé
+  `DB_NAME`) les appelle pour chaque chemin de base : ~20 analyses par nick et par opération, chacune proportionnelle au nombre de nicks
+  (coût quadratique). Mesuré à 30 nicks : 601 analyses par `/access`, 573 par `Report -n ALL -o -j`.
+- **Mémo par processus et par état du fichier** (CLI, serveur borgHelperWWW qui importe borgHelper, bibliothèque) : l'analyse est gardée,
+  validée à chaque accès par UN `stat` (appareil, inode, `mtime_ns`, taille, `ctime_ns`, mode — jamais d'ouverture du rc pour valider ;
+  jamais la date en secondes seule). Un rc modifié, remplacé par `os.replace`, de même taille et même `mtime_ns` (le `ctime` ne se remet
+  pas), rendu illisible puis lisible, ou réécrit par `cfgwrite` est relu au prochain appel.
+- **Fenêtre « racy »** (comme l'index de git, `_RC_RACY_NS` = 2,5 s) : un rc dont la dernière modification (`mtime`/`ctime`) date de moins
+  de 2,5 s n'est pas gardé — deux écritures de même taille dans le même tic de l'horloge du système de fichiers (ou la même seconde)
+  porteraient les mêmes dates. Il est relu à chaque appel, comme avant, jusqu'à ce qu'il soit assez ancien. Jamais gardés non plus : un rc
+  illisible (`configparser.read` avale l'`OSError` : un `chmod 000` ne change que le `ctime`), un rc modifié pendant sa lecture, un rc
+  invalide (l'exception est relevée à chaque appel, comme avant).
+- **Aucune section partagée mutable.** L'analyse gardée n'est jamais rendue : chaque `cfgread` rend une COPIE de la section (et de
+  `[DEFAULT]`) — clés, ordre, valeurs brutes et erreurs d'interpolation identiques à `config[nick]`. La passphrase injectée (`-P`,
+  `BORGHELPERC_RUNTIME_PASSPHRASE`, `X-Borg-Passphrase`, `passphrase=`) et toute écriture d'un appelant restent dans sa copie.
+- **Revue 1 (2026-11-23).** Verrou PAR CHEMIN sans E/S sous le verrou global (un rc bloqué — NFS, FUSE figés — ne gèle pas les autres rc ni les
+  accès servis) ; verrous recréés et mémo vidé dans un enfant de `fork` ; durée de vie d'une entrée `_RC_MEMO_TTL` = 5 s (réanalyse, donc
+  ouverture du rc : revalidation close-to-open d'un rc en NFS, horloge de serveur en retard) ; rc devenu absent -> entrée retirée ;
+  éviction LRU ; garde « lecture réussie » (`EMFILE`, `EIO`) prouvée ; `cfgread` rend TOUJOURS une copie (`cfg.parser` : la section et
+  `[DEFAULT]` seulement, rc récent comme rc gardé ; LIBRARY.md) ; inventaire des lecteurs complété (TECHNICAL.md) ; contrôles de bout en
+  bout de la CLI (3 analyses à 3 et 30 nicks) et des gardes de la fenêtre.
+- **Inchangé** : `_warn_rc_perms` (une fois par processus), `_rc_check`, `cfgwrite`, `BorgHelper.__init__`, les messages d'erreur et `[WARN]`
+  du rc (même moment, même texte). Lecteurs du rc, avec leur raison : TECHNICAL.md « Mémo de l'analyse du rc ».
+- Mesure (30 nicks synthétiques, bases petites, `work/s104/mesure-104b.md` ; faite sans durée de vie : à moins de 5 s de la dernière analyse — au-delà, 1 analyse par rc et par 5 s) : analyses du rc par `/access` 601 -> 0 (CPU 0,69 -> 0,24 s), par
+  `Report -n ALL -o -j` 573 -> 3 (CPU 1,59 -> 1,26 s), par empreinte de réponse de borgHelperWWW 153 -> 0 (155 -> 29 ms), mesuré sur le code final (durée de vie comprise). Contrôles « … (story 104b) » : analyses bornées (3 et 30 nicks, fils, mémo borné), rc modifié pendant la
+  vie du processus, même taille/même `mtime_ns`/fenêtre « racy », `os.replace` et `cfgwrite`, passphrase injectée isolée, `%`, rc
+  absent/illisible/invalide, Report identique avec et sans mémo.
+
+## UI 1.29.0 — Page de garde rapide : un /access, un /report, plus d'appel par carte, connexion par /access — 2026-11-24
+
+Story 104 révisée (étude `work/s104/etude.md`, décisions Q104-1 A, Q104-2 A, OQ-7 A, OQ-11 A ; demande de l'utilisateur du 2026-11-23 : la
+page de garde met énormément de temps à s'afficher après la clé API). Partie UI seule (`borgHelperWWW_ui.html`), `borgHelperWWW` et
+`borgHelper` inchangés.
+
+- **Plus de bloc « 10 dernières sauvegardes » sous les cartes, plus d'appel par carte.** Avant : `loadMachines` lançait un
+  `GET /report?nick=X&n=10` par carte (30 nicks : 30 sous-processus `borgHelper`, 11 à 19 s de CPU au premier affichage, jusqu'à 4,3 s
+  chacun). `loadHistoryInline` est retirée ; le lien « 📜 Historique complet » (vue Historique) et la page d'un serveur sont inchangés.
+  `reloadMachineCard` (fin de Bkp vue par la relecture de `/access`) ne recharge plus que la ligne (`/report` du nick), sans historique.
+- **Un seul `GET /access` par chargement.** Avant : `applyRoute` puis `loadMachines` appelaient `/access` l'un après l'autre (jamais en
+  cache côté serveur : 1,0 à 1,6 s chacun à 30 nicks). `applyRoute` passe sa réponse à `showMachines(seed)` -> `loadMachines(seed)`, qui la
+  réutilise ; connexion : la réponse lue par `doLogin` est passée de la même façon. Sans réponse du même chargement (bouton
+  **Rafraîchir**, **Serveurs**, fin de ▶ Backup, Précédent/Suivant avec droits connus) : `/access` relu, une fois. `pollAccess` (30 s) inchangé.
+- **Connexion validée par `GET /access`** (avant : un `GET /report?nick=ALL` dont la réponse était jetée, la page n'apparaissant qu'après
+  un Report complet). 401 -> « Clé API invalide. », erreur réseau -> le message de la requête (comme avant) ; autre erreur (500…) : la
+  page s'ouvre et l'erreur s'affiche sur la liste, comme avant ; la page s'ouvre aussitôt dans les autres cas.
+- **Affichage progressif.** Les cartes sont dessinées dès la réponse de `/access` (nicks lisibles, titres, groupes du mode dossier, liens
+  rapides, badges connus de `/access` : Bkp en cours, client absent, base non chiffrée, externe…) avec « ⏳ » à la place de la ligne ;
+  la réponse de `/report` (la seule attendue ensuite) redessine la liste avec les lignes, les badges de retard et l'erreur `***`
+  (rendu final identique à celui d'avant, moins le bloc historique : empreintes de 1.24.3 vérifiées par le test). `/report` ne rend pas
+  les mêmes nicks que `/access` : la liste de `/report` fait foi, comme avant ; `/access` indisponible : liste dessinée à la réponse de
+  `/report`. `/report` en erreur : message « Erreur : … », liste **et barre de liens** vidées (avant : la barre restait). `loadStorage`,
+  `probePullNicks` (lancée dès les cartes dessinées, une seule fois), deep links, `reloadMachineCard` : comportement conservé.
+- **Revue 1** : la réponse de `/report` remplit les cartes **sur place** quand les nicks sont ceux de `/access` (un ▶ Backup confirmé, le
+  focus, un groupe déplié par un lien rapide ne sont plus perdus ; nicks différents : redessin qui garde « Lancement… » et les groupes
+  dépliés) ; `/access` en échec lu une seule fois (`seed` : `undefined` non lu / objet / `null` lu en vain, message gardé) ; `logout` et
+  début de chargement vident liste, liens et cartes ; `aria-busy` pendant l'attente, ⏳ masqué aux lecteurs d'écran ; fin de Bkp vue pendant
+  le chargement : carte rechargée après la mise à jour finale ; rapport partiel : liste dessinée et dite (revue 2 : « Serveurs absents du rapport : X, Y » = nicks lisibles de `/access` absents du résumé, et lignes `[ERREUR]` du `stderr` — jamais les `[WARN]` ni les lignes d'état (« Bkp en cours », base non chiffrée, droits du rc, migration), ordinaires même en code 1 ou 2 ; ajouté en une ligne de plus aux messages déjà posés, jamais en remplacement) ; `_renderHistoryRows` sans
+  paramètre mort.
+- **Mesure** (`work/s104/mesure-104-ui.md`, serveur de mesure sur bases vides, séquences d'appels rejouées) : 30 nicks, première
+  ouverture après la clé : 35 appels HTTP et 32 sous-processus `borgHelper` -> 3 appels et 2 sous-processus (le Report ALL et `/storage`).
+- Test : `borgHelperWWW_ui_test.js` étendu (nombre d'appels par chargement et par ouverture/connexion/Rafraîchir/Précédent, connexion
+  par `/access` : clé refusée, acceptée, réseau, 500, vide ; cartes « ⏳ » avant `/report` avec leurs badges, mode dossier, nicks
+  différents, `/report` en erreur ou illisible, `/access` indisponible ; `reloadMachineCard` sans historique ; liste identique à 1.24.3 hors bloc retiré).
+
 ## borgHelper 1.0.223 — TreeFind et Search déchiffrent moins (flux, nom seul, une fois par version) — 2026-11-24
 
 Story 128 (audit 2026-11-19, P4/P5). Sur une base chiffrée de 791 000 chemins par snapshot, `TreeFind` depuis la racine prenait
@@ -33,7 +102,6 @@ Story 128 (audit 2026-11-19, P4/P5). Sur une base chiffrée de 791 000 chemins p
 
 Story 127 (audit 2026-11-19, `work/audit/out/rapport.md` 3.3 et `work/perf/rapport.md`, décision de l'utilisateur, piste P6). Variabilité mesurée
 des temps de l'exploration et du Report hors ligne : deux défauts du cache de réponses de `borgHelperWWW` (`_RESPONSE_CACHE`).
-Numéro de version posé à la fusion (`WWW_VERSION` inchangée dans cette branche).
 
 - **`_cache_fingerprint` : un `-wal` de taille 0 vaut « absent ».** Un lecteur SQLite en `mode=ro`, un processus tué ou un outil externe
   laissent un `-wal` vide ; la requête suivante le retire en fermant la base. L'empreinte changeait donc deux fois sans qu'aucune donnée

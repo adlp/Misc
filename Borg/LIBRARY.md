@@ -359,6 +359,11 @@ bh = BorgHelper()
 cfg = bh.borg.cfgread('mon-serveur')
 print(cfg['BORG_REPO'])
 print(cfg['GLOB_ARCH'])
+# cfgread rend une section AUTONOME : toujours une copie (la section + [DEFAULT], jamais les autres sections ; cfg.parser n'en
+# porte pas d'autres), modifiable sans effet sur un autre appel (le rc est analysé une fois par processus et par état du fichier ;
+# la passphrase de BorgHelper(passphrase=…) y est injectée). Rc modifié : relu au prochain appel (au plus 5 s sur un rc en NFS).
+# Seule exception, hypothétique : une version de Python sans l'attribut interne `_sections` de configparser désactive le mémo ;
+# cfgread rend alors la section de l'analyse neuve de l'appel (cfg.parser porte tout le rc), comme avant la story 104b.
 
 # Lister tous les nicks
 nicks = bh.borg.cfgreadnicks()

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.28.1 -->
+<!-- UI_VERSION: 1.29.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -37,6 +37,7 @@
   button.danger:hover{background:var(--danger-hover)}
   button:disabled{opacity:.5;cursor:not-allowed}
   .error{color:var(--danger);font-size:13px;margin-top:8px;min-height:1em}
+  #machinesError{white-space:pre-line}   /* UI 1.29.0 (story 104, revue 2) : plusieurs messages, une ligne chacun */
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border)}
   th{color:var(--muted);font-weight:600}
@@ -547,15 +548,21 @@ const versionsReady=(async function loadFooterVersions(){
 // Droits de l'utilisateur courant par nick (nécessite d'être connecté — X-API-Key). Rafraîchi à
 // chaque chargement de la liste des serveurs (loadMachines) : source de vérité unique pour filtrer
 // les nicks sans aucun droit hors des listes ET pour affiner les badges d'en-tête (applyBadges).
-async function loadMyAccess(){
+// info (facultatif, UI 1.29.0 story 104) : objet qui reçoit httpStatus/stderr de la réponse — doLogin y lit un 401 ou une erreur réseau.
+// UI 1.29.0 (revue 1 de la story 104) : accessError = message « droits/périmètre indisponibles » de la dernière lecture (vide si lue) ;
+// relu par loadMachines quand le /access de CE chargement a échoué (seed null) : jamais relu pour le seul message.
+let accessError='';
+async function loadMyAccess(info){
   const r=await apiCall('GET','/access',{},false);
+  if(info){ info.httpStatus=r.httpStatus; info.stderr=r.stderr; }
+  accessError='';
   if(r.httpStatus===401 || r.httpStatus>=500 || r.exitcode!==undefined || !r.nicks) renderCleanupNotice(null);   // jamais un bandeau périmé
   if(r.httpStatus===401) return null;
   if(r.httpStatus>=500){
     // Cas volontaire (Story 1.1) : GROUPS_PATHS rendu ambigu dans .borghelperrc pendant que le
     // process tourne fait échouer /access en 500 non catché — jamais silencieux ici non plus.
-    document.getElementById('machinesError').textContent=
-      'Erreur : '+respError(r)+' — droits/périmètre indisponibles (configuration serveur invalide ?).';
+    accessError='Erreur : '+respError(r)+' — droits/périmètre indisponibles (configuration serveur invalide ?).';
+    document.getElementById('machinesError').textContent=accessError;
     return null;
   }
   if(r.exitcode!==undefined || !r.nicks) return null; // forme inattendue : ne pas casser l'affichage
@@ -624,6 +631,8 @@ function updateNotifBtn(){
 function logout(){
   clearApiKey();
   myAccess=null;
+  // UI 1.29.0 (revue 1 story 104) : rien de la session précédente (nicks, liens rapides, cartes) pour la connexion suivante
+  document.getElementById('machinesList').innerHTML=''; document.getElementById('machinesJump').innerHTML=''; machineCardsByNick={};
   sessionStorage.removeItem(SS_PASS);
   showView('view-login');
   document.getElementById('apiKeyInput').value='';
@@ -678,15 +687,18 @@ async function doLogin(){
   if(!key){ errEl.textContent='Clé requise.'; return; }
   const btn=document.getElementById('loginBtn'); btn.disabled=true;
   setApiKey(key);
-  const r=await apiCall('GET','/report',{nick:'ALL',offline:'true',json:'true'},false);
+  myAccess=null;  // droits de la NOUVELLE clé, jamais ceux d'une session précédente
+  // UI 1.29.0 (story 104, OQ-11 A) : la clé est validée par GET /access (dont la page a besoin de toute façon) — plus par un
+  // Report ALL jeté ; la page s'ouvre aussitôt (liste en cours de chargement), cette réponse sert au chargement de la liste.
+  const info={};
+  const access=await loadMyAccess(info);
   btn.disabled=false;
-  if(r.httpStatus===401 || r.httpStatus===0){
+  if(info.httpStatus===401 || info.httpStatus===0){
     clearApiKey();
-    errEl.textContent = r.httpStatus===0 ? r.stderr : 'Clé API invalide.';
+    errEl.textContent = info.httpStatus===0 ? info.stderr : 'Clé API invalide.';
     return;
   }
-  myAccess=null;  // droits de la NOUVELLE clé, jamais ceux d'une session précédente
-  applyRoute();   // l'adresse demandée (lien partagé) survit à la connexion
+  applyRoute(access);   // l'adresse demandée (lien partagé) survit à la connexion
 }
 
 document.getElementById('apiKeyInput').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
@@ -793,52 +805,138 @@ function storageSpaceHtml(sp,alert){
 }
 
 let machinesLoadSeq=0;
-async function loadMachines(){
+// Message de la liste des serveurs AJOUTÉ (une ligne de plus), jamais en remplacement d'un message déjà posé (« Serveur inconnu… »,
+// « droits/périmètre indisponibles »…) — revue 2 de la story 104.
+function addMachinesError(text){
+  const el=document.getElementById('machinesError');
+  el.textContent = el.textContent ? el.textContent+'\n'+text : text;
+}
+// Vrai rapport partiel (revue 2, R2-1) : nicks lisibles de /access absents du résumé de /report, et lignes [ERREUR] du stderr (marqueur de
+// délai d'un rc du mode dossier, rc non JSON en périmètre restreint…). Jamais les [WARN] ni les lignes d'état (« Bkp en cours », base non
+// chiffrée, droits du rc, migration) : ordinaires, même avec un code 1 ou 2 (nick en retard, sans archive, stockage presque plein…).
+function partialReportLines(readable,summary,stderr){
+  const out=[];
+  const absent=readable.filter(n=>!(n in summary));
+  if(absent.length) out.push('Serveurs absents du rapport : '+absent.join(', '));
+  String(stderr||'').split('\n').map(l=>l.trim()).filter(l=>l.startsWith('[ERREUR]')).forEach(l=>{ out.push(l); });
+  return out;
+}
+// Chargement de la liste en cours (revue 1 de la story 104, E-3) : nicks dont pollAccess a vu la fin d'un Bkp pendant l'attente de
+// /report — leur carte est rechargée APRÈS la mise à jour finale (sinon la ligne fraîche serait écrasée par un /report plus ancien).
+let machinesLoading=false;
+const machinesReloadAfter=new Set();
+function requestCardReload(nick){
+  if(machinesLoading) machinesReloadAfter.add(nick); else reloadMachineCard(nick);
+}
+function endMachinesLoad(seq,listEl){
+  if(seq!==machinesLoadSeq) return;   // un chargement plus récent a la main
+  machinesLoading=false; listEl.removeAttribute('aria-busy');
+  const ns=[...machinesReloadAfter]; machinesReloadAfter.clear();
+  ns.forEach(n=>{ reloadMachineCard(n); });
+}
+// UI 1.29.0 (story 104) : page de garde rapide. seed = réponse /access du MÊME chargement (applyRoute : première ouverture ou
+// connexion) — réutilisée, jamais un second /access en série ; null = ce chargement a déjà essayé de la lire, en vain (jamais
+// relue : son message d'erreur est rappelé) ; undefined (Rafraîchir, ← Serveurs, fin de ▶ Backup) : /access relu, une fois.
+// Affichage progressif (OQ-7 A) : les cartes sont dessinées dès /access (noms, badges de /access), « ⏳ » en guise de ligne ;
+// la réponse de /report (la seule attendue ensuite) remplit les lignes SUR PLACE quand les nicks sont ceux de /access (revue 1,
+// B-1/E-1 : un clic, le focus, un groupe déplié par un lien rapide ne sont pas perdus). Plus de bloc « 10 dernières sauvegardes ».
+async function loadMachines(seed){
   const seq=++machinesLoadSeq;
   loadStorage();   // UI 1.26.0 : bloc « Stockages », chargé à part (jamais attendu par la liste)
   const errEl=document.getElementById('machinesError');
   const listEl=document.getElementById('machinesList');
   const jumpEl=document.getElementById('machinesJump');
   errEl.textContent=''; listEl.innerHTML=SPINNER;
-  const access=await loadMyAccess();
-  if(seq!==machinesLoadSeq) return;
-  // Autorisation par groupes active : ne demander à Report QUE les nicks où l'utilisateur a au
-  // moins un droit de lecture — jamais 'ALL' (qui échouerait en bloc, fail-closed côté serveur, dès
-  // qu'UN SEUL nick configuré lui est inaccessible). Un nick sans aucun droit n'apparaît ainsi
-  // jamais dans la liste, exactement comme s'il n'existait pas pour cet utilisateur.
-  let nickParam='ALL';
-  if(access && access.groups_auth_enabled){
-    const readable=Object.keys(access.nicks).filter(n=>access.nicks[n].level!=='none').sort();
-    if(readable.length===0){
-      listEl.innerHTML='<p class="hint">Aucun serveur accessible avec vos droits actuels.</p>';
-      jumpEl.innerHTML=''; return;
+  jumpEl.innerHTML=''; machineCardsByNick={};   // rien du chargement ni de la session précédente pendant l'attente de /access
+  machinesLoading=true; listEl.setAttribute('aria-busy','true');
+  try{
+    const access=seed!==undefined ? seed : await loadMyAccess();
+    if(seed===null && accessError) addMachinesError(accessError);   // /access de ce chargement en échec : son message, sans le relire
+    if(seq!==machinesLoadSeq) return;
+    // Autorisation par groupes active : ne demander à Report QUE les nicks où l'utilisateur a au
+    // moins un droit de lecture — jamais 'ALL' (qui échouerait en bloc, fail-closed côté serveur, dès
+    // qu'UN SEUL nick configuré lui est inaccessible). Un nick sans aucun droit n'apparaît ainsi
+    // jamais dans la liste, exactement comme s'il n'existait pas pour cet utilisateur.
+    let nickParam='ALL';
+    if(access && access.groups_auth_enabled){
+      const readable=Object.keys(access.nicks).filter(n=>access.nicks[n].level!=='none').sort();
+      if(readable.length===0){
+        listEl.innerHTML='<p class="hint">Aucun serveur accessible avec vos droits actuels.</p>';
+        jumpEl.innerHTML=''; return;
+      }
+      nickParam=readable.join(',');
     }
-    nickParam=readable.join(',');
-  }
-  const r=await apiCall('GET','/report',{nick:nickParam,offline:'true',json:'true'},false);
-  if(seq!==machinesLoadSeq) return; // un rafraîchissement plus récent a eu lieu entre-temps
-  if(r.httpStatus===401) return;
-  if(r.exitcode===undefined || r.httpStatus>=500 || (!r.stdout && r.stderr)){
-    errEl.textContent='Erreur : '+respError(r);
-    listEl.textContent='';
-    return;
-  }
-  let parsed;
-  try{ parsed=JSON.parse(r.stdout); }
-  catch(e){ errEl.textContent='Réponse Report illisible : '+r.stdout.slice(0,200); listEl.textContent=''; return; }
-  const summary=parsed.summary||{};
-  const nicks=Object.keys(summary).filter(n=>n!=='Totaux').sort();
-  if(nicks.length===0){
-    listEl.innerHTML='<p class="hint">Aucun serveur déclaré dans le fichier de conf.</p>';
-    jumpEl.innerHTML=''; return;
-  }
+    // Cartes de /access (les nicks lisibles) avant la réponse de /report ; /access indisponible : liste dessinée à la réponse.
+    const early=(access && access.nicks) ? Object.keys(access.nicks).filter(n=>access.nicks[n].level!=='none').sort() : [];
+    let probed=false;
+    if(early.length){ drawMachineList(early,null); probePullNicks(); probed=true; }   // UI 1.28.0 (story 118) : jamais attendue
+    const r=await apiCall('GET','/report',{nick:nickParam,offline:'true',json:'true'},false);
+    if(seq!==machinesLoadSeq) return; // un rafraîchissement plus récent a eu lieu entre-temps
+    if(r.httpStatus===401) return;
+    if(r.exitcode===undefined || r.httpStatus>=500 || (!r.stdout && r.stderr)){
+      addMachinesError('Erreur : '+respError(r));
+      listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={};   // cartes « ⏳ » dessinées : jamais laissées sans réponse
+      return;
+    }
+    let parsed;
+    try{ parsed=JSON.parse(r.stdout); }
+    catch(e){ addMachinesError('Réponse Report illisible : '+r.stdout.slice(0,200)); listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={}; return; }
+    const summary=parsed.summary||{};
+    const nicks=Object.keys(summary).filter(n=>n!=='Totaux').sort();
+    // Rapport partiel (revue 1 E-4, précisé en revue 2 R2-1) : liste dessinée ET raison dite, à la suite des messages déjà posés
+    partialReportLines(early,summary,r.stderr).forEach(addMachinesError);
+    if(nicks.length===0){
+      listEl.innerHTML='<p class="hint">Aucun serveur déclaré dans le fichier de conf.</p>';
+      jumpEl.innerHTML=''; machineCardsByNick={}; return;
+    }
+    if(early.length===nicks.length && early.every((n,i)=>n===nicks[i])) nicks.forEach(n=>{ fillMachineCard(n,summary[n]); });   // mêmes nicks : sur place
+    else redrawMachineList(nicks,summary);   // sinon la liste de Report fait foi, comme avant
+    if(!probed) probePullNicks();
+  } finally { endMachinesLoad(seq,listEl); }
+}
+
+// Liste de Report différente de celle de /access : redessin complet, sans perdre un lancement en cours (bouton « Lancement… » :
+// ▶ Backup déjà confirmé) ni un groupe déplié à l'écran par un lien rapide (revue 1 de la story 104).
+function redrawMachineList(nicks,summary){
+  const listEl=document.getElementById('machinesList');
+  const launching=new Set(Array.from(listEl.querySelectorAll('.bkp-now-btn')).filter(b=>b.textContent!=='▶ Backup').map(b=>b.dataset.nick));
+  const opened=new Set(Array.from(listEl.querySelectorAll('.rc-group')).filter(g=>!g.querySelector('.rc-group-body').hidden).map(g=>g.dataset.prefix));
+  drawMachineList(nicks,summary);
+  Array.from(listEl.querySelectorAll('.bkp-now-btn')).forEach(b=>{ if(launching.has(b.dataset.nick)){ b.disabled=true; b.textContent='Lancement…'; } });
+  Array.from(listEl.querySelectorAll('.rc-group')).forEach(g=>{ if(opened.has(g.dataset.prefix) && g.querySelector('.rc-group-body').hidden) showRcGroup(g,false); });
+}
+
+// Ligne de Report d'une carte « ⏳ » mise en place SUR PLACE : ligne, titre (badge de retard, rouge si erreur `***`), lien rapide,
+// signe d'erreur du groupe. Les boutons de la carte ne sont jamais touchés. Carte déjà remplie (fin de Bkp vue pendant l'attente,
+// reloadMachineCard) ou disparue : rien.
+function fillMachineCard(nick,s){
+  const card=machineCardsByNick[nick];
+  if(!card || !card.isConnected || !s) return;
+  const pend=card.querySelector('.card-row-pending'); if(!pend) return;
+  const isErr=(s['nom']||'').startsWith('***');
+  pend.outerHTML=machineRowHtml(s);
+  const h3=card.querySelector('h3');
+  h3.innerHTML=machineHeadHtml(nick,s,machineCardLabels[nick]); h3.className=isErr?'nick-err':'';
+  syncMachineErr(nick,card,isErr);
+}
+function syncMachineErr(nick,card,isErr){
+  document.querySelectorAll('#machinesJump .jump-link').forEach(a=>{ if(a.dataset.nick===nick) a.classList.toggle('jump-err',isErr); });
+  const grp=card.closest('.rc-group');
+  if(grp) rcGroupRefresh(grp);   // groupe replié : signe d'erreur à jour
+}
+
+// Liste des serveurs et barre de liens rapides pour ces nicks (triés). summary null : cartes sans ligne (« ⏳ », avant /report) ;
+// sinon lignes de Report, nom en erreur (`***`) rouge.
+function drawMachineList(nicks,summary){
+  const listEl=document.getElementById('machinesList');
+  const jumpEl=document.getElementById('machinesJump');
   const passes=getPassphrases();
   // Report préfixe 'nom' par '***' quand il remonte une erreur pour ce serveur (diff.db absent,
   // dernière sauvegarde trop ancienne (MAX_AGE_BKP), ou exception SQLite).
   const errFlags={};
   const cardOf=(nick,label)=>{
-    const s=summary[nick];
-    const isErr=(s['nom']||'').startsWith('***');
+    const s=summary?summary[nick]:null;
+    const isErr=!!s && (s['nom']||'').startsWith('***');
     errFlags[nick]=isErr;
     return machineCardHtml(nick,s,!!passes[nick],isErr,label);
   };
@@ -858,10 +956,7 @@ async function loadMachines(){
     }).join('');
   }
   machineCardsByNick={};
-  Array.from(listEl.querySelectorAll('.machine-card')).forEach((card,i)=>{
-    machineCardsByNick[order[i]]=card;
-    loadHistoryInline(order[i],card.querySelector('.history-panel'));
-  });
+  Array.from(listEl.querySelectorAll('.machine-card')).forEach((card,i)=>{ machineCardsByNick[order[i]]=card; });
   const jumpLink=(nick,label)=>
     `<a href="#" class="jump-link${errFlags[nick]?' jump-err':''}" data-nick="${escapeAttr(nick)}"`
     +(label===undefined?`>${escapeHtml(nick)}</a>`:` title="${escapeAttr(nick)}">${escapeHtml(label)}</a>`);
@@ -869,7 +964,6 @@ async function loadMachines(){
     ? groups.map(g=>`<span class="jump-group"><span class="jump-prefix">${escapeHtml(rcGroupLabel(g.prefix))} :</span> `
         +g.items.map(it=>jumpLink(it.nick,it.bare)).join(' · ')+'</span>').join(' <span class="jump-sep">│</span> ')
     : nicks.map(nick=>jumpLink(nick)).join(' · ');
-  probePullNicks();   // UI 1.28.0 (story 118) : jamais attendue par la liste
 }
 
 // ── Mode dossier : groupes par fichier de conf (UI 1.25.0, borgHelperWWW 1.32.1, story 86b) ─────────────────
@@ -947,11 +1041,27 @@ function rcGroupRefresh(el){
 
 // Carte d'un serveur (liste) — aussi utilisée pour recharger UNE carte à la fin d'un Bkp (UI 1.19.0).
 // label (UI 1.25.0, mode dossier) : nick nu affiché en titre — nom complet en infobulle et dans chaque bouton ; absent : nick.
+// s : ligne de Report du nick ; null (UI 1.29.0, story 104) : pas encore reçue — « ⏳ » à la place de la ligne et du badge « depuis ».
+// Titre (contenu du h3) et ligne : fonctions à part, pour que fillMachineCard remplisse une carte SUR PLACE avec le même rendu.
+function machineHeadHtml(nick,s,label){
+  return `${label===undefined?escapeHtml(nick):`<span title="${escapeAttr(nick)}">${escapeHtml(label)}</span>`} ${s?badgeFor(s['depuis']):''} ${plainDbBadge(nick)} <span class="state-badges" data-nick="${escapeAttr(nick)}">${stateBadges(nick)}</span>`;
+}
+function machineRowHtml(s){
+  return s ? `<tr>
+            <td>${escapeHtml(s['date derniere']||'—')}</td>
+            <td>${escapeHtml(s['depuis']||'—')}</td>
+            <td>${escapeHtml(s['duree']||'—')}</td>
+            <td>${escapeHtml(s['taille']||'—')}</td>
+            <td>${escapeHtml(s['recuperable']||'—')}</td>
+            <td>${escapeHtml(s['reste']||'—')}</td>
+            <td>${escapeHtml(s['modifications']||'—')}</td>
+          </tr>` : '<tr class="card-row-pending"><td colspan="7"><span aria-hidden="true">⏳</span> état en cours de chargement…</td></tr>';
+}
 function machineCardHtml(nick,s,hasPass,isErr,label){
     return `
       <div class="machine-card card" style="margin-bottom:14px">
         <div class="machine-head">
-          <h3${isErr?' class="nick-err"':''}>${label===undefined?escapeHtml(nick):`<span title="${escapeAttr(nick)}">${escapeHtml(label)}</span>`} ${badgeFor(s['depuis'])} ${plainDbBadge(nick)} <span class="state-badges" data-nick="${escapeAttr(nick)}">${stateBadges(nick)}</span></h3>
+          <h3${isErr?' class="nick-err"':''}>${machineHeadHtml(nick,s,label)}</h3>
           <div>
             ${opAllowed(nick,'bkp')?`<button class="secondary bkp-now-btn" data-nick="${escapeAttr(nick)}"${bkpButtonAttrs(nick)}>▶ Backup</button>`:''}
             <button class="secondary explore-btn" data-nick="${escapeAttr(nick)}">🗂 Explorer</button>
@@ -961,25 +1071,15 @@ function machineCardHtml(nick,s,hasPass,isErr,label){
         </div>
         <table>
           <tr><th>Dernière</th><th>Depuis</th><th>Durée</th><th>Taille dédup.</th><th>Récupérable</th><th>Espace restant</th><th>Modifs</th></tr>
-          <tr>
-            <td>${escapeHtml(s['date derniere']||'—')}</td>
-            <td>${escapeHtml(s['depuis']||'—')}</td>
-            <td>${escapeHtml(s['duree']||'—')}</td>
-            <td>${escapeHtml(s['taille']||'—')}</td>
-            <td>${escapeHtml(s['recuperable']||'—')}</td>
-            <td>${escapeHtml(s['reste']||'—')}</td>
-            <td>${escapeHtml(s['modifications']||'—')}</td>
-          </tr>
+          ${machineRowHtml(s)}
         </table>
-        <p class="hint" style="margin-bottom:4px">10 dernières sauvegardes :</p>
-        <div class="history-panel" style="margin-bottom:4px">${SPINNER}</div>
         <div class="pass-row">
           <span class="pill">🔑 passphrase : ${hasPass?'✓ enregistrée pour la session':'non renseignée — à saisir sur la page du serveur'}</span>
         </div>
       </div>`;
 }
 
-// Fin de Bkp (UI 1.19.0) : recharge la carte d'un seul serveur (rapport hors ligne + 10 dernières sauvegardes).
+// Fin de Bkp (UI 1.19.0) : recharge la carte d'un seul serveur (rapport hors ligne ; UI 1.29.0 : sans historique, la carte n'en a plus).
 async function reloadMachineCard(nick){
   const old=machineCardsByNick[nick]; if(!old || !old.isConnected) return;
   const r=await apiCall('GET','/report',{nick,offline:'true',json:'true'},false);
@@ -990,10 +1090,7 @@ async function reloadMachineCard(nick){
   // UI 1.25.0 : titre tel que la liste l'a dessiné (nick nu en mode dossier), jamais relu sur un /access plus récent
   const tmp=document.createElement('div'); tmp.innerHTML=machineCardHtml(nick,s,!!getPassphrase(nick),isErr,machineCardLabels[nick]).trim();
   const card=tmp.firstElementChild; old.replaceWith(card); machineCardsByNick[nick]=card;
-  loadHistoryInline(nick,card.querySelector('.history-panel'));
-  document.querySelectorAll('#machinesJump .jump-link').forEach(a=>{ if(a.dataset.nick===nick) a.classList.toggle('jump-err',isErr); });
-  const grp=card.closest('.rc-group');
-  if(grp) rcGroupRefresh(grp);   // groupe replié : signe d'erreur à jour
+  syncMachineErr(nick,card,isErr);
 }
 
 // Relecture de /access toutes les 30 s (UI 1.19.0) sur la liste et la page d'un serveur, onglet visible :
@@ -1062,7 +1159,7 @@ async function pollAccess(){
       if(a.bkp_running || a.bkp_running==null) return;
       if(!before[n]) return;   // seulement la fin d'un Bkp vu en cours
     }
-    if(currentViewId==='view-machines') reloadMachineCard(n);
+    if(currentViewId==='view-machines') requestCardReload(n);   // liste en chargement : après la mise à jour finale (story 104, revue 1)
     else if(currentViewId==='view-detail' && n===currentNick) renderActionList();
   });
 }
@@ -1095,17 +1192,17 @@ function onMachinesListClick(e){
 }
 document.getElementById('machinesList').addEventListener('click',onMachinesListClick);
 
-function _renderHistoryRows(backups,withActions){
+function _renderHistoryRows(backups){
   const archives=Object.keys(backups).filter(k=>k!=='Prunable'&&k!=='Totaux');
   if(archives.length===0) return {archives,html:''};
   const html=archives.map(a=>{
     const b=backups[a];
     const deleteBtn=(allowDestructive&&opAllowed(currentNick,'delete'))?`<button class="danger hist-delete-btn" data-archive="${escapeAttr(a)}">🗑 Supprimer</button>`:'';
-    const actionsTd=withActions?`<td class="hist-actions">
+    const actionsTd=`<td class="hist-actions">
         <button class="secondary hist-explore-btn" data-archive="${escapeAttr(a)}">🗂 Explorer</button>
         <button class="secondary hist-changes-btn" data-archive="${escapeAttr(a)}" title="Explorer seulement ce qui a changé depuis la sauvegarde précédente">🔀 Changements</button>
         ${deleteBtn}
-      </td>`:'';
+      </td>`;
     return `<tr><td>${escapeHtml(a)}</td><td>${escapeHtml(b.duration||'—')}</td>`
       +`<td>${escapeHtml(b.original_size||'—')}</td><td>${escapeHtml(b.size_delta||'—')}</td>`
       +`<td>${escapeHtml(b.compressed_size||'—')}</td><td>${escapeHtml(b.deduplicated_size||'—')}</td>`
@@ -1113,23 +1210,6 @@ function _renderHistoryRows(backups,withActions){
       +`<td title="version de borg de l'archive (/ srv : borg qui a reçu les données)">${escapeHtml(b.borg||'—')}</td>${actionsTd}</tr>`;
   }).join('');
   return {archives,html};
-}
-
-async function loadHistoryInline(nick,panel){
-  const r=await apiCall('GET','/report',{nick,n:'10',json:'true',offline:'true'},false);
-  if(r.httpStatus===401) return;
-  if(r.exitcode===undefined || r.httpStatus>=500 || (!r.stdout && r.stderr)){
-    panel.innerHTML='<p class="error">Erreur : '+escapeHtml(respError(r))+'</p>';
-    return;
-  }
-  let parsed;
-  try{ parsed=JSON.parse(r.stdout); }
-  catch(e){ panel.innerHTML='<p class="error">Réponse Report illisible : '+escapeHtml(r.stdout.slice(0,200))+'</p>'; return; }
-  const backups=(parsed.backups&&parsed.backups[nick])||{};
-  const {archives,html}=_renderHistoryRows(backups,false);
-  panel.innerHTML = archives.length===0 ? '<p class="hint">Aucune archive indexée en base.</p>'
-    : '<table><thead><tr><th>Archive</th><th>Durée</th><th>Taille orig.</th>'
-      +'<th>Δ</th><th>Comp.</th><th>Dédup.</th><th>Fichiers</th><th>Modifs</th><th>borg</th></tr></thead><tbody>'+html+'</tbody></table>';
 }
 
 // ── Historique complet (toutes les archives + actions) ──────────────────────
@@ -1160,7 +1240,7 @@ async function loadHistoryFull(nick){
   try{ parsed=JSON.parse(r.stdout); }
   catch(e){ err.textContent='Réponse Report illisible : '+r.stdout.slice(0,200); body.innerHTML=''; return; }
   const backups=(parsed.backups&&parsed.backups[nick])||{};
-  const {archives,html}=_renderHistoryRows(backups,true);
+  const {archives,html}=_renderHistoryRows(backups);
   body.innerHTML = archives.length===0 ? '<tr><td colspan="10">Aucune archive indexée en base.</td></tr>' : html;
 }
 
@@ -1745,7 +1825,9 @@ function openMachine(nick){
   probePullNicks(nick);   // UI 1.28.0 (revue 1 row 2, revue 2 row 30) : page détail (lien direct compris) — ce nick seul, sans attendre /access
 }
 
-function showMachines(){ showView('view-machines'); loadMachines(); }
+// seed : réponse /access du chargement en cours (applyRoute, connexion) — loadMachines la réutilise (story 104) ; les boutons
+// « Serveurs » l'appellent sans argument : /access relu.
+function showMachines(seed){ showView('view-machines'); loadMachines(seed); }
 
 function saveDetailPassphrase(){
   setPassphrase(currentNick, document.getElementById('detailPass').value);
@@ -2581,32 +2663,37 @@ function syncUrl(){
 
 // Serveur accessible ? /access (droits réels). Inconnu et sans droit : même réponse (ne révèle pas
 // l'existence d'un serveur). Droits indisponibles : on laisse passer, l'API refuse de toute façon (403).
-async function nickAccessible(nick){
-  const a=myAccess||await loadMyAccess();
+// tried (revue 1 de la story 104) : /access déjà essayé dans ce chargement (en vain) : jamais relu ici.
+async function nickAccessible(nick,tried){
+  const a=myAccess||(tried?null:await loadMyAccess());
   if(!a||!a.nicks) return true;
   const n=a.nicks[nick];
   return !!n && n.level!=='none';
 }
 
-async function applyRoute(){
+// seed : réponse /access que doLogin vient de lire (connexion) — jamais un second /access pour ce chargement.
+async function applyRoute(seed){
   if(!getApiKey()){ showView('view-login'); return; }
   const seq=++routeSeq;
   if(currentViewId==='view-login') document.getElementById('view-login').hidden=true; // pas de formulaire fantôme pendant l'attente
   const r=parseRoute(location.pathname,location.search);
   await versionsReady;
   // Droits toujours chargés (badges d'en-tête, contrôle du nick) — même pour /notifications.
-  const ok=(myAccess||await loadMyAccess(), !r.nick || await nickAccessible(r.nick));
+  // UI 1.29.0 (story 104) : un seul /access par chargement — celui-ci (seed : connexion, ou lu ici si les droits ne sont pas encore
+  // connus) est passé à showMachines -> loadMachines ; droits déjà connus (Précédent/Suivant) : loadMachines relit /access, une fois.
+  if(!myAccess && seed===undefined) seed=await loadMyAccess();   // null : lu en vain (doLogin ou ici) — jamais relu dans ce chargement
+  const ok=(!r.nick || await nickAccessible(r.nick,seed!==undefined));
   if(!getApiKey()) return;    // /access en 401 : logout() a déjà réaffiché la connexion
   if(seq!==routeSeq) return;  // Précédent/Suivant rapides ou clic de l'utilisateur entre-temps : obsolète
   routeApplying=true;  // posé APRÈS l'attente : une navigation de l'utilisateur pendant /access reste enregistrée
   try{
     if(r.invalid || (r.view==='view-notifications' && !pushInfo.available)){
-      history.replaceState(null,'','/'); showMachines(); return;  // 🔔 masqué : pas de page de réglages non plus
+      history.replaceState(null,'','/'); showMachines(seed); return;  // 🔔 masqué : pas de page de réglages non plus
     }
     if(!ok){
       history.replaceState(null,'','/');
-      showMachines();
-      document.getElementById('machinesError').textContent='Serveur inconnu ou inaccessible avec vos droits : '+r.nick;
+      showMachines(seed);
+      addMachinesError('Serveur inconnu ou inaccessible avec vos droits : '+r.nick);
       return;
     }
     switch(r.view){
@@ -2616,7 +2703,7 @@ async function applyRoute(){
       case 'view-browse':
         currentNick=r.nick; browseNick=r.nick; browsePath=r.path; browseArchive=r.archive; browseChanges=r.changes;
         showView('view-browse'); loadBrowse(); break;
-      default: showMachines();
+      default: showMachines(seed);
     }
     // Forme canonique de l'adresse (ex. « : » → « %3A ») : sans ça, la prochaine synchro de la même
     // page verrait une adresse différente et empilerait une entrée en double.

@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.223"
+Version="1.0.224"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -5569,6 +5569,146 @@ def _warn_rc_perms(path):
         _RC_PERM_WARNED=True
         printer(f"[WARN] {path} est accessible au groupe/autres (mode {stat.S_IMODE(mode):04o}) — il contient des passphrases : chmod 600 conseillé")
 
+# ── Mémo de l'analyse du rc (1.0.224, story 104b) ─────────────────────────────────────────────────────────────────────────────
+# cfgread/cfgreadnicks relisaient et analysaient TOUT le rc à chaque appel ; get_db_nick (clé DB_NAME) les appelle pour chaque chemin de
+# base : ~20 analyses par nick et par opération, chacune proportionnelle au nombre de nicks (coût quadratique : 601 analyses par /access à
+# 30 nicks). Une analyse (ConfigParser, optionxform=str, comme avant) est gardée PAR PROCESSUS et par état du fichier ; elle n'est JAMAIS
+# rendue : chaque appel reçoit une COPIE de la seule section demandée (+ [DEFAULT]), gardée ou non — la passphrase injectée (-P, variable,
+# X-Borg-Passphrase) et toute écriture d'un appelant restent dans sa copie. Validation à chaque accès par UN `stat` (jamais d'ouverture du
+# rc pour valider) : (appareil, inode, mtime_ns, taille, ctime_ns, mode). Le ctime_ns et le mode s'ajoutent à (chemin, mtime_ns, taille,
+# inode) : un chmod, un chown, un utime ou un remplacement par un fichier de même inode changent le ctime. Fenêtre « racy » (comme l'index
+# de git) : un état dont le plus récent des mtime/ctime date de moins de _RC_RACY_NS au moment du stat n'est PAS gardé (horloge du système
+# de fichiers grossière : deux écritures de même taille dans le même tic, ou à la même seconde sur un système de fichiers à la seconde,
+# porteraient les mêmes dates) — relu et réanalysé à chaque appel comme avant, jusqu'à ce que le fichier soit assez ancien. Durée de vie
+# d'une entrée : _RC_MEMO_TTL (horloge monotone) — au-delà, réanalyse, donc OUVERTURE du rc (revalidation close-to-open d'un rc sur NFS dont
+# le stat vient du cache d'attributs du client, rattrapage d'une horloge de serveur qui retarde de plus que la fenêtre). Jamais gardé non
+# plus : un rc illisible (configparser.read avale l'OSError et rend un analyseur vide : un chmod 000 ne change que le ctime, et cet état
+# vide ne doit pas survivre à un chmod 600 ; ni une OSError transitoire — EMFILE, EIO — qui ne change rien au fichier), un rc modifié
+# pendant sa lecture (stat avant ≠ stat après), une exception (rc invalide : relevée à chaque appel, comme avant — jamais mémorisée).
+# Verrous : _RC_MEMO_GUARD ne protège que le mémo et le dict des verrous (AUCUNE E/S sous lui) ; la lecture d'un rc se fait sous le verrou
+# de SON chemin (comme _db_path_lock) — un rc bloqué (NFS, FUSE figés) ne gèle jamais les autres rc d'un borgHelperWWW. Les verrous sont
+# des RLock (un gestionnaire de signal qui relirait le rc dans le fil qui en tient un ne s'y bloque pas) et sont recréés dans un enfant
+# de fork (mémo vidé).
+_RC_RACY_NS=2_500_000_000
+_RC_MEMO_TTL=5.0   # secondes (horloge monotone) de vie d'une entrée du mémo
+_RC_MEMO={}   # chemin absolu -> {'key':…, 'at': instant, 'P': analyseur (jamais rendu), 'nicks': str|None, 'sec': {nick: prototype}} ; LRU, borné
+_RC_MEMO_MAX=32
+_RC_MEMO_GUARD=threading.RLock()   # le mémo et _RC_PATH_LOCKS seulement, jamais d'E/S
+_RC_PATH_LOCKS={}   # chemin absolu -> verrou de la lecture de CE rc
+# La copie d'une section lit `_sections` de l'analyse (clés PROPRES de la section, dans leur ordre, sans [DEFAULT] : seule façon d'obtenir
+# l'ordre exact de config[nick] ; l'API publique ne rend que la fusion). Attribut absent d'une version future de Python : aucune analyse
+# gardée et la section de config[nick] rendue telle quelle (une analyse neuve par appel, comme avant le mémo).
+_RC_MEMO_OK=hasattr(configparser.RawConfigParser(),'_sections')
+_RC_STATS={'parses':0,'hits':0}   # analyses faites / accès servis par le mémo (mesure et CodecSelfTest ; jamais affichés)
+
+def _rc_mono(): return time.monotonic()
+def _rc_wall(): return time.time_ns()   # horloge murale de la fenêtre « racy » (injectable : CodecSelfTest la simule, jamais d'attente murale)
+_RC_PURGE=[0.0]   # dernier passage de la purge des entrées trop vieilles (horloge monotone)
+
+def _rc_memo_after_fork():
+    global _RC_MEMO_GUARD,_RC_PATH_LOCKS
+    _RC_MEMO_GUARD=threading.RLock(); _RC_PATH_LOCKS={}; _RC_MEMO.clear()
+os.register_at_fork(after_in_child=_rc_memo_after_fork)   # enfant d'un fork pendant qu'un autre fil tenait un verrou : jamais bloqué
+
+class _RcFillInterp(configparser.BasicInterpolation):
+    """Interpolation d'une COPIE de section : pendant son remplissage (read_dict -> set) les valeurs brutes du fichier sont posées sans le
+    contrôle des « % » de before_set (une valeur à « % » mal formé est valide dans le fichier : l'erreur n'est levée qu'à sa lecture,
+    comme avant) ; ensuite `fill=False` : mêmes contrôles qu'un ConfigParser ordinaire (la passphrase injectée y passe, échappée)."""
+    def __init__(self): self.fill=True
+    def before_set(self,parser,section,option,value):
+        return value if self.fill else configparser.BasicInterpolation.before_set(self,parser,section,option,value)
+
+def _rcm_stat(path):
+    """(os.stat_result, instant ns) du rc, ou (None,…) s'il est absent ou n'est pas un fichier régulier — os.path.exists ∧ os.path.isfile
+    en UN stat. L'instant est pris AVANT le stat (borne basse : la fenêtre « racy » ne se raccourcit jamais)."""
+    now=_rc_wall()
+    try: st=os.stat(path)
+    except (OSError,ValueError): return None,now
+    return (st if stat.S_ISREG(st.st_mode) else None),now
+
+def _rcm_key(st): return (st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size,st.st_ctime_ns,st.st_mode)
+
+def _rc_forget(path):
+    """rc absent : son entrée (toutes les passphrases de ses nicks) ne reste pas en mémoire."""
+    ap=os.path.abspath(path)
+    with _RC_MEMO_GUARD: _RC_MEMO.pop(ap,None)
+
+def _rc_path_lock(ap):
+    with _RC_MEMO_GUARD:
+        lk=_RC_PATH_LOCKS.get(ap)
+        if lk is None: lk=_RC_PATH_LOCKS[ap]=threading.RLock()
+    return lk
+
+def _rc_memo_hit(ap,key):
+    """Entrée servie : même clé et plus jeune que _RC_MEMO_TTL (remise en fin de file : LRU) ; sinon retirée. Au plus une fois par
+    seconde, purge aussi TOUTES les entrées plus vieilles que la durée de vie (32 au plus, sans E/S) : le rc retiré de la liste du mode
+    dossier, que plus personne ne relit, ne garde pas ses passphrases en mémoire toute la vie du serveur."""
+    with _RC_MEMO_GUARD:
+        now=_rc_mono()
+        if not 0<=now-_RC_PURGE[0]<1.0:
+            _RC_PURGE[0]=now
+            for k_ in [k_ for k_,v_ in _RC_MEMO.items() if now-v_['at']>=_RC_MEMO_TTL]: del _RC_MEMO[k_]
+        m=_RC_MEMO.get(ap)
+        if m is None: return None
+        if m['key']!=key or now-m['at']>=_RC_MEMO_TTL: del _RC_MEMO[ap]; return None
+        _RC_MEMO[ap]=_RC_MEMO.pop(ap); _RC_STATS['hits']+=1
+        return m
+
+def _rc_memo(path,st,now):
+    """Entrée du mémo pour le rc `path` dont le stat est `st` : l'analyse gardée si l'état est celui du dernier stat et si elle est assez
+    jeune, sinon une analyse NEUVE (gardée si l'état est sûr, voir plus haut). La lecture se fait sous le verrou de ce chemin seul.
+    Lève comme `ConfigParser.read` (configparser.Error, UnicodeDecodeError)."""
+    ap=os.path.abspath(path); key=_rcm_key(st)
+    m=_rc_memo_hit(ap,key)
+    if m is not None: return m
+    with _rc_path_lock(ap):
+        m=_rc_memo_hit(ap,key)   # un autre fil a pu analyser pendant l'attente : une seule analyse
+        if m is not None: return m
+        t0=_rc_mono()
+        P=configparser.ConfigParser(); P.optionxform=str
+        with _RC_MEMO_GUARD: _RC_STATS['parses']+=1
+        done=P.read(path)   # configparser.read avale l'OSError (rc illisible : analyseur vide) ; ses autres erreurs remontent, rien gardé
+        m={'key':key,'at':t0,'P':P,'nicks':None,'sec':{}}
+        if _RC_MEMO_OK and done and now-max(st.st_mtime_ns,st.st_ctime_ns)>=_RC_RACY_NS:
+            try: st2=os.stat(path)
+            except (OSError,ValueError): st2=None
+            if st2 is not None and _rcm_key(st2)==key:
+                with _RC_MEMO_GUARD:
+                    _RC_MEMO.pop(ap,None); _RC_MEMO[ap]=m
+                    while len(_RC_MEMO)>_RC_MEMO_MAX: del _RC_MEMO[next(iter(_RC_MEMO))]
+        return m
+
+def _rc_section_copy(m,nick):
+    """Section `nick` de l'analyse `m`, ou None si le rc n'a pas cette section : TOUJOURS une copie INDÉPENDANTE (+ [DEFAULT]), gardée ou
+    non — deux appelants ne partagent aucun objet modifiable, et `.parser` de la section est le même quel que soit l'âge du rc (la
+    section et [DEFAULT], jamais les autres sections). Clés (sensibles à la casse), valeurs brutes et ordre des clés (section puis
+    [DEFAULT]) comme config[nick], interpolation de même (section + [DEFAULT] seulement)."""
+    P=m['P']
+    if nick not in P.keys(): return None
+    if not _RC_MEMO_OK: return P[nick]   # `_sections` absent : analyse neuve propre à l'appel, rendue telle quelle
+    with _RC_MEMO_GUARD:
+        proto=m['sec'].get(nick)
+        if proto is None:
+            proto=m['sec'][nick]=(dict(P.defaults()),{} if nick=='DEFAULT' else dict(P._sections[nick]))
+    ip=_RcFillInterp(); c=configparser.ConfigParser(interpolation=ip); c.optionxform=str
+    c.read_dict({'DEFAULT':proto[0]} if nick=='DEFAULT' else {'DEFAULT':proto[0],nick:proto[1]})
+    ip.fill=False
+    return c[nick]
+
+def _rc_nicks_of(m):
+    """cfgreadnicks sur l'analyse `m` (chaîne immuable, gardée dans l'entrée)."""
+    r=m['nicks']
+    if r is None:
+        preret=[]; config=m['P']
+        for nick in config.keys():
+            # Une section dont le nom commence par '_' est réservée à un autre composant (ex.
+            # [_borgHelperWWW], spec-borghelperrc-www-section) — jamais un nick, ignorée en
+            # silence ici. S'applique à toute section '_*' future sans code supplémentaire.
+            if nick!="DEFAULT" and not nick.startswith('_') and 'ALL' not in config[nick].keys():
+                preret.append(nick)
+        r=m['nicks']=','.join(preret)
+    return r
+
 _PLAIN_WARNED=set()
 _PLAIN_WARNED_LOCK=threading.Lock()
 def db_plain_anomalies(nick,db_paths,cfg):
@@ -8851,34 +8991,26 @@ class BorgRunner:
         self.passphrase=passphrase
 
     def cfgread(self,nick,debug=0):
-        if os.path.exists(self.cfgfile) and os.path.isfile(self.cfgfile):
+        st,now=_rcm_stat(self.cfgfile)
+        if st is not None:
             _warn_rc_perms(self.cfgfile)
-            config=configparser.ConfigParser()
-            config.optionxform=str
-            config.read(self.cfgfile)
-            if nick not in config.keys(): return None
-            cfg=config[nick]
+            # 1.0.224 (story 104b) : analyse du rc gardée par processus et par état du fichier (_rc_memo) ; section = COPIE (jamais partagée)
+            cfg=_rc_section_copy(_rc_memo(self.cfgfile,st,now),nick)
+            if cfg is None: return None
             # 1.0.194 (story 69, D190) : section à interpolation — « % » de la passphrase injectée (-P, BORGHELPERC_RUNTIME_PASSPHRASE)
             # échappé en « %% » (comme cfgwrite, 1.0.175) : relue à l'identique. Avant : « a%b » -> ValueError (trace, Status
             # « Erreur », BKP_STATUS_TIMEOUT du nick ignoré en silence), « a%%b » relue « a%b » (passphrase fausse)
             if self.passphrase is not None: cfg['BORG_PASSPHRASE']=self.passphrase.replace('%','%%')   # non-str : TypeError, comme avant (revue)
             return cfg
+        _rc_forget(self.cfgfile)   # 104b : rc absent -> son analyse (passphrases) ne reste pas en mémoire
         return None
 
     def cfgreadnicks(self,debug=0):
-        preret=[]
-        if os.path.exists(self.cfgfile) and os.path.isfile(self.cfgfile):
+        st,now=_rcm_stat(self.cfgfile)
+        if st is not None:
             _warn_rc_perms(self.cfgfile)
-            config=configparser.ConfigParser()
-            config.optionxform=str
-            config.read(self.cfgfile)
-            for nick in config.keys():
-                # Une section dont le nom commence par '_' est réservée à un autre composant (ex.
-                # [_borgHelperWWW], spec-borghelperrc-www-section) — jamais un nick, ignorée en
-                # silence ici. S'applique à toute section '_*' future sans code supplémentaire.
-                if nick!="DEFAULT" and not nick.startswith('_') and 'ALL' not in config[nick].keys():
-                    preret.append(nick)
-            return ','.join(preret)
+            return _rc_nicks_of(_rc_memo(self.cfgfile,st,now))   # 1.0.224 (story 104b) : même analyse gardée que cfgread
+        _rc_forget(self.cfgfile)
         return None
 
     def cfgreaded(self,nick,debug=0):
@@ -24894,6 +25026,523 @@ def codec_selftest(pattern=None,list_only=False):
             cli_ok=('undA' in txt and 'undB' in txt and '_borgHelperWWW' not in txt)
             return direct_ok and cli_ok
         check("cfgreadnicks/-n ALL ignorent silencieusement une section '_*' (réservée, ex. [_borgHelperWWW])",_cfgreadnicks_ignores_underscore_sections)
+        # ── Mémo de l'analyse du rc (story 104b) ──────────────────────────────────────────────────────────────────────────────────
+        # Oracle : un ConfigParser ordinaire lu sur le même fichier (optionxform=str) — c'est ce que cfgread rendait avant le mémo.
+        @contextlib.contextmanager
+        def _rcm_window(ns,ttl=10**9):
+            """Fenêtre « racy » du mémo posée à `ns` (0 : un rc qui vient d'être écrit est gardé) et durée de vie des entrées à `ttl` (par
+            défaut : jamais — aucun décompte ne dépend de la vitesse de la machine ; _rcm_ttl la fixe à 5 s sous horloge simulée) ; mémo
+            vidé avant et après ; tout rendu."""
+            saved=(_RC_RACY_NS,_RC_MEMO_OK,_RC_MEMO_MAX,_RC_MEMO_TTL); globals()['_RC_RACY_NS']=ns; globals()['_RC_MEMO_TTL']=ttl; _RC_MEMO.clear(); _RC_PURGE[0]=0.0
+            try: yield
+            finally:
+                globals()['_RC_RACY_NS'],globals()['_RC_MEMO_OK'],globals()['_RC_MEMO_MAX'],globals()['_RC_MEMO_TTL']=saved; _RC_MEMO.clear(); _RC_PURGE[0]=0.0
+        @contextlib.contextmanager
+        def _rcm_count():
+            """Compte les analyses de fichier (RawConfigParser._read) faites pendant le bloc."""
+            n=[0]; orig=configparser.RawConfigParser._read
+            def _r(self,*a,**k): n[0]+=1; return orig(self,*a,**k)
+            with mock.patch.object(configparser.RawConfigParser,'_read',_r): yield n
+        @contextlib.contextmanager
+        def _rcm_wall(rc,off):
+            """Horloge murale SIMULÉE de la fenêtre « racy » (_rc_wall) : `off[0]` secondes après la dernière modification (mtime/ctime) du
+            rc — aucune attente, aucun résultat qui dépende de la vitesse de la machine."""
+            def wall():
+                st=os.stat(rc); return max(st.st_mtime_ns,st.st_ctime_ns)+int(off[0]*1e9)
+            with mock.patch.object(sys.modules[__name__],'_rc_wall',wall): yield
+        def _rcm_rc(name,text):
+            d=os.path.join(tmp,'rcm-'+name); os.makedirs(d,exist_ok=True); rc=os.path.join(d,'rc')
+            with open(rc,'w') as f: f.write(text)
+            os.chmod(rc,0o600); return d,rc
+        def _rcm_rewrite(rc,text,same_stamp=False):
+            """Réécriture EN PLACE (même inode) ; same_stamp : mtime_ns remis à celui d'avant (le ctime, lui, ne se remet pas)."""
+            st=os.stat(rc)
+            with open(rc,'w') as f: f.write(text)
+            if same_stamp: os.utime(rc,ns=(st.st_atime_ns,st.st_mtime_ns))
+        def _rcm_ref(rc):
+            """Section d'un nick comme cfgread la rendait avant le mémo : ConfigParser neuf lu sur le fichier."""
+            cp=configparser.ConfigParser(); cp.optionxform=str; cp.read(rc); return cp
+        def _rcm_outcome(sec):
+            """Tout ce qu'un appelant peut observer d'une section : clés (ordre), longueur, par clé la valeur ou (classe, texte) de
+            l'erreur, valeurs brutes, appartenance, dict()."""
+            if sec is None: return None
+            o={'keys':list(sec.keys()),'len':len(sec),'name':sec.name}
+            for k in list(sec.keys())+['absente']:
+                for how in ('item','get','raw'):
+                    try: o[(k,how)]=sec[k] if how=='item' else sec.get(k) if how=='get' else sec.get(k,raw=True)
+                    except Exception as e: o[(k,how)]=(type(e).__name__,str(e))
+            try: o['dict']=dict(sec)
+            except Exception as e: o['dict']=(type(e).__name__,str(e))
+            o['in']=tuple(k in sec for k in ('BORG_REPO','DB_NAME','absente'))
+            return o
+        def _rcm_nicks_text(N,d,extra=''):
+            return f"[DEFAULT]\nCACHE_DIR={d}/c\nDB_ENCRYPT=false\n{extra}"+''.join(
+                f"\n[k{i:02d}]\nBORG_REPO=ssh://bk@serve.example/r{i}\nBORG_PASSPHRASE=p{i}\nDB_NAME=db{i}\nSER_NAME=s\nGLOB_ARCH=s-*\nMOUNTPOINT=/m\n" for i in range(N))
+        def _rcm_bounded():
+            """104b : nombre d'analyses du rc BORNÉ par état du fichier, indépendant du nombre de nicks — 3 et 30 nicks : UNE analyse pour
+            20 lectures par nick (cfgread, chemins de bases par get_diff_db/get_cache_db, historique), cfgreadnicks et un Report -j de tous
+            les nicks (mémo vidé avant : processus neuf) ; 8 fils simultanés sur un mémo vide : une seule ; sans mémo (témoin du compteur) :
+            une par lecture ; mémo borné (_RC_MEMO_MAX chemins)."""
+            from datetime import datetime,timedelta
+            res={}
+            for N in (3,30):
+                d,rc=_rcm_rc(f'n{N}',_rcm_nicks_text(N,os.path.join(tmp,f'rcm-n{N}')))
+                nicks=[f"k{i:02d}" for i in range(N)]
+                with _rcm_window(0):
+                    b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'c'))
+                    for nk in nicks:
+                        p=b.db.get_diff_db(nk); b.db.ensure_diff_db(p)
+                        b.db.store_archive_stats(nk,f'a-{nk}',(datetime.now()-timedelta(hours=3)).strftime('%Y-%m-%dT%H:%M:%S.000000'),5,10,8,6,100,db_path=p)
+                    _RC_MEMO.clear(); s0=dict(_RC_STATS)
+                    with _rcm_count() as cnt:
+                        for _ in range(20):
+                            for nk in nicks: b.borg.cfgread(nk); b.db.get_diff_db(nk); b.db.get_cache_db(nk); b.db.get_history_db(nk)
+                        b.borg.cfgreadnicks()
+                    res[N,'lectures']=(cnt[0],_RC_STATS['parses']-s0['parses'])
+                    _RC_MEMO.clear()
+                    with _rcm_count() as cnt, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        kr=b.report_offline(','.join(nicks),as_json=True)
+                    res[N,'report']=(cnt[0],kr)
+                    _RC_MEMO.clear(); s0=dict(_RC_STATS)
+                    with _rcm_count() as cnt:
+                        ths=[threading.Thread(target=lambda: [b.borg.cfgread(nk) for nk in nicks]) for _ in range(8)]
+                        for t_ in ths: t_.start()
+                        for t_ in ths: t_.join()
+                    res[N,'fils']=(cnt[0],_RC_STATS['parses']-s0['parses'])
+                    globals()['_RC_MEMO_OK']=False; _RC_MEMO.clear()
+                    with _rcm_count() as cnt:
+                        for nk in nicks: b.borg.cfgread(nk)
+                    res[N,'sans mémo']=cnt[0]
+            with _rcm_window(0):
+                for i in range(_RC_MEMO_MAX+8):
+                    _d,r_=_rcm_rc(f'bound{i}',f"[n]\nBORG_REPO=/r{i}\n"); BorgRunner(r_).cfgread('n')
+                res['borné']=(len(_RC_MEMO),_RC_MEMO_MAX)
+            ok=(res[3,'lectures']==(1,1) and res[30,'lectures']==(1,1) and res[3,'report']==(1,0) and res[30,'report']==(1,0)
+                and res[3,'fils']==(1,1) and res[30,'fils']==(1,1) and res[3,'sans mémo']==3 and res[30,'sans mémo']==30
+                and res['borné'][0]==res['borné'][1])
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : analyses du rc bornées par état du fichier, indépendantes du nombre de nicks (3 et 30 nicks, Report -j, fils simultanés, "
+              "mémo borné) (story 104b)",_rcm_bounded)
+        def _rcm_modified():
+            """104b : rc modifié PENDANT la vie du processus -> relu (valeur, nick ajouté et retiré, [DEFAULT] et DB_NAME donc chemin de
+            base) ; rc remis tel quel -> même réponse ; chaque relecture à une analyse de plus, jamais davantage."""
+            d,rc=_rcm_rc('mod',"[DEFAULT]\nDB_NAME=zz\n[n1]\nBORG_REPO=/aaa\n"); res={}
+            with _rcm_window(0):
+                b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'c')); br=b.borg
+                g=lambda nk='n1': (lambda c: None if c is None else (c.get('BORG_REPO'),c.get('DB_NAME')))(br.cfgread(nk))
+                res['v1']=(g(),g(),b.db.get_db_nick('n1'))==(('/aaa','zz'),('/aaa','zz'),'zz')
+                time.sleep(0.05); s0=_RC_STATS['parses']
+                _rcm_rewrite(rc,"[DEFAULT]\nDB_NAME=yyy\n[n1]\nBORG_REPO=/bbbbb\n[n2]\nBORG_REPO=/c\n")
+                res['v2 : valeurs, DEFAULT, base']=(g(),g(),b.db.get_db_nick('n1'),br.cfgreadnicks(),g('n2'))==(('/bbbbb','yyy'),('/bbbbb','yyy'),'yyy','n1,n2',('/c','yyy'))
+                res['v2 : une analyse']=_RC_STATS['parses']-s0==1
+                time.sleep(0.05)
+                _rcm_rewrite(rc,"[DEFAULT]\nDB_NAME=zz\n[n1]\nBORG_REPO=/aaa\n")
+                res['v1 revenu']=(g(),br.cfgreadnicks(),g('n2'),b.db.get_db_nick('n1'))==(('/aaa','zz'),'n1',None,'zz')
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : modifié pendant la vie du processus (valeur, nick ajouté/retiré, [DEFAULT]/DB_NAME) -> relu (story 104b)",_rcm_modified)
+        def _rcm_same_stamp():
+            """104b : même taille, même inode, MÊME mtime_ns (remis par utime) -> relu : le ctime (ni remis ni feint) et le mode changent ;
+            clé = (appareil, inode, mtime_ns, taille, ctime_ns, mode), chaque champ pesant seul ; un rc qui vient d'être écrit (fenêtre
+            « racy », _RC_RACY_NS, horloge murale simulée à 1 s puis à 3 s de la dernière modification) n'est jamais gardé — même tic du
+            système de fichiers, même seconde — puis l'est une fois assez ancien ; jamais la mtime en secondes seule."""
+            import types
+            res={}
+            d,rc=_rcm_rc('same',"[n1]\nBORG_REPO=/aaa\n"); br=BorgRunner(rc)
+            with _rcm_window(0):
+                a=br.cfgread('n1')['BORG_REPO']; time.sleep(0.05)
+                _rcm_rewrite(rc,"[n1]\nBORG_REPO=/bbb\n",same_stamp=True); st=os.stat(rc)
+                res['même mtime_ns, taille, inode']=(a,br.cfgread('n1')['BORG_REPO'])==('/aaa','/bbb')
+                time.sleep(0.05); os.chmod(rc,0o640); os.chmod(rc,0o600); s0=_RC_STATS['parses']; br.cfgread('n1')
+                res['chmod seul']=_RC_STATS['parses']-s0==1
+            S=types.SimpleNamespace(st_dev=1,st_ino=2,st_mtime_ns=3,st_size=4,st_ctime_ns=5,st_mode=0o100600)
+            res['clé : chaque champ']=len({_rcm_key(S)}|{_rcm_key(types.SimpleNamespace(**dict(vars(S),**{k:v+1}))) for k,v in vars(S).items()})==7
+            res['clé : pas la mtime en secondes']=_rcm_key(types.SimpleNamespace(**dict(vars(S),st_mtime_ns=3_000_000_001)))!=_rcm_key(S)
+            d,rc=_rcm_rc('racy',"[n1]\nBORG_REPO=/aaa\n"); br=BorgRunner(rc); ap=os.path.abspath(rc)
+            with _rcm_window(_RC_RACY_NS),_rcm_wall(rc,off:=[1.0]):   # fenêtre réelle de 2,5 s, horloge murale simulée à 1 s de la dernière modification
+                v=[br.cfgread('n1')['BORG_REPO']]
+                _rcm_rewrite(rc,"[n1]\nBORG_REPO=/bbb\n",same_stamp=True)   # même taille, même mtime_ns, même inode, ctime au mieux du même tic
+                v.append(br.cfgread('n1')['BORG_REPO']); res['frais : relu, jamais gardé']=(v,ap in _RC_MEMO)==(['/aaa','/bbb'],False)
+                off[0]=3.0; s0=dict(_RC_STATS)   # 3 s après la dernière modification : assez ancien
+                v=[br.cfgread('n1')['BORG_REPO'],br.cfgread('n1')['BORG_REPO']]
+                res['assez ancien : gardé']=(v,ap in _RC_MEMO,_RC_STATS['parses']-s0['parses'],_RC_STATS['hits']-s0['hits'])==(['/bbb','/bbb'],True,1,1)
+                with _rcm_count() as cnt:   # AC : au plus une analyse par état — avec la vraie fenêtre, une fois le rc ancien
+                    for _ in range(30): br.cfgread('n1'); br.cfgreadnicks()
+                res['décompte borné, vraie fenêtre, rc ancien']=cnt[0]==0
+                _rcm_rewrite(rc,"[n1]\nBORG_REPO=/ccc\n",same_stamp=True)
+                res['gardé puis réécrit même taille et mtime_ns']=br.cfgread('n1')['BORG_REPO']=='/ccc'
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : même taille, même inode, même mtime_ns -> relu (ctime, mode ; fenêtre « racy » puis gardé, horloge simulée), clé complète (story 104b)",_rcm_same_stamp)
+        def _rcm_replace():
+            """104b : rc remplacé par os.replace (autre inode, même taille, même mtime_ns remis) -> relu ; cfgwrite (fichier réécrit par
+            _atomic_write_rc) puis lecture aussitôt : la section ajoutée est vue."""
+            res={}
+            d,rc=_rcm_rc('repl',"[n1]\nBORG_REPO=/aaa\n")
+            with _rcm_window(0):
+                br=BorgRunner(rc); a=br.cfgread('n1')['BORG_REPO']; time.sleep(0.05); st=os.stat(rc)
+                nf=rc+'.neuf'
+                with open(nf,'w') as f: f.write("[n1]\nBORG_REPO=/bbb\n")
+                os.chmod(nf,0o600); os.utime(nf,ns=(st.st_atime_ns,st.st_mtime_ns)); os.replace(nf,rc); st2=os.stat(rc)
+                res['décor : même mtime_ns et taille, autre inode']=(st2.st_mtime_ns,st2.st_size)==(st.st_mtime_ns,st.st_size) and st2.st_ino!=st.st_ino
+                res['os.replace']=(a,br.cfgread('n1')['BORG_REPO'])==('/aaa','/bbb')
+                time.sleep(0.05); br.cfgread('n1'); br.cfgwrite('n2','srv','pw%x','/r2',None)
+                c2=br.cfgread('n2')
+                res['cfgwrite vu aussitôt']=(br.cfgreadnicks(),c2 is not None and c2['BORG_REPO'],c2 is not None and c2['BORG_PASSPHRASE'])==('n1,n2','/r2','pw%x')
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : remplacé par os.replace (autre inode, même taille et mtime_ns) ou par cfgwrite -> relu aussitôt (story 104b)",_rcm_replace)
+        def _rcm_isolation():
+            """104b : aucune section partagée mutable — la passphrase injectée (BorgRunner(passphrase=) : -P, variable, X-Borg-Passphrase),
+            une clé ou une valeur écrite par un appelant dans la section rendue (ou dans [DEFAULT]) ne fuient ni vers un autre appelant, ni
+            vers le mémo ; 6 fils à passphrases différentes, 300 lectures chacun, ne voient que la leur."""
+            res={}
+            d,rc=_rcm_rc('iso',"[DEFAULT]\nZ=defz\n[n1]\nBORG_REPO=/r\nBORG_PASSPHRASE=rc%%pw\nBKP_STATUS_TIMEOUT=600\n")
+            with _rcm_window(0):
+                A=BorgRunner(rc,passphrase='a%b'); B=BorgRunner(rc); C=BorgRunner(rc,passphrase='other')
+                ca=A.cfgread('n1'); ca['X']='1'; ca['BORG_REPO']='/modif'; ca['Z']='zz'
+                cb=B.cfgread('n1'); cc=C.cfgread('n1'); ca2=A.cfgread('n1'); cb2=B.cfgread('n1')
+                res['passphrases']=(ca['BORG_PASSPHRASE'],cb['BORG_PASSPHRASE'],cc['BORG_PASSPHRASE'],ca2['BORG_PASSPHRASE'],cb2['BORG_PASSPHRASE'])==('a%b','rc%pw','other','a%b','rc%pw')
+                res['écritures non partagées']=all('X' not in c and c['BORG_REPO']=='/r' and c['Z']=='defz' for c in (cb,cc,ca2,cb2))
+                dd=B.cfgread('DEFAULT'); dd['Z']='changé'; dd['W']='1'
+                res['DEFAULT rendu non partagé']=(B.cfgread('DEFAULT').get('Z'),B.cfgread('n1').get('Z'),B.cfgread('n1').get('W'))==('defz','defz',None)
+                P=_RC_MEMO[os.path.abspath(rc)]['P']
+                res['mémo intact']=(P['n1']['BORG_REPO'],P['n1']['BORG_PASSPHRASE'],'X' in P['n1'],P['DEFAULT']['Z'],'W' in P['DEFAULT'])==('/r','rc%pw',False,'defz',False)
+                res['copies distinctes']=B.cfgread('n1') is not B.cfgread('n1') and B.cfgread('n1').parser is not B.cfgread('n1').parser
+                bad=[]
+                def work(i):
+                    R=BorgRunner(rc,passphrase=f"t%{i}")
+                    for _ in range(300):
+                        c=R.cfgread('n1')
+                        if c['BORG_PASSPHRASE']!=f"t%{i}" or c.get('X') is not None: bad.append(i)
+                        c['X']=str(i)
+                ths=[threading.Thread(target=work,args=(i,)) for i in range(6)]
+                for t_ in ths: t_.start()
+                for t_ in ths: t_.join()
+                res['fils']=not bad
+                try: BorgRunner(rc,passphrase=b'pw').cfgread('n1'); res['bytes']=False
+                except TypeError: res['bytes']=B.cfgread('n1')['BORG_PASSPHRASE']=='rc%pw'
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : passphrase injectée et écritures d'un appelant isolées entre appelants, fils et mémo (story 104b)",_rcm_isolation)
+        def _rcm_percent():
+            """104b : « % » — valeurs du rc à « % » mal formé (l'erreur n'est levée qu'à la lecture de la valeur : même classe, même texte),
+            références %(…)s, passphrases injectées (« a%b », « a%%b », « %(x)s », « % », « 100% », vide) : chaque section rendue (1re
+            lecture, puis servies du mémo) = celle du ConfigParser lu directement, clés, ordre, valeurs et erreurs comprises."""
+            d,rc=_rcm_rc('pct',"[DEFAULT]\nBad=a%b\nOK=100%%\nDB_NAME=dd\n[n1]\nBORG_PASSPHRASE=x%%y\nREF=%(OK)s-%(BORG_REPO)s\nBORG_REPO=/r\n"
+                                "BROKEN=%(nope)s\nSELF=%(SELF)s\nUGLY=50%\nMULTI=l1\n  l2\n[n2]\nBORG_REPO=/r2\n[n3]\nALL=1\n"); bad=[]
+            with _rcm_window(0):
+                for pp in (None,'a%b','a%%b','%(x)s','%','100%',''):
+                    for rep_ in range(3):
+                        for nk in ('n1','n2','n3','DEFAULT','absent'):
+                            sec=_rcm_ref(rc)[nk] if nk in _rcm_ref(rc).keys() else None
+                            if sec is not None and pp is not None: sec['BORG_PASSPHRASE']=pp.replace('%','%%')
+                            got=BorgRunner(rc,passphrase=pp).cfgread(nk)
+                            if _rcm_outcome(sec)!=_rcm_outcome(got): bad.append((pp,rep_,nk))
+                bad_n=_rcm_ref(rc)
+                nicks_ref=','.join(n for n in bad_n.keys() if n!='DEFAULT' and not n.startswith('_') and 'ALL' not in bad_n[n].keys())
+                if BorgRunner(rc).cfgreadnicks()!=nicks_ref: bad.append(('nicks',nicks_ref))
+                db=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'c')).db
+                if (db.get_db_nick('n1'),db.get_db_nick('n2'))!=('dd','dd'): bad.append('DB_NAME')
+            if bad: print(f"    {bad[:6]}")
+            return not bad
+        check("rc : « % » (valeurs mal formées, références, passphrase injectée) : section rendue identique au ConfigParser direct, erreurs "
+              "comprises (story 104b)",_rcm_percent)
+        def _rcm_unreadable():
+            """104b : rc absent, dossier, illisible (chmod 000 : configparser.read l'avale, nick inconnu, cfgreadnicks vide — jamais gardé
+            comme tel : chmod 600 -> relu), invalide (section en double : l'exception relevée à CHAQUE appel, jamais gardée) : comportement
+            d'avant, aussi quand le mémo était chaud ; avertissement de droits une seule fois, mémo chaud compris."""
+            res={}
+            d,rc=_rcm_rc('unr',"[n1]\nBORG_REPO=/r\n")
+            with _rcm_window(0):
+                br=BorgRunner(rc); res['lu']=(br.cfgread('n1')['BORG_REPO'],br.cfgread('n1')['BORG_REPO'])==('/r','/r')
+                time.sleep(0.05)
+                _rcm_rewrite(rc,"[n1]\nBORG_REPO=/r\n[n1]\nX=1\n")
+                ex=[]
+                for fn in (lambda: br.cfgread('n1'),lambda: br.cfgread('n1'),br.cfgreadnicks,lambda: br.cfgread('n2')):
+                    try: fn(); ex.append(None)
+                    except Exception as e: ex.append((type(e).__name__,str(e)))
+                try: _rcm_ref(rc); want=None
+                except Exception as e: want=(type(e).__name__,str(e))
+                res['invalide : levée à chaque appel']=want is not None and ex==[want]*4
+                time.sleep(0.05); _rcm_rewrite(rc,"[n1]\nBORG_REPO=/r2\n")
+                res['corrigé']=br.cfgread('n1')['BORG_REPO']=='/r2'
+                if os.getuid()!=0:
+                    time.sleep(0.05); os.chmod(rc,0)
+                    res['illisible : nick inconnu, nicks vides (comme le ConfigParser direct)']=(br.cfgread('n1'),br.cfgreadnicks(),list(_rcm_ref(rc).keys())==['DEFAULT'])==(None,'',True)
+                    time.sleep(0.05); os.chmod(rc,0o600)
+                    res['droits rendus : relu']=(br.cfgread('n1')['BORG_REPO'],br.cfgreadnicks())==('/r2','n1')
+                os.unlink(rc)
+                res['absent']=(br.cfgread('n1'),br.cfgreadnicks())==(None,None)
+                res['dossier']=(BorgRunner(d).cfgread('n1'),BorgRunner(d).cfgreadnicks())==(None,None)
+                with open(rc,'w') as f: f.write("[n9]\nBORG_REPO=/r9\n")
+                os.chmod(rc,0o600)
+                res['recréé']=(br.cfgread('n9')['BORG_REPO'],br.cfgread('n1'))==('/r9',None)
+                # lecture ratée SANS changement du fichier (EMFILE, EIO transitoire, refus d'un module de sécurité) : configparser.read avale
+                # l'OSError et rend un analyseur vide — jamais gardé (la clé ne change pas : seule la garde « lecture réussie » le sauve)
+                import errno
+                _RC_MEMO.clear(); real_open=open; once=[0]
+                def failing(f,*a,**k):
+                    if f==rc and not once[0]: once[0]+=1; raise OSError(errno.EMFILE,'Too many open files')
+                    return real_open(f,*a,**k)
+                with mock.patch('builtins.open',failing): r1=br.cfgread('n9')
+                res['EMFILE : nick inconnu, rien gardé']=(r1,once[0],os.path.abspath(rc) in _RC_MEMO)==(None,1,False)
+                res['EMFILE : appel suivant, rc inchangé : section rendue']=(lambda c: c is not None and c['BORG_REPO']=='/r9')(br.cfgread('n9'))
+                saved=_RC_PERM_WARNED; globals()['_RC_PERM_WARNED']=False
+                try:
+                    time.sleep(0.05); br.cfgread('n9'); br.cfgread('n9'); os.chmod(rc,0o644)
+                    err=io.StringIO(); out=io.StringIO()
+                    with contextlib.redirect_stderr(err),contextlib.redirect_stdout(out):
+                        for _ in range(5): br.cfgread('n9'); br.cfgreadnicks()
+                    res['[WARN] droits : une fois, stdout intact']=err.getvalue().count('accessible au groupe/autres')==1 and out.getvalue()==''
+                finally: globals()['_RC_PERM_WARNED']=saved
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : absent, dossier, illisible, invalide, recréé, avertissement de droits : comportement d'avant, mémo chaud compris (story 104b)",_rcm_unreadable)
+        def _rcm_same_output():
+            """104b : sorties identiques — Report -j et Report texte de 6 nicks (bases à une archive), mémo actif contre sans mémo
+            (_RC_MEMO_OK faux : une analyse par lecture, comme avant) : stdout, stderr et code ; « depuis » (heure) écarté du texte."""
+            from datetime import datetime,timedelta
+            d,rc=_rcm_rc('out',_rcm_nicks_text(6,os.path.join(tmp,'rcm-out')))
+            nicks=[f"k{i:02d}" for i in range(6)]
+            def run(memo,**kw):
+                with _rcm_window(0):
+                    globals()['_RC_MEMO_OK']=memo
+                    b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'c')); o=io.StringIO(); e=io.StringIO()
+                    with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e): code=b.report_offline(','.join(nicks),**kw)
+                    return code,re.sub(r'\d+\.\d\d h','<h>',o.getvalue()),e.getvalue()
+            with _rcm_window(0):
+                b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'c'))
+                for nk in nicks:
+                    p=b.db.get_diff_db(nk); b.db.ensure_diff_db(p)
+                    b.db.store_archive_stats(nk,f'a-{nk}',(datetime.now()-timedelta(hours=3)).strftime('%Y-%m-%dT%H:%M:%S.000000'),5,10,8,6,100,db_path=p)
+            ok=True
+            for kw in ({'as_json':True},{}):
+                a=run(False,**kw); c=run(True,**kw)
+                if a!=c or a[0]!=0 or len(a[1])<200: ok=False; print(f"    {kw} : {a[:1]} {c[:1]} {len(a[1])} {len(c[1])}")
+            return ok
+        check("rc : Report -j et texte de 6 nicks identiques avec et sans mémo (stdout, stderr, code) (story 104b)",_rcm_same_output)
+        def _rcm_pathlock():
+            """104b (revue 1, row 1) : verrou PAR CHEMIN, aucune E/S sous le verrou global — la lecture du rc A bloquée (open simulé, comme
+            un NFS ou un FUSE figé) ne retarde ni la lecture à froid d'un rc B ni le service d'un rc C déjà en mémo."""
+            dA,rcA=_rcm_rc('plA',"[n1]\nBORG_REPO=/a\n"); dB,rcB=_rcm_rc('plB',"[n1]\nBORG_REPO=/b\n"); dC,rcC=_rcm_rc('plC',"[n1]\nBORG_REPO=/c\n")
+            res={}; inside=threading.Event(); release=threading.Event(); real_open=open; out={}
+            def slow_open(f,*a,**k):
+                if f==rcA and not release.is_set(): inside.set(); release.wait(30)
+                return real_open(f,*a,**k)
+            def call(nm,rc):
+                try: out[nm]=BorgRunner(rc).cfgread('n1')['BORG_REPO']
+                except BaseException as e: out[nm]=repr(e)
+            with _rcm_window(0):
+                BorgRunner(rcC).cfgread('n1')
+                try:
+                    with mock.patch('builtins.open',slow_open):
+                        ta=threading.Thread(target=call,args=('A',rcA),daemon=True); ta.start()
+                        res['A bloqué en lecture']=inside.wait(300)
+                        tb=threading.Thread(target=call,args=('B',rcB),daemon=True); tc=threading.Thread(target=call,args=('C',rcC),daemon=True)
+                        tb.start(); tc.start(); tb.join(60); tc.join(60)   # n'attend 60 s que si le verrou est global (défaut)
+                        res['B (à froid) servi pendant le blocage de A']=not tb.is_alive() and out.get('B')=='/b'
+                        res['C (en mémo) servi pendant le blocage de A']=not tc.is_alive() and out.get('C')=='/c'
+                        res['A encore bloqué']=ta.is_alive()
+                finally: release.set()
+                ta.join(300)
+                res['A rendu une fois débloqué']=out.get('A')=='/a'
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : verrou par chemin — un rc bloqué en lecture ne retarde ni un autre rc ni un accès servi (story 104b)",_rcm_pathlock)
+        def _rcm_fork():
+            """104b (revue 1, row 2) : enfant d'un fork pendant qu'un AUTRE fil tient les verrous du mémo (analyse en cours) : verrous recréés
+            (jamais bloqué) et mémo vidé."""
+            import warnings
+            d,rc=_rcm_rc('fork',"[n1]\nBORG_REPO=/r\n"); ap=os.path.abspath(rc); res={}
+            with _rcm_window(0):
+                BorgRunner(rc).cfgread('n1'); res['mémo chaud']=ap in _RC_MEMO
+                hold=threading.Event(); done=threading.Event(); g=_RC_MEMO_GUARD; pl=_rc_path_lock(ap)
+                def holder():
+                    with g:
+                        with pl: hold.set(); done.wait(30)
+                th=threading.Thread(target=holder,daemon=True); th.start(); res['verrous tenus par un autre fil']=hold.wait(300)
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore')
+                        pid=os.fork()
+                    if pid==0:
+                        code=4
+                        try:
+                            import signal as _sg; _sg.alarm(280)   # filet : l'enfant ne bloque jamais (acquire sans attente), le filet ne sert qu'en cas de défaut
+                            g2=_RC_MEMO_GUARD
+                            if len(_RC_MEMO)==0 and g2.acquire(blocking=False):   # verrou tenu par le fil du parent (absent de l'enfant) : jamais acquis sans la recréation
+                                g2.release(); code=0 if BorgRunner(rc).cfgread('n1')['BORG_REPO']=='/r' else 3
+                            else: code=3
+                        finally: os._exit(code)
+                    t_end=time.monotonic()+300; stt=None   # borne de sécurité : l'enfant ne dure que des millisecondes, 300 s ne sont atteintes qu'en cas de défaut
+                    while stt is None:
+                        w_,s_=os.waitpid(pid,os.WNOHANG)
+                        if w_: stt=s_
+                        elif time.monotonic()>t_end: os.kill(pid,9); _,stt=os.waitpid(pid,0)
+                        else: time.sleep(0.01)
+                finally: done.set()
+                th.join(300)
+                res['enfant : mémo vidé, verrous libres, section lue']=os.WIFEXITED(stt) and os.WEXITSTATUS(stt)==0
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : enfant d'un fork pendant qu'un autre fil tient les verrous du mémo -> verrous recréés, mémo vidé (story 104b)",_rcm_fork)
+        def _rcm_ttl():
+            """104b (revue 1, row 3) : durée de vie d'une entrée du mémo (_RC_MEMO_TTL, horloge simulée) : servie en deçà, réanalysée au-delà
+            — l'ouverture du rc qui s'ensuit revalide un rc sur NFS dont le stat vient du cache d'attributs ; la durée repart de la nouvelle
+            analyse."""
+            d,rc=_rcm_rc('ttl',"[n1]\nBORG_REPO=/r\n"); br=BorgRunner(rc); res={}
+            with _rcm_window(0,ttl=5.0):
+                clock=[1000.0]
+                with mock.patch.object(sys.modules[__name__],'_rc_mono',lambda: clock[0]):
+                    br.cfgread('n1'); st_=lambda: (_RC_STATS['parses'],_RC_STATS['hits']); p0,h0=st_(); T=_RC_MEMO_TTL
+                    clock[0]=1000.0+T-0.1; br.cfgread('n1'); p1,h1=st_()
+                    clock[0]=1000.0+T+0.1; br.cfgread('n1'); p2,h2=st_()
+                    clock[0]=1000.0+T+0.2; br.cfgread('n1'); p3,h3=st_()
+                    clock[0]=1000.0+2*T+0.3; br.cfgread('n1'); p4,h4=st_()
+                res['TTL borné (0 < TTL <= 10 s)']=0<T<=10
+                res['en deçà : servi']=(p1-p0,h1-h0)==(0,1)
+                res['au-delà : réanalysé']=(p2-p1,h2-h1)==(1,0)
+                res['la durée repart de la nouvelle analyse']=(p3-p2,h3-h2)==(0,1) and (p4-p3,h4-h3)==(1,0)
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : durée de vie d'une entrée du mémo bornée (_RC_MEMO_TTL, horloge simulée) -> réanalyse, donc ouverture du rc (story 104b)",_rcm_ttl)
+        def _rcm_forget_lru():
+            """104b (revue 1, rows 4 et 5) : rc devenu absent -> son entrée (passphrases) retirée du mémo (cfgread et cfgreadnicks) ; éviction
+            LRU : un rc relu entre deux insertions reste en mémoire (tourniquet de plus de _RC_MEMO_MAX rc : gain gardé)."""
+            res={}
+            d,rc=_rcm_rc('fg',"[n1]\nBORG_REPO=/r\n"); ap=os.path.abspath(rc)
+            with _rcm_window(0):
+                br=BorgRunner(rc); br.cfgread('n1'); a=ap in _RC_MEMO; os.unlink(rc); r1=br.cfgread('n1')
+                res['cfgread : absent -> entrée retirée']=(a,r1,ap in _RC_MEMO)==(True,None,False)
+                with open(rc,'w') as f: f.write("[n1]\nBORG_REPO=/r\n")
+                os.chmod(rc,0o600); br.cfgreadnicks(); a=ap in _RC_MEMO; os.unlink(rc); r2=br.cfgreadnicks()
+                res['cfgreadnicks : absent -> entrée retirée']=(a,r2,ap in _RC_MEMO)==(True,None,False)
+            others=[_rcm_rc(f'lru{i}',"[n1]\nBORG_REPO=/o%d\n"%i)[1] for i in range(9)]
+            dA,rcA=_rcm_rc('lruA',"[n1]\nBORG_REPO=/a\n"); apA=os.path.abspath(rcA)
+            with _rcm_window(0):
+                globals()['_RC_MEMO_MAX']=4; p0=_RC_STATS['parses']
+                for o_ in others: BorgRunner(o_).cfgread('n1'); BorgRunner(rcA).cfgread('n1')
+                res['LRU : le rc relu reste (1 analyse pour lui, 1 par autre rc)']=(_RC_STATS['parses']-p0,apA in _RC_MEMO,len(_RC_MEMO))==(10,True,4)
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : rc absent -> entrée retirée du mémo ; éviction LRU d'un tourniquet de plus de _RC_MEMO_MAX rc (story 104b)",_rcm_forget_lru)
+        def _rcm_copy_always():
+            """104b (revue 1, row 10) : cfgread rend TOUJOURS une copie — rc récent (analyse non gardée) comme rc gardé : `.parser` ne porte
+            que la section (+ [DEFAULT]), jamais les autres sections ; deux appels = deux objets ; écriture isolée."""
+            d,rc=_rcm_rc('cp',"[DEFAULT]\nZ=1\n[n1]\nBORG_REPO=/a\n[n2]\nBORG_REPO=/b\n"); res={}
+            for nom,win,gardé in (('rc récent (non gardé)',_RC_RACY_NS,False),('rc gardé',0,True)):
+                with _rcm_window(win),_rcm_wall(rc,[1.0]):   # « récent » : horloge simulée à 1 s de la dernière modification (< 2,5 s)
+                    br=BorgRunner(rc); c1=br.cfgread('n1'); c2=br.cfgread('n1'); c1['X']='1'
+                    res[nom]=(c1.parser.sections()==['n1'] and c1.parser is not c2.parser and c1 is not c2 and 'X' not in c2
+                              and br.cfgread('n1').get('X') is None and c1.get('Z')=='1' and c1['BORG_REPO']=='/a'
+                              and (os.path.abspath(rc) in _RC_MEMO)==gardé,(c1.parser.sections(),(os.path.abspath(rc) in _RC_MEMO)))
+            ok=all(v[0] for v in res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : cfgread rend toujours une copie — section autonome (.parser), rc récent comme rc gardé (story 104b)",_rcm_copy_always)
+        def _rcm_cli_count():
+            """104b (revue 1, row 8) : CLI réelle (_cli_main) `Report -n ALL -o -j` — 3 analyses du rc (_rc_check, BorgHelper.__init__, mémo),
+            les mêmes à 3 et à 30 nicks."""
+            res={}
+            for N in (3,30):
+                d,rc=_rcm_rc(f'cli{N}',_rcm_nicks_text(N,os.path.join(tmp,f'rcm-cli{N}')))
+                with _rcm_window(0):
+                    saved=sys.argv[:]; o=io.StringIO(); e=io.StringIO()
+                    try:
+                        sys.argv=['borgHelper','-C',rc,'-c','Report','-n','ALL','-o','-j']
+                        with _rcm_count() as cnt,contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+                            try: _cli_main()
+                            except SystemExit: pass
+                    finally: sys.argv=saved
+                    res[N]=cnt[0]
+            if res!={3:3,30:3}: print(f"    {res}")
+            return res=={3:3,30:3}
+        check("rc : CLI Report -n ALL -o -j — 3 analyses du rc à 3 et à 30 nicks (_rc_check, __init__, mémo) (story 104b)",_rcm_cli_count)
+        def _rcm_guards():
+            """104b (revue 1, row 13) : gardes secondaires, vraie fenêtre — (a) mtime ANCIENNE mais ctime frais (utime) : non gardé (la moitié
+            ctime de la fenêtre) ; (b) écriture simulée ENTRE le stat d'avant et celui d'après la lecture : non gardé ; témoin sans écriture :
+            gardé."""
+            res={}
+            d,rc=_rcm_rc('gd',"[n1]\nBORG_REPO=/a\n"); ap=os.path.abspath(rc)
+            old=time.time_ns()-10_000_000_000; os.utime(rc,ns=(old,old))   # mtime il y a 10 s ; le ctime, lui, est celui de l'utime
+            with _rcm_window(_RC_RACY_NS),_rcm_wall(rc,[1.0]):   # horloge simulée : 1 s après le ctime (la mtime, elle, date de 10 s de plus)
+                br=BorgRunner(rc); p0=_RC_STATS['parses']; br.cfgread('n1'); br.cfgread('n1')
+                res['mtime ancienne, ctime frais : non gardé, relu']=(ap in _RC_MEMO,_RC_STATS['parses']-p0)==(False,2)
+            d,rc=_rcm_rc('gd2',"[n1]\nBORG_REPO=/a\n"); ap=os.path.abspath(rc)
+            with _rcm_window(0):
+                br=BorgRunner(rc); br.cfgread('n1'); res['témoin : gardé']=ap in _RC_MEMO
+                _RC_MEMO.clear(); real_stat=os.stat
+                def fake(pth,*a,**k):
+                    r=real_stat(pth,*a,**k)
+                    if pth==rc and sys._getframe(1).f_code.co_name=='_rc_memo':   # le stat d'après la lecture
+                        return types.SimpleNamespace(**{f:getattr(r,f) for f in ('st_dev','st_ino','st_mtime_ns','st_ctime_ns','st_mode')},st_size=r.st_size+1)
+                    return r
+                import types
+                with mock.patch.object(os,'stat',fake): v=br.cfgread('n1')['BORG_REPO']
+                res['écriture entre les deux stat : section rendue, non gardé']=(v,ap in _RC_MEMO)==('/a',False)
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : mtime ancienne mais ctime frais, ou écriture entre les deux stat -> jamais gardé (story 104b)",_rcm_guards)
+        def _rcm_second_check():
+            """104b (revue 2, row 15) : seconde vérification SOUS le verrou du chemin — un fil arrivé au verrou pendant qu'un autre analyse le
+            même rc ne réanalyse pas (une seule analyse). Décor déterministe : le premier fil est retenu dans l'open du rc (il tient le verrou
+            du chemin) ; le second a déjà raté la première vérification quand il arrive au verrou (signalé par _rc_path_lock) ; le premier
+            n'est relâché qu'ensuite. Aucune attente murale."""
+            d,rc=_rcm_rc('sc',"[n1]\nBORG_REPO=/a\n"); res={}; out={}
+            inside=threading.Event(); release=threading.Event(); arrived=threading.Event(); real_open=open; real_lock=_rc_path_lock
+            def slow_open(f,*a,**k):
+                if f==rc and not release.is_set(): inside.set(); release.wait(300)
+                return real_open(f,*a,**k)
+            def call(nm):
+                try: out[nm]=BorgRunner(rc).cfgread('n1')['BORG_REPO']
+                except BaseException as e: out[nm]=repr(e)
+            t1=threading.Thread(target=call,args=('1',),daemon=True); t2=threading.Thread(target=call,args=('2',),daemon=True)
+            def lock_spy(ap):
+                if threading.current_thread() is t2: arrived.set()
+                return real_lock(ap)
+            with _rcm_window(0):
+                p0=_RC_STATS['parses']
+                try:
+                    with mock.patch('builtins.open',slow_open),mock.patch.object(sys.modules[__name__],'_rc_path_lock',lock_spy):
+                        t1.start(); res['1er fil retenu dans l\'open']=inside.wait(300)
+                        t2.start(); res['2e fil au verrou du chemin']=arrived.wait(300)
+                finally: release.set()
+                t1.join(300); t2.join(300)
+                res['les deux fils servis']=(out.get('1'),out.get('2'))==('/a','/a')
+                res['une seule analyse pour un fil qui attendait']=_RC_STATS['parses']-p0==1
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : seconde vérification sous le verrou du chemin — une seule analyse pour un fil qui attendait (story 104b)",_rcm_second_check)
+        def _rcm_purge():
+            """104b (revue 2, row 16) : un rc que plus personne ne relit (retiré de la liste du mode dossier) ne garde pas ses passphrases —
+            toute entrée plus vieille que la durée de vie est purgée à l'accès d'un AUTRE rc (horloge simulée, au plus une purge par seconde)."""
+            dA,rcA=_rcm_rc('puA',"[n1]\nBORG_REPO=/a\nBORG_PASSPHRASE=secretA\n"); dB,rcB=_rcm_rc('puB',"[n1]\nBORG_REPO=/b\n"); res={}
+            apA=os.path.abspath(rcA); apB=os.path.abspath(rcB)
+            with _rcm_window(0,ttl=5.0):
+                clock=[1000.0]
+                with mock.patch.object(sys.modules[__name__],'_rc_mono',lambda: clock[0]):
+                    BorgRunner(rcA).cfgread('n1'); res['A gardé']=apA in _RC_MEMO
+                    os.unlink(rcA)
+                    clock[0]=1004.0; BorgRunner(rcB).cfgread('n1'); res['avant la durée de vie : A encore là']=(apA in _RC_MEMO,apB in _RC_MEMO)==(True,True)
+                    clock[0]=1006.0; BorgRunner(rcB).cfgread('n1')
+                    res['au-delà : A purgé sans que personne le relise, B gardé']=(apA in _RC_MEMO,apB in _RC_MEMO)==(False,True)
+            ok=all(res.values())
+            if not ok: print(f"    {res}")
+            return ok
+        check("rc : entrée plus vieille que la durée de vie purgée à l'accès d'un autre rc, passphrases comprises (story 104b)",_rcm_purge)
         def _cli_rc_unreadable():
             """1.0.212 (story 96, reports 87a et 84, Q96-1/Q96-2) : rc illisible -> une seule ligne [ERREUR] « <rc> illisible, ligne N :
             nature » (ou « illisible : nature »), égalité exacte, code 2, stdout vide, jamais le contenu de la ligne (secret absent de
@@ -39216,6 +39865,7 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data,env=env).returncode)
         if saved_cleanup_home is None: os.environ.pop('BORGHELPERC_CLEANUP_HOME',None)
         else: os.environ['BORGHELPERC_CLEANUP_HOME']=saved_cleanup_home
         _DB_CFG_READERS.clear(); _DB_CFG_READERS.update(saved_readers)
+        _RC_MEMO.clear(); _RC_PATH_LOCKS.clear()   # 104b : mémo et verrous de chemin du run (analyses de rc de test) retirés
         _DEK_CACHE.clear(); _DEK_CACHE.update(saved_deks)
         _CODEC_CACHE.clear(); _CODEC_CACHE.update(saved_codecs)
         _PLAIN_WARNED.clear(); _PLAIN_WARNED.update(saved_warned)

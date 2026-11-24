@@ -2111,7 +2111,7 @@ signalée dans le texte, jamais une erreur HTTP (pur cache).
 ### Coupe-circuit des notifications push (borgHelperWWW 1.27.2 / UI 1.17.1)
 
 `_push_muted(nick)` → raison ou `None` : `PUSH_DISABLED` (env `BORGHELPERWWW_PUSH_DISABLED`, lue au démarrage,
-`[WARN]`), sinon `PUSH_MUTE` du nick (`_cfg_bool` sur `cfgread`, donc `[DEFAULT]` hérité, relu à chaque appel —
+`[WARN]`), sinon `PUSH_MUTE` du nick (`_cfg_bool` sur `cfgread`, donc `[DEFAULT]` hérité, rc revalidé à chaque appel —
 aucun redémarrage). Consulté dans `_send_bkp_push` après la réservation CAS de la ligne `bkp_status` (un événement
 de pause est donc consommé et jamais rejoué à la reprise — pas de rafale) et, pour le retard, AVANT
 `_overdue_claim` : l'alerte n'est pas consommée et part au premier passage après la reprise si le retard persiste.
@@ -2850,6 +2850,69 @@ rc qui perd ses droits en cours de commande (configparser le lit vide), erreur d
 (`rd(nick)` avalée : « passphrase absente »). La bibliothèque est inchangée (`BorgHelper()` lève l'erreur de configparser ; `storage()` garde `errors['*']`).
 Contrôles « CLI rc illisible » (égalité exacte, sans `-C`, Sentry neutralisé localement) et « … DSN configuré -> un message Sentry
 masqué » (faux transport).
+
+**Mémo de l'analyse du rc (1.0.224, story 104b).** `BorgRunner.cfgread`/`cfgreadnicks` relisaient et analysaient TOUT le rc à chaque
+appel ; `get_db_nick` (clé `DB_NAME`) les appelle pour chaque chemin de base : ~20 analyses par nick et par opération, chacune
+proportionnelle au nombre de nicks (coût quadratique : 601 analyses par `/access` à 30 nicks). Maintenant **une analyse par état du
+fichier, par processus et par durée de vie de l'entrée** (0 analyse à moins de 5 s de la dernière analyse du rc, sinon 1 par rc et par 5 s) (CLI, serveur borgHelperWWW qui importe borgHelper, bibliothèque), faite par
+`_rc_memo` :
+- **Clé de validation**, relue par UN `stat` à chaque accès (`_rcm_stat`, qui remplace `os.path.exists` + `os.path.isfile` ; jamais
+  d'ouverture du rc pour valider) : chemin absolu -> (appareil, inode, `mtime_ns`, taille, `ctime_ns`, mode) (`_rcm_key`). Le `ctime_ns`
+  et le mode s'ajoutent à (chemin, `mtime_ns`, taille, inode) : un `chmod`, un `chown`, un `os.utime` (qui remet la `mtime_ns`) ou un
+  remplacement par un fichier de même inode changent le `ctime`, qu'aucun appelant ne peut remettre. Jamais la `mtime` en secondes.
+- **Fenêtre « racy »** (comme l'index de git ; horloge murale `_rc_wall()` injectable, comme `_rc_mono()` : les contrôles la simulent, aucune attente murale) : l'horloge du système de fichiers est grossière (un tic de 1 à 10 ms, la seconde sur
+  certains systèmes de fichiers) — deux écritures de même taille dans le même tic portent les mêmes dates. Un état dont le plus récent
+  des `mtime_ns`/`ctime_ns` date de moins de `_RC_RACY_NS` (2,5 s) au moment du `stat` (instant pris AVANT le `stat`), ou postérieur à
+  l'horloge, n'est **pas gardé** : relu et réanalysé à chaque appel, comme avant, jusqu'à ce que le fichier soit assez ancien (pendant ces
+  2,5 s l'AC « une analyse par état » n'est pas tenue : choix accepté, constant en nombre de nicks).
+- **Durée de vie d'une entrée : `_RC_MEMO_TTL` (5 s, horloge monotone)** ; au-delà, réanalyse, donc OUVERTURE du rc. Sur un rc en
+  NFS/CIFS/sshfs, le `stat` peut venir du cache d'attributs du client (NFS : `acregmin` 3 s à `acregmax` 60 s) alors que l'ouverture
+  force la revalidation close-to-open : sans cette borne, une modification faite depuis un autre hôte ne serait vue qu'au bout de
+  l'`acregmax`, et un serveur de fichiers dont l'horloge retarde de plus que la fenêtre ferait garder un état « récent » comme ancien
+  (deux écritures de même taille dans le même tic du serveur : clé identique). Limite documentée : **rc sur système de fichiers réseau =
+  modification vue au plus `_RC_MEMO_TTL` plus le cache d'attributs plus tard** ; le coût quadratique reste supprimé (une analyse par rc
+  et par 5 s).
+- Jamais gardé non plus : un rc illisible (`configparser.read` avale l'`OSError` — droits, mais aussi `EMFILE`, `EIO` transitoire, refus
+  d'un module de sécurité, sans que la clé change — et rend un analyseur vide : la garde « fichier lu » `done` l'écarte), un rc dont le
+  `stat` d'après la lecture diffère de celui d'avant, une exception (rc invalide : relevée à chaque appel, jamais mémorisée ni partagée).
+  Un rc devenu absent (`stat` en échec) retire son entrée (`_rc_forget` : ses passphrases ne restent pas en mémoire) ; un rc que plus
+  personne n'appelle (retiré de la liste du mode dossier, devenu indisponible) est purgé par la durée de vie : à chaque accès à un
+  rc quelconque, au plus une fois par seconde, `_rc_memo_hit` retire (sous `_RC_MEMO_GUARD`, sans E/S, 32 entrées au plus) toute
+  entrée plus vieille que `_RC_MEMO_TTL` — ses passphrases ne restent donc que 5 s de plus en mémoire, tant que le processus sert un rc.
+- **Verrous.** `_RC_MEMO_GUARD` ne protège que le mémo et le dict des verrous — aucune E/S sous lui (comme `_DB_PATH_LOCKS_GUARD`) ; la
+  lecture d'un rc se fait sous le verrou de SON chemin (`_rc_path_lock`, comme `_db_path_lock`) : un rc bloqué (NFS, FUSE figés) ne gèle
+  ni les autres rc d'un borgHelperWWW en mode dossier ni les accès servis du mémo ; 8 fils sur un mémo vide d'un même rc font une
+  analyse (la seconde vérification, sous le verrou du chemin, trouve l'entrée). Verrous en `RLock` (un gestionnaire de signal qui
+  relirait le rc dans le fil qui en tient un ne s'y bloque pas ; limite : un gestionnaire ou un finaliseur qui tourne dans un fil tenant `_RC_MEMO_GUARD` et lit un rc dont le verrou de chemin est tenu par un autre fil, lequel attend `_RC_MEMO_GUARD`, s'interbloque — ordre inverse du code ; aucun cas aujourd'hui : le gestionnaire SIGTERM lève une exception, aucun `__del__` ne lit le rc), recréés dans un enfant de `fork` avec le mémo vidé
+  (`os.register_at_fork`, `_rc_memo_after_fork`). Mémo LRU (un accès servi remet l'entrée en fin de file) borné à `_RC_MEMO_MAX` (32) rc.
+- **Jamais de section partagée mutable, et TOUJOURS une copie.** L'analyse (`ConfigParser`, `optionxform=str`, comme avant) n'est jamais
+  rendue : `_rc_section_copy` rend à chaque appel une COPIE de la section demandée et de `[DEFAULT]`, que l'analyse soit gardée ou non
+  (`read_dict` dans un `ConfigParser` neuf dont l'interpolation `_RcFillInterp` ne contrôle pas les `%` pendant le remplissage — une
+  valeur à `%` mal formé est valide dans le fichier, l'erreur n'est levée qu'à sa lecture, comme avant — puis comme `BasicInterpolation`),
+  clés (casse), valeurs brutes, ordre des clés (section puis `[DEFAULT]`) et interpolation identiques à `config[nick]`. **`cfg.parser`
+  ne porte donc que la section et `[DEFAULT]`, jamais les autres sections du rc**, quel que soit l'âge du fichier (avant le mémo : tout le
+  rc ; aucun appelant interne ne s'en sert). La passphrase injectée (`-P`, variable, `passphrase=`, `X-Borg-Passphrase`) et toute écriture
+  d'un appelant restent dans sa copie, jamais dans l'analyse ni chez un autre appelant. La copie lit `_sections` de l'analyse (clés
+  propres de la section, dans leur ordre : l'API publique ne rend que la fusion avec `[DEFAULT]`) ; attribut absent (version future de
+  Python : `_RC_MEMO_OK` faux) : aucune analyse gardée, la section de `config[nick]` rendue telle quelle. `cfgreadnicks` garde sa chaîne
+  (immuable) dans l'entrée.
+- **Lecteurs du rc** (inventaire par `configparser`/`.read(`) — par le mémo : `BorgRunner.cfgread`, `cfgreadnicks`, `cfgreaded`, donc
+  `get_db_nick`, `_resolve_passphrase`/`_find_cfg_reader` (`_DB_CFG_READERS`), et dans borgHelperWWW `_cfgread`, `_rc_bare_nicks`,
+  `_rc_groups`, `BorgRunner(cfgfile,passphrase).cfgread` des téléchargements. **Hors mémo, voulu** (fréquence) : `cfgwrite` (écrit : relit
+  le fichier tel qu'il est avant de le remplacer ; le remplacement change l'inode ; Login) ; `BorgHelper.__init__` (`cache_dir` : analyseur
+  par défaut, clés sans casse ; une fois par instance) ; `_rc_check` (diagnostic ; une fois par exécution de la CLI ; ouvre le fichier
+  lui-même : BOM, numéro de ligne) ; `_storage_collect` (même contrôle ; une fois par Storage) ; `stats()` (liste les sections ; une fois
+  par commande) ; borgHelperWWW : lectures du démarrage (`borghelperwww.conf`, section `[_borgHelperWWW]` du rc, recherche de clés
+  `BORGHELPERWWW_*` du `[DEFAULT]` : une fois au démarrage), `_rc_www_section_warn` (démarrage, puis une fois par rc ajouté ou changé à
+  chaud en mode dossier), `_default_section_groups` (`[DEFAULT]` brut : une fois par requête Login sur un nick qui n'existe pas encore),
+  `_rc_sections` (une fois par requête `/stats` sans nick), `_rc_cache_dir` (une fois par lancement d'un enfant en mode dossier, et pour chaque rc listé à chaque reconstruction de la liste : changement de signature, toutes les 30 s tant que la liste est refusée), listes du
+  mode dossier gardées par leur propre signature `_rc_stat` ; les `config` de dépôts borg (autres fichiers). Aucun de ces lecteurs n'est
+  appelé par nick. `_warn_rc_perms` est inchangé : appelé à chaque `cfgread`/`cfgreadnicks` comme avant (une fois par processus, seulement
+  si le rc est lisible par le groupe ou les autres).
+- Mesure (`work/s104/b104/`, 30 nicks, `/access` en processus et `Report -n ALL -o -j`) : analyses 601 -> 0 par `/access` (processus
+  chaud), 573 -> 3 par Report (les 3 : `_rc_check`, `BorgHelper.__init__`, la première analyse du mémo) ; CPU : `/access` 0,69 -> 0,24 s,
+  Report 1,59 -> 1,26 s, empreinte de réponse de borgHelperWWW 155 -> 29 ms (« 0 analyse » : à moins de 5 s de la dernière analyse du rc ; au-delà 1 par rc et par 5 s). `_RC_STATS` compte les analyses (`parses`) et les accès
+  servis (`hits`) ; contrôles « … (story 104b) » (dont le contrôle de bout en bout de la CLI : 3 analyses à 3 et à 30 nicks).
 
 ### Vérification manuelle (`borgHelperWWW`, pas de framework de test)
 
@@ -4017,7 +4080,7 @@ sinon `/version`.
 UI 1.24.1 (story 70, D154) : `respError(r, fallback)` = message d'erreur d'une réponse d'`apiCall` — `stderr`, sinon `detail`
 du serveur (refus FastAPI : `{detail}` seul, sans `exitcode` ni `stderr`, ex. 403 `require_user` ; non textuel : « HTTP <code>
 — <JSON> » ; chaîne vide = absent), sinon `fallback`, sinon « HTTP <code> ». Utilisée par les affichages qui montraient
-`r.stderr||('HTTP '+…)` (`loadMyAccess` en 5xx, `loadMachines`, `loadHistoryInline`, `loadHistoryFull`, `_parseHistoryResponse`)
+`r.stderr||('HTTP '+…)` (`loadMyAccess` en 5xx, `loadMachines`, `loadHistoryFull`, `_parseHistoryResponse` ; `loadHistoryInline` retirée en UI 1.29.0)
 et par l'explorateur (`loadBrowse`, `runBrowseSearch`, repli « exitcode <n> »). Hors de son périmètre, avec leur propre
 message : les alertes des actions (`r.detail||r.stderr||r.stdout`), le panneau de résultat d'une action (`resultStderr`) et
 `apiErr` (page Notifications). `loadBrowse` : toute branche d'erreur passe par `browseFail` (message, `browseBody` vidé,
@@ -4491,7 +4554,35 @@ formé → invalide). Deux points de synchronisation seulement :
 
 `doLogin` et `logout` remettent `myAccess` à `null` (droits de la nouvelle clé, jamais ceux de la
 précédente) ; `doLogin` appelle `applyRoute()` au lieu d'afficher la liste ; `logout` ne touche pas
-l'adresse (la connexion suivante y revient).
+l'adresse (la connexion suivante y revient) et vide la liste des serveurs, la barre de liens et `machineCardsByNick`
+(UI 1.29.0 : rien de la session précédente pour la suivante).
+
+**Page de garde rapide (UI 1.29.0, story 104).** Un seul `GET /access` par chargement, un seul `GET /report` bloquant, aucun appel par
+carte (`loadHistoryInline` et le bloc « 10 dernières sauvegardes » n'existent plus).
+- *Connexion* : `doLogin` valide la clé par `loadMyAccess(info)` (`info` reçoit `httpStatus`/`stderr` : 401 → « Clé API invalide. »,
+  statut 0 → le message de la requête, clé oubliée dans les deux cas) puis appelle `applyRoute(access)`.
+- *`seed`* : paramètre de `applyRoute`, `showMachines` et `loadMachines` = réponse `/access` du chargement en cours. Trois états :
+  `undefined` (non lue : le consommateur la lit, une fois), objet (lue : réutilisée), `null` (lue **en vain** : 500, 403 `require_user`,
+  JSON illisible, réseau — jamais relue dans ce chargement ; `nickAccessible(nick,tried)` ne relit pas non plus ; le message « droits/
+  périmètre indisponibles » est gardé dans `accessError` et réécrit par `loadMachines`). Rafraîchir, ← Serveurs et la fin de ▶ Backup
+  appellent sans argument (`/access` relu) ; Précédent/Suivant avec droits connus : `applyRoute` ne relit pas, `loadMachines` relit une fois.
+- *Affichage progressif* (`loadMachines`) : `/access` → `drawMachineList(nicks lisibles, null)` (cartes sans ligne : `machineRowHtml(null)`
+  = `<tr class="card-row-pending">`, titre et badges de `/access`) ; `#machinesList` porte `aria-busy="true"` jusqu'à la fin (`finally`) ;
+  `/report` → `fillMachineCard(nick,ligne)` **sur place** si ses nicks sont ceux de `/access` (ligne, contenu du `h3` par `machineHeadHtml`,
+  classe `nick-err`, lien rapide `jump-err`, `rcGroupRefresh` : les boutons, le focus, un « Lancement… » en cours et un groupe déplié par
+  un lien rapide ne sont pas touchés ; une carte déjà remplie par `reloadMachineCard` est laissée) ; sinon `redrawMachineList` (liste de
+  Report, comme avant) qui conserve les boutons « Lancement… » et les groupes dépliés à l'écran. `machineCardHtml` = `machineHeadHtml` +
+  `machineRowHtml` (même rendu qu'avant, vérifié à l'octet par le test). `/report` en erreur ou illisible : message, liste, barre de liens
+  et `machineCardsByNick` vidés ; rapport partiel (JSON lisible) : liste dessinée **et**
+  `partialReportLines(lisibles de /access, résumé, stderr)` dans `machinesError` — « Serveurs absents du rapport : X, Y » (nicks lisibles
+  de `/access` absents du résumé) puis les seules lignes `[ERREUR]` du `stderr` (marqueur de délai d'un rc du mode dossier, code 124, sous
+  « ── préfixe ── » : `_exec_dir`/`_merge_parts`). Jamais les `[WARN]` ni les lignes d'état (`_bkp_live` « Bkp en cours », `_open_db`
+  « base non chiffrée », rc accessible au groupe, migration) : `report_offline` rend le code 1 et ce stderr dans l'usage ordinaire (nick en
+  retard, sans archive, stockage presque plein, Bkp en cours). Les messages s'ajoutent (`addMachinesError`, une ligne chacun,
+  `#machinesError{white-space:pre-line}`) : « Serveur inconnu ou inaccessible… » et « droits/périmètre indisponibles » ne sont jamais
+  remplacés.
+- *Fin de Bkp pendant le chargement* : `pollAccess` appelle `requestCardReload(nick)` : liste en chargement (`machinesLoading`) → nick noté
+  dans `machinesReloadAfter`, `reloadMachineCard` après la mise à jour finale (`endMachinesLoad`) ; sinon aussitôt.
 
 **Titre (UI 1.15.0).** Fonction pure `pageTitle(état)` ; `syncUrl()` fixe `document.title` à chaque
 synchro, y compris pendant `routeApplying` (rejeu d'une adresse), et **après** `pushState` : posé
@@ -4615,8 +4706,8 @@ déjà acceptée aujourd'hui pour un nom mal orthographié dans `GROUPS_ADMIN/WR
 
 ⚠️ **Fail-loud à chaque lecture, pas seulement au démarrage — mais uniquement pour un appelant
 qui détient déjà un tier sur le nick concerné** — décision explicite (option C du Spec Change Log
-de spec-1-1) : `BorgRunner.cfgread()` relit `.borghelperrc` depuis le disque à **chaque** appel
-(pas de cache config), donc un opérateur qui édite `GROUPS_PATHS` vers une valeur ambiguë
+de spec-1-1) : `BorgRunner.cfgread()` revalide `.borghelperrc` à **chaque** appel (un `stat` ; l'analyse n'est gardée
+que pour un état inchangé du fichier — voir « Mémo de l'analyse du rc », 1.0.224), donc un opérateur qui édite `GROUPS_PATHS` vers une valeur ambiguë
 **pendant que le process tourne** doit voir le prochain appel qui résout un périmètre pour ce nick
 échouer bruyamment — *pour un appelant ayant un tier sur ce nick seulement* : le court-circuit
 `if not matching: return None` fait qu'un appelant sans aucun tier sur ce nick n'appelle jamais
