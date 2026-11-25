@@ -135,3 +135,25 @@ git push <remote> <branche> --force
 git merge <remote>/<branche> --allow-unrelated-histories
 git push <remote> <branche>
 ```
+
+## Cas concrets:
+
+### Try'n buy (or not)
+  - Etat 1 : environnement ok
+    . Noter l'etat hash du commit actuel
+        git rev-parse HEAD
+    . Poser une etiquette
+        git tag avant-pull
+  - Etat 2 : Mise a jour
+        git pull
+  - Etat 3 : Tests => KO
+  - Etat 4 : Retour a l'etat initial
+    . Retour a l'etat initial via le hash
+        git reset --hard a1b2c3d4      # avec le hash noté
+    . Retour a l'etat initial via le tag
+        git reset --hard avant-pull
+    . Attention :
+        reset --hard efface aussi les modifications non commitées. Fais un git stash avant si tu en as.
+    . Si pas noté le hash ou de tag, git pull stock la position d'avant dans ORIG_HEAD, donc juste apres git pull, si on a pas utiliser d'autre commandes git qui ecrasent ORIG_HEAD, on peut faire :
+         git reset --hard ORIG_HEAD
+
