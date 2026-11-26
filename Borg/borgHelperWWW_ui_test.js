@@ -11,6 +11,8 @@
 // repli mémorisé ; mode -C : rendu de 1.24.3 à l'octet près.
 // UI >= 1.29.0 (story 104) : page de garde rapide — un /access et un /report par chargement, aucun appel par carte, cartes « ⏳ » avant
 // /report, connexion validée par /access, carte sans historique.
+// UI >= 1.30.0 (story 104d) : la liste lit GET /frontpage (facettes du serveur) — cartes `stale` (ligne précédente marquée « ⏳ ») et `pending`, relecture
+// toutes les 2 s au plus 60 s (horloge simulée), Rafraîchir, arrêts, fin de Bkp.
 //
 //   node borgHelperWWW_ui_test.js [chemin/vers/borgHelperWWW_ui.html]
 //
@@ -389,7 +391,7 @@ async ${grab('probePullNicks')}
     if(i<0) throw new Error('const '+name+'=[ introuvable dans '+htmlPath); let d=0,j=src.indexOf('[',i);
     for(;;j++){ if(src[j]==='[') d++; else if(src[j]===']' && --d===0) break; } return src.slice(i,j+1)+';'; };
   const dom={els:{},byId(id){ return this.els[id]||(this.els[id]={innerHTML:'',textContent:'',classList:{toggle(){},add(){},remove(){}}}); }};
-  let reportStdout='', histLoads=[], versionJson={}; const pageProbe={};
+  let frontResp={}, frontPolled=[], histLoads=[], versionJson={}; const pageProbe={};   // frontResp : réponse de GET /frontpage (UI 1.30.0)
   const page=new Function('dom','hooks',`
     const document={getElementById:id=>dom.byId(id),querySelectorAll:()=>[],
       createElement:()=>{ const el={set innerHTML(h){ this._h=h; this.firstElementChild={html:h,querySelector:()=>'panel',closest:()=>null}; }}; return el; }};
@@ -397,7 +399,8 @@ async ${grab('probePullNicks')}
     let allowDownloads=true, API_PREFIX='/api', pushInfo=null;
     const fetch=async()=>({ok:true,json:async()=>hooks.version}), applyBadges=()=>{}, updateNotifBtn=()=>{};
     const SPINNER='…';
-    const getPassphrase=()=>'', apiCall=async(m,p,q)=>{ hooks.sent.push([m,p,q]); return {stdout:hooks.report()}; };
+    const getPassphrase=()=>'', apiCall=async(m,p,q)=>{ hooks.sent.push([m,p,q]); return hooks.front(); };
+    const addFrontPoll=n=>{ hooks.polled.push(n); };   // UI 1.30.0 (story 104d) : relecture des cartes en recalcul, testée à part
     const bkpProbe=hooks.probe;
     ${grab('escapeHtml')}
 ${grab('escapeAttr')}
@@ -413,13 +416,15 @@ ${grab('selectAction')}
 async ${grab('loadFooterVersions')}
 ${grab('_renderHistoryRows')}
 ${grab('machineHeadHtml')}
+${grab('liveNote')}
+${grab('bkpLive')}
 ${grab('machineRowHtml')}
 ${grab('machineCardHtml')}
 ${grab('rcGroupRefresh')}
 ${grab('syncMachineErr')}
 async ${grab('reloadMachineCard')}
     return {renderActionList,selectAction,loadFooterVersions,_renderHistoryRows,reloadMachineCard,
-      set:(a,n)=>{ myAccess=a; currentNick=n; }, actions:()=>ACTIONS, cards:()=>machineCardsByNick, machineCardHtml};`)(dom,{sent:histLoads,report:()=>reportStdout,get version(){ return versionJson; },probe:pageProbe});
+      set:(a,n)=>{ myAccess=a; currentNick=n; }, actions:()=>ACTIONS, cards:()=>machineCardsByNick, machineCardHtml};`)(dom,{sent:histLoads,front:()=>frontResp,polled:frontPolled,get version(){ return versionJson; },probe:pageProbe});
   // UI 1.28.0 (story 118) : carte d'un nick tiré dont la sonde dit le client absent -> ▶ Backup grisé (disabled, info-bulle)
   page.set(acc({tp:{ops:['read','bkp'],bkp_pull:true}}),null);
   const cOk=page.machineCardHtml('tp',{},false,false);
@@ -491,15 +496,26 @@ async ${grab('reloadMachineCard')}
      [/>M1<\/td><td[^>]*>1\.2\.6 \/ srv 1\.2\.4<\/td><td class="hist-actions">/.test(hv),/>M2<\/td><td[^>]*>—<\/td><td class="hist-actions">/.test(hv),
       (hv.match(/hist-explore-btn/g)||[]).length],[true,true,2]);
   // Carte rechargée à la fin d'un Bkp : nouveau rapport affiché, sans ▶ Backup pour un externe ; UI 1.29.0 (story 104) : un seul
-  // appel /report (celui du nick), plus de relecture de l'historique ni de bloc « 10 dernières sauvegardes »
+  // appel (celui du nick), plus de relecture de l'historique ni de bloc « 10 dernières sauvegardes » ; UI 1.30.0 (story 104d) : GET
+  // /frontpage?nick=… ; ligne `stale` : carte remplacée avec la marque « ⏳ » et relue (addFrontPoll), `pending` : carte gardée, relue ; `ok` : rien
   let replaced=null; page.cards().ext={isConnected:true,replaceWith(c){ replaced=c; }};
   page.set(acc({ext:{external:true,ops:['read','restore']}}),'ext');
-  reportStdout=JSON.stringify({summary:{ext:{nom:'ext','date derniere':'2026-09-28 10:00','depuis':'0.1 h'}}});
+  const rowExt={nom:'ext','date derniere':'2026-09-28 10:00','depuis':'0.1 h'};
+  frontResp={httpStatus:200,nicks:{ext:{state:'ok',row:rowExt}},errors:[]};
   await page.reloadMachineCard('ext');
-  eq('fin de Bkp : carte remplacée avec le nouveau rapport, un seul /report (sans n=10), sans historique, sans ▶ Backup',
+  eq('fin de Bkp : carte remplacée avec le nouveau rapport, un seul /frontpage?nick (sans n=10), sans historique, sans ▶ Backup, aucune relecture (ok)',
      [!!replaced && replaced.html.includes('2026-09-28 10:00'), histLoads.map(x=>x[1]+' '+JSON.stringify(x[2])), !!replaced && replaced.html.includes('bkp-now-btn'),
-      !!replaced && replaced.html.includes('🔗 externe'),!!replaced && /10 dernières|history-panel/.test(replaced.html)],
-     [true,['/report {"nick":"ext","offline":"true","json":"true"}'],false,true,false]);
+      !!replaced && replaced.html.includes('🔗 externe'),!!replaced && /10 dernières|history-panel/.test(replaced.html),!!replaced && /stale-mark|card-row-stale/.test(replaced.html),frontPolled.slice()],
+     [true,['/frontpage {"nick":"ext"}'],false,true,false,false,[]]);
+  replaced=null; page.cards().ext={isConnected:true,replaceWith(c){ replaced=c; }};
+  frontResp={httpStatus:200,nicks:{ext:{state:'stale',row:rowExt}},errors:[]}; await page.reloadMachineCard('ext');
+  eq('fin de Bkp, recalcul pas encore fait (stale) : carte remplacée par la ligne précédente marquée « ⏳ », nick à relire',
+     [!!replaced && /<tr class="card-row-stale">/.test(replaced.html),!!replaced && /class="stale-mark" role="img" aria-label="mise à jour en cours"/.test(replaced.html),frontPolled.slice()],[true,true,['ext']]);
+  replaced=null; frontPolled.length=0; const keep={isConnected:true,replaceWith(c){ replaced=c; }}; page.cards().ext=keep;
+  frontResp={httpStatus:200,nicks:{ext:{state:'pending',row:null}},errors:[]}; await page.reloadMachineCard('ext');
+  eq('fin de Bkp, aucune ligne encore (pending) : carte gardée, nick à relire',[replaced,page.cards().ext===keep,frontPolled.slice()],[null,true,['ext']]);
+  frontPolled.length=0; replaced=null; frontResp={httpStatus:500,detail:'x'}; await page.reloadMachineCard('ext');
+  eq('fin de Bkp, /frontpage en erreur : carte gardée, rien relu',[replaced,frontPolled.slice()],[null,[]]);
   // Graphiques de la page Historique (borgHelper 1.0.158, story 21) : vraies fonctions de la page ; faux DOM limité aux
   // id="…" du HTML (getElementById rend null pour un id absent, comme un navigateur) ; faux Chart qui garde canvas et
   // configuration ; apiCall simulé (/repohistory, /archivehistory).
@@ -1059,6 +1075,7 @@ async ${grab('openDownloadDialog')}
       let myAccess=null, http10=false, machinesLoadSeq=0, historyLoadSeq=0, machineCardLabels={}, machineCardsByNick={}, accessError='', machinesLoading=false;
       const machinesReloadAfter=new Set(), reloadMachineCard=()=>{};
       const applyBadges=()=>{}, renderCleanupNotice=()=>{}, loadStorage=()=>{}, probePullNicks=()=>{}, drawMachineList=()=>{};   // UI 1.26.0 : bloc Stockages, testé à part
+      const stopFrontPoll=()=>{}, startFrontPoll=()=>{}, fillMachineCard=()=>{}, redrawMachineList=()=>{};   // UI 1.30.0 (story 104d) : relecture des cartes, testée à part
       const apiCall=async()=>hooks.resp;
 ${grab('escapeHtml')}
 ${grab('respError')}
@@ -1186,8 +1203,8 @@ async ${grab('downloadViaFetch')}
   const mkCard=(html,group,h)=>{
     const c={html,_orig:html,group,isConnected:true,nick:unesc((/class="secondary explore-btn" data-nick="([^"]*)"/.exec(html)||[,''])[1]),
       querySelector(sel){
-        if(sel==='.card-row-pending'){
-          const m=/<tr class="card-row-pending">[\s\S]*?<\/tr>/.exec(this.html); if(!m) return null;
+        if(sel==='.card-row-pending, .card-row-stale'){   // UI 1.30.0 (story 104d) : ligne « ⏳ » (aucune ligne encore, ou ligne précédente en recalcul)
+          const m=/<tr class="card-row-(?:pending|stale)">[\s\S]*?<\/tr>/.exec(this.html); if(!m) return null;
           return {set outerHTML(v){ c.html=c.html.replace(m[0],()=>v); }};
         }
         if(sel==='h3') return {set innerHTML(v){ c.html=c.html.replace(/(<h3[^>]*>)[\s\S]*?(<\/h3>)/,(a,o,e)=>o+v+e); },
@@ -1235,16 +1252,18 @@ async ${grab('downloadViaFetch')}
       if(sel==='.rc-group') return this.groups;
       return []; }}); }});
   const listHarness=(s,h)=>{
-    const ls=(s.match(/^const LS_RC_COLLAPSED=.*$/m)||[''])[0];
+    const ls=(s.match(/^const LS_RC_COLLAPSED=.*$/m)||[''])[0], fpc=(s.match(/^const FRONT_POLL_MS=.*$/m)||['const FRONT_POLL_MS=0, FRONT_POLL_MAX_MS=0;'])[0];
     return new Function('h',`
     const document={getElementById:id=>h.dom.byId(id),querySelectorAll:sel=>sel==='#machinesJump .jump-link'?h.dom.byId('machinesJump').links():[],
       createElement:()=>({set innerHTML(v){ this.firstElementChild=h.mkCard(String(v),null,h); }})};
     const SPINNER='…', NOTIF_KINDS=['start','success','error'], NOTIF_DEFAULT_HOST={start:false,success:true,error:true};
+    ${fpc} let frontPoll=null;   // UI 1.30.0 (story 104d) : relecture des cartes en recalcul, horloge simulée ; constantes LUES dans la source (jamais recopiées dans le harnais)
+    const uiNow=()=>h.clock.now, uiLater=(fn,ms)=>h.clock.add(fn,ms), uiCancel=t=>h.clock.cancel(t);
     let myAccess=null, machinesLoadSeq=0, machineCardsByNick={}, machineCardLabels={}, notifServer=null, accessError='', machinesLoading=false;
     const machinesReloadAfter=new Set();
     const localStorage=h.localStorage; ${ls}
     const loadMyAccess=async()=>{ h.fetched=(h.fetched||0)+1; myAccess=h.access; accessError=h.accessErr||''; if(accessError) h.dom.byId('machinesError').textContent=accessError; return h.access; };   // comme le vrai : message écrit dans la page   // UI 1.29.0 : /access relus comptés
-    const apiCall=async(m,p,params)=>{ h.sent.push(params.nick); h.paths.push(p); if(h.gate) await h.gate; return h.report(params); };
+    const apiCall=async(m,p,params,np,nfp,opts)=>{ h.sent.push(params.nick); h.paths.push(p); (h.opts=h.opts||[]).push(opts); if(h.gate) await h.gate; const r=h.report(params); return p==='/frontpage'?h.front(r,params):r; };
     let routeSeq=0, routeApplying=false, currentViewId='view-machines', currentNick=null, pushInfo={available:false};   // applyRoute (story 104)
     const versionsReady=Promise.resolve(), getApiKey=()=>'k', showView=v=>{ currentViewId=v; h.views.push(v); };
     const history={replaceState(){}}, currentRoutePath=()=>'/'; let location={pathname:'/',search:''};
@@ -1259,20 +1278,41 @@ async ${grab('downloadViaFetch')}
     async ${grabIn(s,'nickAccessible')}
     ${['escapeHtml','escapeAttr','respError','opAllowed','stateBadges','badgeFor','dbEncryptCmd','plainDbBadge','machineHeadHtml','machineRowHtml','machineCardHtml','drawMachineList','redrawMachineList','fillMachineCard','syncMachineErr','requestCardReload','endMachinesLoad','addMachinesError','partialReportLines',
        'rcOrder','nickGroups','rcGroupLabel','rcCollapsed','rcCollapsedSave','setRcCollapsed','rcGroupHtml','showRcGroup','setRcGroupCollapsed',
-       'rcGroupRefresh','onMachinesJumpClick','onMachinesListClick','notifHostList','renderHostsTable'].map(n=>grabIn(s,n)).join('\n')}
+       'rcGroupRefresh','onMachinesJumpClick','onMachinesListClick','notifHostList','renderHostsTable',
+       'liveNote','bkpLive','setFrontHint','stopFrontPoll','startFrontPoll','addFrontPoll','scheduleFrontPoll'].map(n=>grabIn(s,n)).join('\n')}
+    async ${grabIn(s,'frontPollTick')}
     async ${grabIn(s,'loadMachines')}
     async ${grabIn(s,'reloadMachineCard')}
     async ${grabIn(s,'applyRoute')}
-    return {loadMachines,applyRoute,showMachines,requestCardReload,setLocation:(p,q)=>{ location={pathname:p,search:q||''}; },setAccessError:v=>{ accessError=v; },renderHostsTable,setAccess:a=>{ myAccess=a; },setNotif:x=>{ notifServer=x; },cards:()=>machineCardsByNick,
+    return {loadMachines,applyRoute,showMachines,requestCardReload,stopFrontPoll,poll:()=>frontPoll,setLocation:(p,q)=>{ location={pathname:p,search:q||''}; },setAccessError:v=>{ accessError=v; },renderHostsTable,setAccess:a=>{ myAccess=a; },setNotif:x=>{ notifServer=x; },cards:()=>machineCardsByNick,
             fn:n=>{ try{ return eval(n); }catch(e){ return null; } }};`)(h);
   };
   const summaryOf=(nicks,err)=>JSON.stringify({summary:Object.assign({Totaux:{}},...nicks.map(n=>({[n]:
     {nom:(err.includes(n)?'***':'')+n,'date derniere':'2026-10-20 02:00',depuis:err.includes(n)?'60.00 h':'3.00 h',duree:'0:01:00',
      taille:'1.00 GB',recuperable:'—',reste:'9 GB',modifications:'1%nb / 1.00 MB'}})))});
+  // Horloge simulée de la relecture des cartes (UI 1.30.0, story 104d) : jamais un délai réel — advance(ms) exécute les minuteries échues dans
+  // l'ordre, en laissant chaque réponse simulée se poser (microtâches)
+  const mkClock=()=>{ const c={now:1_000_000,seq:0,timers:new Map(),add(fn,ms){ const id=++c.seq; c.timers.set(id,{fn,at:c.now+ms}); return id; },cancel(id){ c.timers.delete(id); },
+    async advance(ms){ const end=c.now+ms;
+      for(;;){ const due=[...c.timers.entries()].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0]; if(!due) break;
+        c.timers.delete(due[0]); c.now=due[1].at; due[1].fn(); for(let i=0;i<5;i++) await new Promise(r=>setTimeout(r,0)); }
+      c.now=end; }}; return c; };
   const runList=async(s,o)=>{
     const h={access:o.access,sent:[],paths:[],views:[],hist:[],opened:[],scrolled:[],passes:o.passes||{},localStorage:o.ls,mkCard,err:o.err||[],gate:o.gate,
-      accessErr:o.accessErr,
-      report:p=>o.respFn?o.respFn(p):o.resp||({httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf((p.nick==='ALL'?o.all:p.nick.split(',')),h.err)})};
+      accessErr:o.accessErr,clock:mkClock(),states:o.states||{},lives:o.lives||{},
+      // sans `nick` (UI 1.30.0 : /frontpage ne prend aucun nick à la liste) : le serveur sert les nicks LISIBLES — tous (o.all) sans groupes, sinon ceux de /access
+      report:p=>o.respFn?o.respFn(p):o.resp||({httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(((!p.nick||p.nick==='ALL')
+        ?((o.access&&o.access.groups_auth_enabled)?Object.keys(o.access.nicks).filter(n=>o.access.nicks[n].level!=='none').sort():o.all):p.nick.split(',')),h.err)}),
+      // GET /frontpage simulé depuis la réponse de Report du décor : une ligne par nick (sans Totaux), `h.states` : état de chaque nick (ok par défaut ;
+      // pending : sans ligne) ; erreurs [ERREUR] de stderr reprises ; réponse d'erreur ou illisible : telle quelle / sans `nicks`
+      front:(r,params)=>{
+        if(r.httpStatus>=500 || r.httpStatus===undefined || r.httpStatus===304 || (r.httpStatus>=400 && r.detail!==undefined)) return r;   // erreurs (5xx, 4xx avec detail) et 304 : telles quelles
+        let d; try{ d=JSON.parse(r.stdout); }catch(e){ return {httpStatus:200}; }
+        if(!d || !d.summary) return {httpStatus:200};
+        const want=params.nick?params.nick.split(','):null, nicks={};
+        Object.keys(d.summary).filter(n=>n!=='Totaux' && (!want||want.includes(n))).forEach(n=>{
+          const st=h.states[n]||'ok'; nicks[n]={state:st,computed_at:'2026-10-20T01:00:00Z',row:st==='pending'?null:d.summary[n],live:Object.assign({presence:'ok',bkp_running:false,bkp_detail:null},(h.lives||{})[n])}; });
+        return {httpStatus:200,borghelper_version:'x',nicks,errors:String(r.stderr||'').split('\n').filter(l=>l.startsWith('[ERREUR]'))}; }};
     h.dom=listDom(h);
     const ui=listHarness(s,h); if(o.noLoad) return {ui,h}; await ui.loadMachines();
     let notif=null, notifSub=null;
@@ -1298,7 +1338,7 @@ async ${grab('downloadViaFetch')}
     const got=[sha(withHist),sha(c.jump),sha(c.notif),sha(c.notifSub),c.hist,c.sent,c.cards];
     eq('mode -C (rc_order absent) : liste (hors bloc « 10 dernières sauvegardes » retiré), barre de liens, Notifications (avant/après abonnement) identiques à 1.24.3, aucun groupe',
        [...got,/rc-group|jump-group|notif-group/.test(c.list+c.jump+c.notif+c.notifSub),/10 dernières|history-panel/.test(c.list)],
-       ['f2e34317c8bb866c','7a19973977a458f2','f8f5e7fd718be40c','7295f89b8623f2d2',[],['ALL'],["o'k&<x>",'srv-a','srv-b'],false,false]);
+       ['f2e34317c8bb866c','7a19973977a458f2','f8f5e7fd718be40c','7295f89b8623f2d2',[],[undefined],["o'k&<x>",'srv-a','srv-b'],false,false]);   // UI 1.30.0 : /frontpage sans nick (le serveur sert les nicks lisibles)
     eq('mode -C : chaque carte rangée sous le nom de ses boutons ; aucun groupe dans le faux DOM',
        [c.cards.every(n=>c.ui.cards()[n].nick===n),c.h.dom.byId('machinesList').groups.length],[true,0]);
     eq('liste dessinée : sonde des nicks tirés lancée une fois (UI 1.28.0, story 118), jamais attendue',c.h.probes,1);
@@ -1317,7 +1357,7 @@ async ${grab('downloadViaFetch')}
     const clickTitle=(r,p)=>r.ui.fn('onMachinesListClick')({target:{closest:sel=>sel==='.rc-group-btn'?{closest:s2=>s2==='.rc-group'?grp(r,p):null}:null}});
     const clickJump=(r,n)=>{ let prevented=false; r.ui.fn('onMachinesJumpClick')({target:{closest:sel=>sel==='.jump-link'?{dataset:{nick:n}}:null},preventDefault(){ prevented=true; }}); return prevented; };
     const d=await runList(src,dFix());
-    eq('mode dossier : Report demandé pour les seuls nicks lisibles (noms complets)',d.sent,['mail:db,mail:imap,web:db,web:front,zz:x']);
+    eq('mode dossier : /frontpage demandé sans nick (UI 1.30.0 : le serveur ne sert que les nicks lisibles, jamais un autre)',d.sent,[undefined]);
     eq('mode dossier : groupes dans l\'ordre du maître (web, mail), préfixe absent de rc_order en dernier',heads(d.list),['web','mail','zz']);
     const lst=d.h.dom.byId('machinesList');
     eq('mode dossier : cartes dans l\'ordre des groupes, nicks nus triés ; chaque carte rangée sous le nom complet de SES boutons, dans son groupe',
@@ -1377,8 +1417,8 @@ async ${grab('downloadViaFetch')}
     mem.v=null;
     // Droits : appelant sans droit sur mail -> groupe mail absent partout (liste, barre, Notifications)
     const r=await runList(src,dFix({access:dAcc(['web'],'none')}));
-    eq('droits : sans droit sur mail, rc_order sans mail -> groupe mail absent (liste, barre, Notifications), Report sans mail',
-       [heads(r.list),/mail/.test(r.list+r.jump+r.notif),r.sent],[['web','zz'],false,['web:db,web:front,zz:x']]);
+    eq('droits : sans droit sur mail, rc_order sans mail -> groupe mail absent (liste, barre, Notifications), /frontpage sans nick (le serveur filtre)',
+       [heads(r.list),/mail/.test(r.list+r.jump+r.notif),r.sent],[['web','zz'],false,[undefined]]);
     // Notifications : sous-titres par fichier de conf dans le même ordre, nick nu affiché, cases au nom complet
     const subt=h=>[...h.matchAll(/<tr class="notif-group"><th colspan="4">([^<]*)<\/th><\/tr>/g)].map(m=>m[1]);
     const rows=h=>[...h.matchAll(/<tr><td title="([^"]*)">([^<]*)<\/td>/g)].map(m=>m[1]+'='+m[2]);
@@ -1525,19 +1565,19 @@ async ${grab('loadStorage')}
     const pend=h=>(h.match(/class="card-row-pending"/g)||[]).length, rows=h=>(h.match(/<td>2026-10-20 02:00<\/td>/g)||[]).length;
     // chargement sans /access du chargement en cours (Rafraîchir, ← Serveurs, fin de ▶ Backup) : /access relu une fois
     const r1=await runList(src,b4);
-    eq('chargement : un /access, un /report (ALL), un /storage, aucun appel par carte',[r1.h.fetched,r1.h.paths,r1.h.storage,r1.h.hist],[1,['/report'],1,[]]);
+    eq('chargement : un /access, un /frontpage, un /storage, aucun appel par carte',[r1.h.fetched,r1.h.paths,r1.h.storage,r1.h.hist],[1,['/frontpage'],1,[]]);
     eq('liste finale : trois lignes remplies, plus de « ⏳ », erreur marquée, aucun bloc « 10 dernières sauvegardes »',
        [rows(r1.list),pend(r1.list),/<h3 class="nick-err">srv-b/.test(r1.list),/jump-err" data-nick="srv-b"/.test(r1.jump),/10 dernières|history-panel/.test(r1.list)],[3,0,true,true,false]);
     // /access du même chargement fourni (seed) : jamais relu
     const r2=await runList(src,{...b4,noLoad:true}); r2.ui.setAccess(acc4); await r2.ui.loadMachines(acc4);
-    eq('chargement avec le /access du même chargement : aucun /access de plus, un /report',[r2.h.fetched||0,r2.h.paths,r2.h.storage],[0,['/report'],1]);
+    eq('chargement avec le /access du même chargement : aucun /access de plus, un /frontpage',[r2.h.fetched||0,r2.h.paths,r2.h.storage],[0,['/frontpage'],1]);
     // enchaînement réel applyRoute -> showMachines -> loadMachines
     const r3=await runList(src,{...b4,noLoad:true});
     await r3.ui.applyRoute();   // ouverture / F5 : droits inconnus
-    eq('ouverture de la page (F5) : UN /access (celui d\'applyRoute, réutilisé), un /report, un /storage, aucun appel par carte',
-       [r3.h.fetched,r3.h.paths,r3.h.storage,r3.h.hist,r3.h.views],[1,['/report'],1,[],['view-machines']]);
+    eq('ouverture de la page (F5) : UN /access (celui d\'applyRoute, réutilisé), un /frontpage, un /storage, aucun appel par carte',
+       [r3.h.fetched,r3.h.paths,r3.h.storage,r3.h.hist,r3.h.views],[1,['/frontpage'],1,[],['view-machines']]);
     const f0=r3.h.fetched; await r3.ui.applyRoute(acc4);   // connexion : /access lu par doLogin, transmis
-    eq('connexion : le /access de doLogin est réutilisé (aucun /access de plus), un /report',[r3.h.fetched-f0,r3.h.paths.length],[0,2]);
+    eq('connexion : le /access de doLogin est réutilisé (aucun /access de plus), un /frontpage',[r3.h.fetched-f0,r3.h.paths.length],[0,2]);
     r3.ui.setAccess(acc4); const f1=r3.h.fetched; await r3.ui.applyRoute();   // Précédent/Suivant : droits connus
     eq('Précédent/Suivant, droits connus : un seul /access (celui de la liste)',r3.h.fetched-f1,1);
     const f2=r3.h.fetched; await r3.ui.loadMachines(); await r3.ui.loadMachines();
@@ -1551,7 +1591,7 @@ async ${grab('loadStorage')}
     const early=r4.h.dom.byId('machinesList').innerHTML, earlyJump=r4.h.dom.byId('machinesJump').innerHTML;
     eq('cartes dessinées dès /access, avant la réponse de /report : trois cartes « ⏳ » sans ligne, badges de /access (Bkp en cours, base non chiffrée), liens rapides, sonde lancée',
        [pend(early),rows(early),early.includes('⏳ Bkp en cours'),early.includes('🔓 base non chiffrée'),/nick-err/.test(early),(earlyJump.match(/class="jump-link"/g)||[]).length,
-        Object.keys(r4.ui.cards()).join(),r4.h.probes,r4.h.sent],[3,0,true,true,false,3,'srv-a,srv-b,srv-c',1,['ALL']]);
+        Object.keys(r4.ui.cards()).join(),r4.h.probes,r4.h.sent],[3,0,true,true,false,3,'srv-a,srv-b,srv-c',1,[undefined]]);
     release(); await p4;
     eq('réponse de /report : lignes remplies (mêmes cartes), badges et erreur `***` ajoutés, sonde pas relancée, liste identique à un chargement sans attente',
        [pend(r4.h.dom.byId('machinesList').innerHTML),rows(r4.h.dom.byId('machinesList').innerHTML),r4.h.dom.byId('machinesList').innerHTML===r1.list,
@@ -1562,9 +1602,9 @@ async ${grab('loadStorage')}
     const r5=await runList(src,{access:gAcc,all:[],err:[],ls:{getItem:()=>'[]',setItem(){}},noLoad:true,gate:gate2}); const p5=r5.ui.loadMachines();
     await new Promise(r=>setTimeout(r,0));
     const e5=r5.h.dom.byId('machinesList').innerHTML;
-    eq('mode dossier : groupes et cartes « ⏳ » dessinés dès /access, nick sans droit absent, Report demandé aux seuls nicks lisibles',
+    eq('mode dossier : groupes et cartes « ⏳ » dessinés dès /access, nick sans droit absent, /frontpage demandé sans nick (le serveur filtre)',
        [(e5.match(/class="rc-group" data-prefix="([^"]*)"/g)||[]).join(),pend(e5),/secret/.test(e5+r5.h.dom.byId('machinesJump').innerHTML),r5.h.sent],
-       [['class="rc-group" data-prefix="web"','class="rc-group" data-prefix="mail"'].join(),2,false,['mail:imap,web:db']]);
+       [['class="rc-group" data-prefix="web"','class="rc-group" data-prefix="mail"'].join(),2,false,[undefined]]);
     rel2(); await p5;
     eq('mode dossier : lignes remplies à la réponse',[pend(r5.h.dom.byId('machinesList').innerHTML),rows(r5.h.dom.byId('machinesList').innerHTML)],[0,2]);
     // /report ne rend pas les mêmes nicks que /access : la liste de Report fait foi (comme avant)
@@ -1577,13 +1617,13 @@ async ${grab('loadStorage')}
        [r7.h.dom.byId('machinesError').textContent,r7.list,r7.jump,Object.keys(r7.ui.cards()).length],['Erreur : boom','','',0]);
     const r8=await runList(src,{...b4,resp:{httpStatus:200,exitcode:0,stderr:'',stdout:'pas du json'}});
     eq('/report illisible : message, liste, barre de liens et cartes vidées (cartes « ⏳ » dessinées avant)',
-       [/^Réponse Report illisible : pas du json/.test(r8.h.dom.byId('machinesError').textContent),r8.list,r8.jump,Object.keys(r8.ui.cards()).length,r8.h.dom.byId('machinesList').attrs['aria-busy']],[true,'','',0,undefined]);
+       [/^Réponse \/frontpage illisible$/.test(r8.h.dom.byId('machinesError').textContent),r8.list,r8.jump,Object.keys(r8.ui.cards()).length,r8.h.dom.byId('machinesList').attrs['aria-busy']],[true,'','',0,undefined]);
     const r8b=await runList(src,{...b4,resp:{httpStatus:200,exitcode:0,stderr:'',stdout:JSON.stringify({summary:{Totaux:{}}})}});
     eq('/report sans aucun serveur : « Aucun serveur déclaré… », barre de liens et cartes « ⏳ » dessinées avant vidées',
        [/Aucun serveur déclaré/.test(r8b.list),pend(r8b.list),r8b.jump,Object.keys(r8b.ui.cards()).length],[true,0,'',0]);
     // /access indisponible (null) : pas de cartes avant /report, liste dessinée à sa réponse (comme avant)
     const r9=await runList(src,{...b4,access:null});
-    eq('/access indisponible : liste dessinée à la réponse de /report, un seul /report',[rows(r9.list),r9.h.paths,pend(r9.list)],[3,['/report'],0]);
+    eq('/access indisponible : liste dessinée à la réponse de /frontpage, un seul appel',[rows(r9.list),r9.h.paths,pend(r9.list)],[3,['/frontpage'],0]);
     // ── Revue 1 de la story 104 ─────────────────────────────────────────────────────────────────────────────────────────────────
     const tick=()=>new Promise(r=>setTimeout(r,0));
     // row 1 (B-1, E-1) : la réponse de /report remplit les cartes SUR PLACE — même objet carte, bouton « Lancement… » gardé, groupe
@@ -1629,8 +1669,8 @@ async ${grab('loadStorage')}
     // row 2 (B-2, V-3, E-2) : /access en échec (null) lu UNE fois par chargement, jamais relu ; son message reste affiché
     const MSG='Erreur : GROUPS_PATHS ambigu — droits/périmètre indisponibles (configuration serveur invalide ?).';
     const f5=await runList(src,{...b4,access:null,accessErr:MSG,noLoad:true}); await f5.ui.applyRoute();
-    eq('ouverture (F5) avec /access en échec : UN /access (pas deux), /report ALL demandé, message « droits/périmètre indisponibles » gardé, liste dessinée',
-       [f5.h.fetched,f5.h.paths,f5.h.dom.byId('machinesError').textContent,rows(f5.h.dom.byId('machinesList').innerHTML)],[1,['/report'],MSG,3]);
+    eq('ouverture (F5) avec /access en échec : UN /access (pas deux), /frontpage demandé, message « droits/périmètre indisponibles » gardé, liste dessinée',
+       [f5.h.fetched,f5.h.paths,f5.h.dom.byId('machinesError').textContent,rows(f5.h.dom.byId('machinesList').innerHTML)],[1,['/frontpage'],MSG,3]);
     const lg=await runList(src,{...b4,access:null,accessErr:MSG,noLoad:true}); lg.ui.setAccessError(MSG); await lg.ui.applyRoute(null);   // doLogin a déjà essayé (null), et posé son message
     eq('connexion avec /access en échec (doLogin a rendu null) : aucun /access de plus ; message gardé',[lg.h.fetched||0,lg.h.dom.byId('machinesError').textContent],[0,MSG]);
     const dl=await runList(src,{...b4,access:null,accessErr:MSG,noLoad:true}); dl.ui.setLocation('/serveur/zz'); dl.ui.setAccessError(MSG); await dl.ui.applyRoute(null);
@@ -1666,16 +1706,16 @@ async ${grab('loadStorage')}
 
     // row 5 (E-3) : fin de Bkp vue par pollAccess pendant le chargement : rechargée APRÈS la mise à jour finale, la ligne fraîche l'emporte
     let relR; const gateR=new Promise(r=>{ relR=r; });
-    const fresh=p=>p.nick==='ALL'?{httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(['srv-a','srv-b','srv-c'],['srv-b'])}
+    const fresh=p=>(!p.nick||p.nick==='ALL')?{httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(['srv-a','srv-b','srv-c'],['srv-b'])}
       :{httpStatus:200,exitcode:0,stderr:'',stdout:JSON.stringify({summary:{[p.nick]:{nom:p.nick,'date derniere':'2026-10-21 03:33',depuis:'0.10 h',duree:'0:02:00',taille:'1 GB',recuperable:'—',reste:'9 GB',modifications:'0%nb / 0 B'}}})};
     const rR=await runList(src,{...b4,noLoad:true,gate:gateR,respFn:fresh}); const pR=rR.ui.loadMachines(); await tick();
     rR.ui.requestCardReload('srv-a');   // pollAccess : fin de Bkp de srv-a, /report ALL encore en vol
     const sentDuring=rR.h.sent.slice();
     relR(); await pR; await tick(); await tick();
     eq('fin de Bkp pendant le chargement : pas de rechargement avant la réponse de /report ; après la mise à jour finale la carte est rechargée (ligne fraîche gardée, autres lignes de /report)',
-       [sentDuring,rR.h.sent,/2026-10-21 03:33/.test(rR.ui.cards()['srv-a'].html),/2026-10-20 02:00/.test(rR.ui.cards()['srv-c'].html)],[['ALL'],['ALL','srv-a'],true,true]);
+       [sentDuring,rR.h.sent,/2026-10-21 03:33/.test(rR.ui.cards()['srv-a'].html),/2026-10-20 02:00/.test(rR.ui.cards()['srv-c'].html)],[[undefined],[undefined,'srv-a'],true,true]);
     const rR2=await runList(src,{...b4,respFn:fresh}); rR2.ui.requestCardReload('srv-c'); await tick();
-    eq('fin de Bkp hors chargement : carte rechargée aussitôt',rR2.h.sent,['ALL','srv-c']);
+    eq('fin de Bkp hors chargement : carte rechargée aussitôt',rR2.h.sent,[undefined,'srv-c']);
 
     // rows 6 -> 13 (E-4, revue 2 R2-1) : message seulement pour un VRAI rapport partiel — nicks lisibles de /access absents du résumé, lignes
     // [ERREUR] du stderr ; jamais les [WARN] ni les lignes d'état, même avec un code 1 ou 2 (nick en retard, sans archive, stockage plein…)
@@ -1716,7 +1756,7 @@ async ${grab('loadStorage')}
         const sessionStorage={getItem:k=>(k in env.ss)?env.ss[k]:null,setItem:(k,v)=>{ env.ss[k]=v; },removeItem:k=>{ delete env.ss[k]; }};
         const document={getElementById:id=>env.els[id]||(env.els[id]={textContent:'',value:id==='apiKeyInput'?env.typed:'',disabled:false,hidden:false})};
         let myAccess=null, http10=false, accessError='', machineCardsByNick={a:1}; const applyBadges=()=>{}, renderCleanupNotice=()=>{}, showView=v=>{ env.views.push(v); };
-        const applyRoute=a=>{ env.routed.push(a); }, getPassphrase=()=>'';
+        const applyRoute=a=>{ env.routed.push(a); }, getPassphrase=()=>'', stopFrontPoll=()=>{ env.stopped=(env.stopped||0)+1; };   // UI 1.30.0 : logout arrête la relecture des cartes
         const fetch=async u=>{ const x=new URL(u); env.fetched.push(x.pathname+x.search); const r=env.script(x.pathname); if(r.throws) throw new Error(r.throws); return {status:r.status,json:async()=>r.body}; };
         ${grab('getApiKey')}
         ${grab('setApiKey')}
@@ -1754,6 +1794,168 @@ async ${grab('loadStorage')}
     const L5=mkLogin(); L5.env.typed=''; L5.env.script=()=>({status:200,body:ACC}); await L5.ui.doLogin();
     eq('connexion sans clé : « Clé requise. », aucun appel',[L5.env.els.loginError.textContent,L5.env.fetched],['Clé requise.',[]]);
   }catch(e){ eq('page de garde rapide (story 104) : rendu sans exception',String(e&&e.stack||e),''); }
+  // UI 1.30.0 (borgHelperWWW 1.37.0, story 104d) : la liste lit GET /frontpage (facettes) — carte `stale` : ligne PRÉCÉDENTE gardée et marquée « ⏳ »
+  // (jamais une ligne périmée sans marque), `pending` : « ⏳ » sans ligne ; relecture toutes les 2 s tant qu'une carte n'est pas ok, au plus 60 s
+  // (horloge SIMULÉE : aucun délai réel), puis message et bouton Rafraîchir ; Rafraîchir relit ; autre page, nouveau chargement, déconnexion : arrêt.
+  try{
+    const acc4={groups_auth_enabled:false,nicks:{'srv-a':{level:'admin'},'srv-b':{level:'admin'},'srv-c':{level:'admin'}}};
+    const b4={access:acc4,all:['srv-a','srv-b','srv-c'],err:['srv-b'],ls:{getItem:()=>'[]',setItem(){}}};
+    const marks=h=>(h.match(/class="stale-mark"/g)||[]).length, stale=h=>(h.match(/<tr class="card-row-stale">/g)||[]).length, pendN=h=>(h.match(/class="card-row-pending"/g)||[]).length;
+    const rowsN=h=>(h.match(/<td>(?:<span class="stale-mark"[^>]*>⏳<\/span> )?2026-10-20 02:00<\/td>/g)||[]).length;
+    const hint=r=>{ const e=r.h.dom.byId('machinesPending'); return [e.textContent,e.hidden]; };
+    const ref=await runList(src,b4);   // chargement direct : tout ok
+    eq('liste ok : trois lignes, aucune marque « ⏳ », aucune relecture programmée',[rowsN(ref.list),marks(ref.list),stale(ref.list),pendN(ref.list),ref.h.clock.timers.size,ref.ui.poll()],[3,0,0,0,0,null]);
+    // 1. états servis
+    const s1=await runList(src,{...b4,states:{'srv-a':'stale','srv-b':'pending'}});
+    eq('états servis : stale = ligne précédente gardée avec « ⏳ » (info-bulle, aria), pending = « ⏳ » sans ligne, ok sans marque',
+       [stale(s1.list),marks(s1.list),pendN(s1.list),rowsN(s1.list),/<span class="stale-mark" role="img" aria-label="mise à jour en cours" title="[^"]+">⏳<\/span> 2026-10-20 02:00/.test(s1.list)],[1,1,1,2,true]);
+    eq('relecture programmée : une minuterie de 2 s, ces deux nicks',[s1.h.clock.timers.size,[...s1.ui.poll().nicks].sort(),[...s1.h.clock.timers.values()].map(t=>t.at-s1.h.clock.now)],[1,['srv-a','srv-b'],[2000]]);
+    // 2. relecture : seulement les nicks pas ok, toutes les 2 s, jusqu'à ok ; ligne finale == chargement direct
+    const n0=s1.h.sent.length; s1.h.states['srv-a']='ok';
+    await s1.h.clock.advance(1999); const early=s1.h.sent.length;
+    await s1.h.clock.advance(1);
+    eq('à 2 s : un seul appel, ces deux nicks seulement ; srv-a ok : « ⏳ » retiré, ligne gardée ; srv-b encore sans ligne',
+       [early-n0,s1.h.sent.slice(n0),marks(s1.ui.cards()['srv-a'].html),stale(s1.ui.cards()['srv-a'].html),pendN(s1.ui.cards()['srv-b'].html),[...s1.ui.poll().nicks]],
+       [0,['srv-a,srv-b'],0,0,1,['srv-b']]);
+    await s1.h.clock.advance(2000);
+    eq('à 4 s : srv-b seul relu',s1.h.sent.slice(n0),['srv-a,srv-b','srv-b']);
+    s1.h.states['srv-b']='ok'; await s1.h.clock.advance(2000);
+    eq('srv-b ok : ligne et erreur `***` en place, relecture terminée (plus de minuterie), liste et barre de liens identiques à un chargement direct, aucun message',
+       [s1.h.sent.slice(n0),s1.ui.poll(),s1.h.clock.timers.size,s1.h.dom.byId('machinesList').innerHTML===ref.list,s1.h.dom.byId('machinesJump').innerHTML===ref.jump,hint(s1)],
+       [['srv-a,srv-b','srv-b','srv-b'],null,0,true,true,['',true]]);
+    // 3. au plus 60 s, puis message ; plus aucun appel ; Rafraîchir relit et reprend
+    const s2=await runList(src,{...b4,states:{'srv-c':'pending'}});
+    await s2.h.clock.advance(59999); const at59=s2.h.sent.length-1; await s2.h.clock.advance(1); const at60=s2.h.sent.length-1; await s2.h.clock.advance(120000);
+    eq('jamais d\'attente sans fin : 29 relectures avant 60 s, la 30e à 60 s, plus aucune ensuite ; message avec le nick et « Rafraîchir »',
+       [at59,at60,s2.h.sent.length-1,s2.h.clock.timers.size,s2.ui.poll(),/^Mise à jour en cours côté serveur \(srv-c\).*Rafraîchir/.test(hint(s2)[0]),hint(s2)[1]],[29,30,30,0,null,true,false]);
+    const f2=s2.h.fetched; await s2.ui.loadMachines();
+    eq('bouton Rafraîchir : /access et /frontpage relus, message retiré, relecture reprise (le nick est toujours en recalcul)',
+       [s2.h.fetched-f2,s2.h.sent.length-1,hint(s2),s2.h.clock.timers.size,[...s2.ui.poll().nicks]],[1,31,['',true],1,['srv-c']]);
+    s2.h.states['srv-c']='ok'; await s2.h.clock.advance(2000);
+    eq('Rafraîchir puis recalcul fini : ligne remplie, relecture terminée',[pendN(s2.h.dom.byId('machinesList').innerHTML),s2.ui.poll(),s2.h.clock.timers.size],[0,null,0]);
+    // 4. arrêts : autre page, nouveau chargement, réponse en erreur passagère
+    const s3=await runList(src,{...b4,states:{'srv-c':'pending'}}); const n3=s3.h.sent.length;
+    s3.ui.fn('showView')('view-detail'); await s3.h.clock.advance(4000);
+    eq('autre page affichée : plus aucun appel, relecture arrêtée, aucun message',[s3.h.sent.length-n3,s3.ui.poll(),s3.h.clock.timers.size,hint(s3)],[0,null,0,['',true]]);
+    const s4=await runList(src,{...b4,states:{'srv-c':'pending'}}); const t0=[...s4.h.clock.timers.keys()];
+    await s4.ui.loadMachines();
+    eq('nouveau chargement : la minuterie précédente annulée, une seule en cours',[t0.length,s4.h.clock.timers.size,t0.every(t=>!s4.h.clock.timers.has(t))],[1,1,true]);
+    s4.ui.stopFrontPoll();
+    eq('déconnexion / arrêt : plus de minuterie ni de relecture',[s4.h.clock.timers.size,s4.ui.poll()],[0,null]);
+    let call5=0;
+    const s5=await runList(src,{...b4,states:{'srv-c':'pending'},noLoad:true,respFn:p=>{ call5++; return call5===2?{httpStatus:500,detail:'x'}:{httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(((!p.nick||p.nick==='ALL')?['srv-a','srv-b','srv-c']:p.nick.split(',')),[])}; }});
+    await s5.ui.loadMachines(); await s5.h.clock.advance(2000);
+    eq('relecture en erreur passagère (500) : la carte attend, la relecture continue',[pendN(s5.h.dom.byId('machinesList').innerHTML),s5.h.clock.timers.size,[...s5.ui.poll().nicks]],[1,1,['srv-c']]);
+    s5.h.states['srv-c']='ok'; await s5.h.clock.advance(2000);
+    eq('puis réponse saine : ligne remplie, terminé',[pendN(s5.h.dom.byId('machinesList').innerHTML),s5.ui.poll()],[0,null]);
+    // 5. fin de Bkp : carte rechargée (reloadMachineCard réelle de la liste) — stale marquée et relue jusqu'à ok
+    const s6=await runList(src,b4); s6.h.states['srv-a']='stale';
+    await s6.ui.fn('reloadMachineCard')('srv-a');
+    eq('fin de Bkp, recalcul pas fait : carte remplacée par la ligne précédente marquée « ⏳ », relecture de srv-a',
+       [marks(s6.ui.cards()['srv-a'].html),stale(s6.ui.cards()['srv-a'].html),[...s6.ui.poll().nicks],s6.h.clock.timers.size,s6.h.sent.slice(-1)],[1,1,['srv-a'],1,['srv-a']]);
+    s6.h.states['srv-a']='ok'; await s6.h.clock.advance(2000);
+    eq('recalcul fini : « ⏳ » retiré de la carte, relecture terminée',[marks(s6.ui.cards()['srv-a'].html),stale(s6.ui.cards()['srv-a'].html),s6.ui.poll(),s6.h.clock.timers.size],[0,0,null,0]);
+    // 5b. revue 1 (rows 8, 9, 11, 20) — une branche, un cas
+    const tick=async(r,ms=2000)=>{ await r.h.clock.advance(ms); }, settle=async()=>{ for(let i=0;i<8;i++) await new Promise(r=>setTimeout(r,0)); };
+    // 9a. nick ajouté (fin de Bkp) PENDANT une requête en vol : jamais jugé « disparu » par une réponse qui ne l'a pas demandé
+    const v1=await runList(src,{...b4,states:{'srv-c':'pending'}}); let rel1; v1.h.gate=new Promise(r=>{ rel1=r; });
+    await v1.h.clock.advance(2000); v1.ui.fn('addFrontPoll')('srv-a'); v1.h.states['srv-c']='ok'; rel1(); v1.h.gate=null; await settle();
+    eq('nick ajouté pendant la requête en vol : gardé (srv-c ok retiré, srv-a toujours attendu), relecture continue',
+       [[...v1.ui.poll().nicks],v1.h.clock.timers.size,v1.h.sent.slice(-1)],[['srv-a'],1,['srv-c']]);
+    // 9b. addFrontPoll avec une relecture déjà active : le nick est AJOUTÉ (une seule minuterie), relu avec les autres
+    const v2=await runList(src,{...b4,states:{'srv-c':'pending'}}); v2.ui.fn('addFrontPoll')('srv-a'); const n2=v2.h.sent.length;
+    await tick(v2);
+    eq('addFrontPoll pendant une relecture : une seule minuterie, les deux nicks relus ensemble',[v2.h.sent.slice(n2),[...v2.ui.poll().nicks]],[['srv-c,srv-a'],['srv-c']]);
+    // 9c. nick disparu de la réponse : plus attendu, relecture terminée sans message
+    let drop=false; const v3=await runList(src,{...b4,states:{'srv-c':'pending'},noLoad:true,respFn:p=>({httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(((!p.nick||p.nick==='ALL')?['srv-a','srv-b','srv-c']:p.nick.split(',')).filter(n=>!(drop&&n==='srv-c')),[])})});
+    await v3.ui.loadMachines(); drop=true; await tick(v3);
+    eq('nick disparu de la réponse : retiré, relecture terminée, aucun message',[v3.ui.poll(),v3.h.clock.timers.size,hint(v3)],[null,0,['',true]]);
+    // 9d. réponse en vol quand un nouveau chargement a eu lieu : ignorée (une seule minuterie, celle du nouveau chargement)
+    const v4=await runList(src,{...b4,states:{'srv-c':'pending'}}); let rel4; v4.h.gate=new Promise(r=>{ rel4=r; });
+    await v4.h.clock.advance(2000);                       // le tick est parti : sa requête attend la gate
+    v4.h.gate=null; await v4.ui.loadMachines();           // le nouveau chargement n'est PAS retenu : sa relecture est déjà programmée
+    rel4(); await settle();                               // la réponse en vol n'arrive qu'APRÈS le startFrontPoll du nouveau chargement (ordre imposé, pas deviné)
+    eq('réponse en vol après un nouveau chargement : ignorée, une seule minuterie en cours',[v4.h.clock.timers.size,[...v4.ui.poll().nicks]],[1,['srv-c']]);
+    // 9e. message d'expiration effacé quand la relecture repart (fin de Bkp), et au nouveau chargement
+    const v5=await runList(src,{...b4,states:{'srv-c':'pending'}}); await tick(v5,61000);
+    const msg5=hint(v5)[1]; v5.ui.fn('addFrontPoll')('srv-a');
+    eq('message d\'expiration résiduel : effacé quand la relecture repart',[msg5,hint(v5),v5.h.clock.timers.size],[false,['',true],1]);
+    // 9f. ligne `stale` dans une liste redessinée (nicks du serveur différents de /access)
+    const v6=await runList(src,{...b4,access:{groups_auth_enabled:false,nicks:{'srv-a':{level:'admin'}}},states:{'srv-b':'stale'}});
+    eq('liste redessinée (nicks du serveur ≠ /access) : la ligne stale garde sa marque « ⏳ », relecture programmée',[stale(v6.list),marks(v6.list),rowsN(v6.list),[...v6.ui.poll().nicks]],[1,1,3,['srv-b']]);
+    // 9g. erreur 4xx avec detail et réponse sans nicks
+    const v7=await runList(src,{...b4,respFn:()=>({httpStatus:403,detail:'Groupe insuffisant'})});
+    eq('/frontpage refusée (403, detail) : « Erreur : <detail> », liste vidée, aucune relecture',[v7.h.dom.byId('machinesError').textContent,v7.h.dom.byId('machinesList').textContent,v7.h.clock.timers.size],['Erreur : Groupe insuffisant','',0]);
+    // 8. liste vide : erreur du serveur (rc illisible) ≠ « aucun serveur déclaré »
+    const accNone={groups_auth_enabled:false,nicks:{}};
+    const emptyResp=err=>()=>({httpStatus:200,exitcode:0,stderr:err,stdout:JSON.stringify({summary:{Totaux:{}}})});
+    const v8=await runList(src,{...b4,access:accNone,respFn:emptyResp('[ERREUR] fichier de conf illisible (détail : journal du serveur)')});
+    const v9=await runList(src,{...b4,access:accNone,respFn:emptyResp('')});
+    eq('rc illisible (liste vide + [ERREUR]) : l\'erreur est dite, jamais « Aucun serveur déclaré » ; sans erreur : « Aucun serveur déclaré »',
+       [v8.h.dom.byId('machinesError').textContent,/indisponible/.test(v8.h.dom.byId('machinesList').innerHTML),/Aucun serveur déclaré/.test(v8.h.dom.byId('machinesList').innerHTML),
+        v9.h.dom.byId('machinesError').textContent,/Aucun serveur déclaré/.test(v9.h.dom.byId('machinesList').innerHTML)],
+       ['[ERREUR] fichier de conf illisible (détail : journal du serveur)',true,false,'',true]);
+    // 11. nick à Bkp vivant : « ⏳ Bkp en cours : ligne mise à jour à sa fin », jamais relu ni compté dans les 60 s, repris à la fin du Bkp
+    const NOTE='Bkp en cours : ligne mise à jour à sa fin';
+    const w1=await runList(src,{...b4,states:{'srv-a':'stale','srv-b':'pending','srv-c':'pending'},lives:{'srv-a':{bkp_running:true},'srv-b':{bkp_running:true}}});
+    eq('Bkp vivant : carte stale et carte pending marquées « '+NOTE+' » ; srv-c (pas de Bkp) seul relu',
+       [w1.list.includes('<span class="stale-note">'+NOTE+'</span>'),w1.ui.cards()['srv-b'].html.includes('⏳</span> '+NOTE),pendN(w1.list),[...w1.ui.poll().nicks]],[true,true,2,['srv-c']]);
+    await tick(w1,61000);
+    eq('au bout de 60 s : le message ne nomme que srv-c (jamais un nick à Bkp vivant)',[/\(srv-c\)/.test(hint(w1)[0]),/srv-a|srv-b/.test(hint(w1)[0])],[true,false]);
+    const w2=await runList(src,{...b4,states:{'srv-a':'stale'},lives:{'srv-a':{bkp_running:true}}});
+    eq('seul un nick à Bkp vivant : aucune relecture, aucune minuterie, aucun message',[w2.ui.poll(),w2.h.clock.timers.size,hint(w2)],[null,0,['',true]]);
+    w2.h.lives={}; await w2.ui.fn('reloadMachineCard')('srv-a');
+    eq('fin du Bkp (carte rechargée, recalcul pas fait) : le nick est de nouveau relu',[[...w2.ui.poll().nicks],w2.h.clock.timers.size],[['srv-a'],1]);
+    const w3=await runList(src,{...b4,states:{'srv-b':'stale'}}); w3.h.lives={'srv-b':{bkp_running:true}}; await tick(w3);
+    eq('Bkp qui démarre pendant la relecture : carte marquée, nick retiré de la relecture',[w3.ui.cards()['srv-b'].html.includes(NOTE),w3.ui.poll(),w3.h.clock.timers.size],[true,null,0]);
+    const w4=await runList(src,{...b4,states:{'srv-b':'ok'},lives:{'srv-b':{bkp_running:true}}});
+    eq('nick ok : jamais de mention de Bkp sur sa ligne',[w4.list.includes(NOTE)],[false]);
+    // 20. 304 : traité explicitement, l'état affiché est gardé
+    const apiF=new Function('hooks',`const API_PREFIX='/api', location={origin:'http://x'}; const getApiKey=()=>'k', getPassphrase=()=>null, logout=()=>{ hooks.out=true; };
+      const document={getElementById:()=>({})}; const fetch=async()=>hooks.res;
+      async ${grab('apiCall')}
+      return apiCall;`);
+    const hk={res:{status:304,json:async()=>{ throw new Error('JSON lu sur un 304'); }}}; const a304=await apiF(hk)('GET','/frontpage',{},false);
+    eq('apiCall : 304 = « inchangé » (jamais lu comme JSON, pas de « Réponse invalide »)',[a304,hk.out],[{httpStatus:304,notModified:true},undefined]);
+    let r304=false; const x1=await runList(src,{...b4,states:{'srv-c':'pending'},noLoad:true,respFn:p=>r304?{httpStatus:304,notModified:true}:{httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(((!p.nick||p.nick==='ALL')?['srv-a','srv-b','srv-c']:p.nick.split(',')),[])}});
+    await x1.ui.loadMachines(); r304=true; await tick(x1);
+    eq('304 à la relecture : cartes inchangées (srv-c toujours « ⏳ »), aucune erreur, relecture continue',[pendN(x1.h.dom.byId('machinesList').innerHTML),x1.h.dom.byId('machinesError').textContent,[...x1.ui.poll().nicks],x1.h.clock.timers.size],[1,'',['srv-c'],1]);
+    let calls304=0; const x2=await runList(src,{...b4,respFn:p=>(++calls304===1)?{httpStatus:304,notModified:true}:{httpStatus:200,exitcode:0,stderr:'',stdout:summaryOf(['srv-a','srv-b','srv-c'],[])}});
+    eq('304 au chargement (rien d\'affiché encore) : relu SANS en-tête conditionnel (cache:reload), lignes posées, aucune erreur',[x2.h.dom.byId('machinesError').textContent,rowsN(x2.h.dom.byId('machinesList').innerHTML),pendN(x2.h.dom.byId('machinesList').innerHTML),x2.h.opts.filter(o=>o).map(o=>o.cache)],['',3,0,['reload']]);
+    const x3=await runList(src,{...b4,respFn:()=>({httpStatus:304,notModified:true})});
+    eq('304 deux fois de suite : erreur dite, liste vidée (jamais des cartes « ⏳ » sans relecture)',[x3.h.dom.byId('machinesError').textContent,x3.h.dom.byId('machinesList').textContent,x3.h.clock.timers.size],['Erreur : réponse « inchangé » sans état à garder','',0]);
+    // 39. Index en cours ; nick pending dont le Bkp démarre ; note retirée sans ligne
+    const NOTE_I='Index en cours : ligne mise à jour à sa fin';
+    const y1=await runList(src,{...b4,states:{'srv-a':'stale','srv-b':'pending'},lives:{'srv-a':{index_running:true},'srv-b':{index_running:true}}});
+    eq('Index en cours (index_running) : mêmes cartes que pour un Bkp, texte « Index en cours », aucune relecture, aucun message',
+       [y1.list.includes('<span class="stale-note">'+NOTE_I+'</span>'),y1.ui.cards()['srv-b'].html.includes('⏳</span> '+NOTE_I),y1.list.includes('Bkp en cours'),y1.ui.poll(),y1.h.clock.timers.size,hint(y1)],[true,true,false,null,0,['',true]]);
+    const y2=await runList(src,{...b4,states:{'srv-c':'pending'}});   // pending, relu : le Bkp démarre pendant la relecture, aucune ligne
+    y2.h.lives={'srv-c':{bkp_running:true}}; await tick(y2);
+    eq('nick pending dont le Bkp démarre : la carte passe de « chargement… » à la note Bkp, relecture arrêtée pour lui',[y2.ui.cards()['srv-c'].html.includes('⏳</span> Bkp en cours : ligne mise à jour à sa fin'),y2.ui.cards()['srv-c'].html.includes('chargement'),y2.ui.poll()],[true,false,null]);
+    const y3=await runList(src,{...b4,states:{'srv-c':'pending'},lives:{'srv-c':{bkp_running:true}}});
+    y3.h.lives={}; await y3.ui.fn('reloadMachineCard')('srv-c'); await tick(y3);
+    eq('Bkp fini, toujours aucune ligne : la note disparaît, texte neutre « état en cours de chargement… », relecture reprise',[y3.ui.cards()['srv-c'].html.includes('Bkp en cours'),y3.ui.cards()['srv-c'].html.includes('chargement…')],[false,true]);
+    eq('liveNote : Bkp avant Index, rien sinon',[['bkp_running','index_running'].map(k=>new Function(grab('liveNote')+'; return liveNote;')()({[k]:true})),new Function(grab('liveNote')+'; return liveNote;')()({bkp_running:false,index_running:false}),new Function(grab('liveNote')+'; return liveNote;')()(null)],
+       [['Bkp en cours : ligne mise à jour à sa fin','Index en cours : ligne mise à jour à sa fin'],'','']);
+    // 14. hooks d'arrêt RÉELS : showView (hors de la liste) et logout
+    const hkv={stopped:0};
+    const sv=new Function('hk',`const document={getElementById:()=>({hidden:false,textContent:''}),querySelectorAll:()=>[]}; let currentViewId='', currentNick='n', pushInfo={available:false};
+      const stopFrontPoll=()=>{ hk.stopped++; }, syncUrl=()=>{}, updateNotifBtn=()=>{};
+      ${grab('showView')}
+      return showView;`)(hkv);
+    sv('view-machines'); const afterList=hkv.stopped; sv('view-detail'); sv('view-notifications');
+    eq('showView réel : la liste n\'arrête pas la relecture, toute autre page l\'arrête',[afterList,hkv.stopped],[0,2]);
+    const lo=new Function('hk',`const document={getElementById:()=>({hidden:false,textContent:'',value:'',innerHTML:''})}; let myAccess={}, machineCardsByNick={a:1}; const SS_PASS='p'; const sessionStorage={removeItem(){}};
+      const clearApiKey=()=>{}, stopFrontPoll=()=>{ hk.stopped++; }, showView=()=>{};
+      ${grab('logout')}
+      return logout;`)(hkv); const b4s=hkv.stopped; lo();
+    eq('logout réel : la relecture est arrêtée',[hkv.stopped-b4s],[1]);
+    // 6. source : constantes de la décision (Q104d-2 A), horloge injectable, version, message accessible
+    eq('décision Q104d-2 A : 2 s, 60 s ; horloge et minuterie par uiNow/uiLater/uiCancel (jamais Date/setTimeout directs dans la relecture) ; message en région vivante',
+       [/const FRONT_POLL_MS=2000, FRONT_POLL_MAX_MS=60000;/.test(src),/function uiNow\(\)\{ return Date\.now\(\); \}/.test(src),
+        !/Date\.now|setTimeout|clearTimeout/.test(grab('scheduleFrontPoll')+grab('frontPollTick')+grab('startFrontPoll')+grab('addFrontPoll')+grab('stopFrontPoll')),
+        /<div id="machinesPending" class="hint" role="status" aria-live="polite" hidden><\/div>/.test(src),/^<!-- UI_VERSION: 1\.30\.0 -->$/m.test(src)],[true,true,true,true,true]);
+  }catch(e){ eq('page de garde, facettes (story 104d) : rendu sans exception',String(e&&e.stack||e),''); }
   // UI 1.27.1 (story 114) : POST /restore -> commandes CLI équivalentes (sûr, --fidele), texte échappé, bouton copier par commande
   try{
     const rc=new Function(`${grab('escapeHtml')}; ${grab('escapeAttr')}; ${grab('restoreCliHtml')}; return restoreCliHtml;`)();

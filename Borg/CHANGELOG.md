@@ -1,5 +1,59 @@
 # Changelog — borgHelper
 
+## borgHelperWWW 1.37.0, UI 1.30.0 — Page de garde : caches à facettes (pagecache.db), recalcul en fond, un nick modifié = une ligne recalculée — 2026-11-24
+
+Story 104d (étude `work/s104/etude.md` § 3-4 ; demande de l'utilisateur du 2026-11-23 : « caches partiels ou globaux, à facettes ; entrées modifiées au plus une fois par jour,
+réaffichées très souvent » ; décisions du 2026-11-24 : nouvelle route `GET /frontpage` (Q104d-1 A), relecture toutes les 2 s au plus 60 s (Q104d-2 A) ; OQ-1 à OQ-11 : recommandations
+de l'étude). Avant : une seule réponse « ALL » de `Report` en cache, périmée par n'importe quel nick ou 5 min, jamais rangée si un nick était en code 2 — un Report complet de tous les nicks
+(4-10 s de CPU à 30 nicks) à presque chaque affichage. Maintenant : une **facette** par nick, calculée en fond ; l'affichage ne lance **aucun** sous-processus quand elles sont valides.
+borgHelper inchangé (1.0.225 : `Report --summary`, story 104c).
+
+- **`GET /frontpage`** (nouvelle route de lecture ; `/report` inchangé) : `{borghelper_version, nicks: {nick: {state, computed_at, row, live}}, errors}` pour les nicks que
+  l'appelant peut LIRE (jamais un autre, ni servi ni nommé ; `?nick=a,b` restreint encore), `ETag` du contenu servi et `If-None-Match` (faible compris) -> 304, `Cache-Control: private, no-cache`.
+  `state` : `ok` (ligne à jour), `stale` (ligne de l'empreinte PRÉCÉDENTE, recalcul en cours ou en attente), `pending` (aucune ligne encore).
+- **Facette F1 = la ligne de résumé d'un nick** (`borgHelper -c Report -n a,b,c -o -j --summary`), gardée en mémoire et dans la nouvelle base `<préfixe>-pagecache.db` (table `facet`,
+  `db_meta` versionné, créée par `_db_create_file` en 0600, ouverte par `_open_db` seulement ; options `--pagecache-db` / `BORGHELPERWWW_PAGECACHE_DB` / `pagecache_db`). **Pur cache** :
+  base illisible, corrompue ou d'un schéma plus récent -> message, facettes en mémoire seulement, jamais d'arrêt. Valable tant que l'**empreinte du nick** ne change pas : `diff.db` et `history.db`
+  (inode, date en ns, taille, `-wal` non vide ; un `-wal` vide = absent, story 127), réglages du nick et de `[DEFAULT]` (clés secrètes : leur seule PRÉSENCE, jamais la valeur ni un condensé), version, date
+  et taille du binaire borgHelper, CITATION de ce nick par l'état d'alerte des stockages (jamais la date du fichier : le Bkp d'un autre nick ne renouvelle pas cette ligne). Filet de 24 h ; facette d'erreur
+  refaite toutes les 5 min (« passphrase absente » : 1 h). Chaque cas d'écriture est vérifié (Bkp, Index, Prune, DelBkp, IdxPurge, DbEncrypt, reconstruction, édition du rc, `-wal` non vide).
+- **Recalcul en fond, par lot** : le watcher (30 s) et les requêtes mettent en file les nicks à refaire ET calculables (aucun Bkp vivant, aucun `index-running.lock` tenu) ; un fil par processus
+  lance un `Report -o -j --summary` par rc et par lot de 10 nicks, sous `nice -n 10`, **délai de 300 s propre aux facettes** (indépendant de `BORGHELPERWWW_TIMEOUT`) ; rangé nick par nick seulement si
+  l'empreinte n'a pas bougé pendant le calcul et si le nick est resté calculable ; un lot sans réponse (rc invalide d'un nick, montage figé) est relancé par **dichotomie** : les sains sont rangés, seul le fautif
+  reçoit une facette d'erreur dite (sa ligne « *** nick ⚠ cause », son `[ERREUR]`) ; **bail par nick** à détenteur `pid:début` entre plusieurs workers (libre pour un processus mort, un PID repris, une horloge
+  reculée) ; échec ou ligne calculée pendant un Bkp : nouvel essai pas avant 5 min ; nick dont un voisin sauvegarde : ligne rangée sans la mention du voisin. Serveur redémarré : facettes relues, page tout de suite,
+  seules les périmées refaites. Mode dossier : un lot par rc, noms exposés `préfixe:nick` ; `_expose_json` renomme aussi `raw` (hérité de la revue 1 de la 104c).
+- **Heure et état vivant au service, jamais dans la facette** : « depuis » et la marque de retard `***` par `report_age_mark` de borgHelper sur la date brute (`raw`) — justes à chaque affichage sans
+  recalcul ; dépôt local absent (« ⚠ dépôt absent », nom « *** nick »), place libre locale (`statvfs`), mention du Bkp en cours par `_bkp_live`/`_bkp_live_mark` (en processus). Sécurité : liste blanche de
+  champs (aucun chemin de fichier : `stockage`, messages d'erreur expurgés), rien de propre à un appelant rangé, passphrase de requête jamais lue ; nick « Totaux » jamais traité comme une ligne de nick.
+- **F4 : `/access` garde ses parties coûteuses** (état de construction, dernier Index, dernier Bkp, bases en clair, droits d'opération) par empreinte du nick et du rc : un nick modifié ou son rc
+  édité ne relit que lui ; l'état du Bkp reste vivant ; une erreur de lecture passagère n'est jamais gardée.
+- **F5 : `/storage`** garde la vue de l'ensemble de nicks lisibles de l'appelant (même empreinte) **en mémoire seulement** (jamais dans `pagecache.db` : étiquettes de montage, `df` vivants) **5 min** : 2e appel
+  sans relance ; jamais une vue en erreur ni celle d'un autre appelant ; ensembles vus dans les dernières 24 h rafraîchis en fond.
+- **Retard : une seule règle** (héritage de la 104c) : le watcher lit le seuil par `report_max_age` et décide par `report_age_mark` (fin de `_max_age_bkp`) ; **changement visible (décision de l'utilisateur, Q104d-3)** :
+  `MAX_AGE_BKP` ≤ 0 (`0`, `-3`, `-inf`) : **pas d'alerte de retard de borgHelperWWW** (push ni Sentry), lu comme « désactivé » — avant, il était ramené à 25 h ; Report garde sa marque `***` (borgHelper inchangé) ;
+  `inf`/`nan` : jamais ; illisible : 25 comme avant ; un seuil positif alerte toujours.
+- **UI 1.30.0** : la liste lit `/frontpage` ; carte `stale` : ligne précédente gardée et marquée « ⏳ » (jamais sans marque), `pending` : « ⏳ » seul ; relecture de `GET /frontpage?nick=…` toutes les 2 s tant
+  qu'une carte n'est pas `ok`, **au plus 60 s**, puis message et bouton Rafraîchir (qui relit les facettes) ; arrêts : autre page, nouveau chargement, déconnexion ; fin de Bkp : `/frontpage?nick=` du nick.
+- **Revue 1 de la story 104d** (28 constats) : empreinte par CITATION du nick (plus de date globale d'alerte : un Bkp d'un autre nick invalidait toutes les lignes) et par présence des clés secrètes (badge 🔓,
+  « passphrase absente ») ; délai de 300 s et dichotomie des lots, facette d'erreur d'un nick seul ; bail à détenteur ; ligne d'un nick dont un voisin sauvegarde rangée sans la mention ; F5 en mémoire seule 5 min ;
+  `[ERREUR] ` sur les erreurs de périmètre et UI qui distingue « liste indisponible » de « aucun serveur » ; noms de section de `/access` acceptés (sauf ALL, DEFAULT, Totaux ; noms cassant `-n` : ligne d'erreur dite) ;
+  sondes de montage bornées (une par dossier parent, au plus 3 figées par requête) ; base des facettes jamais figée à faux (nouvel essai, suppression à chaud, corps non-objet), purge des nicks retirés ; expurgation
+  des chemins élargie (URL, `file:`, espaces, relatifs, préfixes du nick) ; `If-None-Match: *` ; UI : nick ajouté pendant une relecture jamais perdu, message d'expiration effacé, nick à Bkp vivant non relu
+  (« ⏳ Bkp en cours : ligne mise à jour à sa fin »), 304 traitée ; contrôles : 15 ajoutés (les trous de vérification : sous-processus espionné, câblage fil/worker/watcher, 401, `-wal` non vide, baux, branches
+  d'ingestion, `nice` réel, état vivant réel, droits par périmètre, hooks `showView`/`logout` réels, tautologies retirées, mesures sans heure murale).
+- **Revue 3 de la story 104d** (rows 44-47) : nick relancé seul sondé avant son lancement (montage figé : aucun sous-processus) ; 3 échecs passagers consécutifs de code ≥ 0 (choix du coordinateur) : facette d'erreur dite, signal et 504 toujours passagers ; contrôles : sous-contrôles en échec imprimés en `{clé: False}` (lisibles par la série de mutations).
+- **Choix d'agent (réversibles, à confirmer)** : (1) F5 recalculé à la demande (comme avant) quand sa vue est absente ou a plus de 5 min — pas d'état « pending » sur `/storage` ; (2) le Bkp d'un voisin du même dépôt
+  n'est pas porté par cette liste (badge de `/access`) ; (3) place libre locale lue par `statvfs` (octets libres de `df`, au Ko) au lieu d'un `df` ; (4) F5 gardé en mémoire de chaque processus (deux workers : une vue chacun) ;
+  (5) un dépôt à chemin inconnu (marqueur `{`) garde le texte et le préfixe exact de la marque de sa facette ; (6) un délai ne bissecte plus : nicks sondés, figés écartés, autres relancés une fois (un montage figé : au plus 300 s du fil de recalcul).
+- **Revue 2 de la story 104d** (rows 29-43, choix de l'utilisateur ou de l'agent signalés) : un nick remis en file pendant son calcul n'est plus relancé ; délai sans dichotomie (sondes), bail renouvelé, budget de 600 s par lot, nick « au lancement échoué » relancé seul ; F5 refaite en fond seulement sur changement d'empreinte (ensembles inscrits par `/storage` seulement, 10 min, 50 au plus) ; cause passagère (signal, délai, sortie illisible) : la bonne ligne est gardée, jamais remplacée par une facette d'erreur ; `pagecache.db` schéma 2 (table plus ancienne recréée), toute `DatabaseError` hors BUSY dite une fois et revalidée ; expurgation des adresses scp, `ssh://u@h:22/r`, préfixes connus d'abord (absolus ou URL) ; préfixe exact de la marque resservi ; `_facet_skip` : `ALL`, `DEFAULT`, « Totaux » exacts ; nick absent d'un résumé valide : facette d'erreur portant son `[ERREUR]` ; Index en cours exposé (`live.index_running`) et traité comme un Bkp vivant (« ⏳ Index en cours : ligne mise à jour à sa fin », choix d'agent) ; UI : carte pending dont le Bkp démarre, note retirée sans ligne, 304 au chargement relue sans en-tête conditionnel ; docs : Q104d-3 corrigée (`≤ 0`, `-inf`, `nan` : aucune alerte ; `inf` jamais), F5 « 5 min, mémoire seule » partout ; contrôles : sondes de montage et `_PROBE_WAIT` patché, réveil du fil par le watcher, cadence de 60 s, garde « rc indisponible », `_cold` et le rc en panne.
+- **Contrôles** « … (story 104d) » du `--selftest` (35 : pagecache.db 0600, empreinte par cas d'écriture, états et ETag, 30 nicks sans sous-processus, lots et baux, filet 24 h, droits et secrets, heure et état vivant,
+  `raw` exposé, `/access`, `/storage`, sources sans échéance murale, bout en bout sur le bac, mode dossier réel, et ceux de la revue 1) ; test UI : relecture à horloge simulée, une branche par cas.
+- **Mesure** (`work/s104/`) : le profil R30 (30 nicks réalistes, 916 Mo) n'a **pas été mesuré** — `/home` à 96 % (3,6 Go libres), refus d'écrire 900 Mo de plus. Mesure indicative du chemin de
+  service sur le profil E30 (`s104/bac30` : 30 nicks, bases vides ; serveur en processus, facettes valides, charge 3) : `GET /frontpage` **0,06 s par appel, 0 sous-processus**, 8,9 Ko, 304 sur ETag
+  identique ; remplissage initial : 3 lots de 10 nicks + `/storage` = 4 lancements, 1,3 s de CPU d'enfants. Le temps du service ne dépend pas de la taille des bases (stats, jamais de lecture de contenu) :
+  la mesure R30 (< 0,5 s, AC de la story) reste à faire quand le disque le permet.
+
 ## borgHelper 1.0.225 — `Report --summary` : le résumé seul (dernière archive, hors ligne), mise en forme du retard partagée — 2026-11-24
 
 Story 104c (étude de la page de garde de borgHelperWWW, `work/s104/etude.md` § 1.3, 2.4 ; décisions de l'utilisateur du 2026-11-24 : option

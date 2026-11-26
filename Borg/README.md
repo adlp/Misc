@@ -74,6 +74,7 @@ BORG_ROOTBKP     = /
 # Affichage rapport
 # alerte si dernière sauvegarde > N heures (défaut 25) : serveur en erreur dans Report, et
 # notification push « sauvegarde en retard » (borgHelperWWW >= 1.24.0, type Échec)
+# <= 0 : Report marque toujours le serveur en retard, mais borgHelperWWW (>= 1.37.0) n'envoie AUCUNE alerte de retard (push ni Sentry)
 MAX_AGE_BKP      = 25
 # Alertes Sentry opérationnelles (borgHelper >= 1.0.132, désactivées par défaut ; voir « Sentry » plus bas) :
 #   bkp_error : sauvegarde en échec (ou bloquée au-delà du délai du watcher de borgHelperWWW)
@@ -2772,6 +2773,10 @@ seule vue pour tous (même dépôt servi par deux rc : compté une fois), noms `
 générique ci-dessus (ses nicks sont omis) ; nicks d'un rc lus une fois par requête. Un `?nick=` passé à `/storage` est ignoré
 (jamais un 403 qui nommerait un nick). Un conseil « `borgHelper -c …` » d'une erreur
 vise le rc du nick (`borgHelper -C <rc préfixe> -c Status -n <nick nu>`). UI : bloc **Stockages** au-dessus de la liste des serveurs, erreurs dessous.
+**Facette F5** (borgHelperWWW ≥ 1.37.0) : la vue d'un ensemble de nicks lisibles est gardée sous l'empreinte de ces nicks (bases, rc, binaire) — 2e appel sans
+relance de `borgHelper` ; elle n'est jamais gardée si elle porte une erreur (code 1, `stderr`, périmètre en erreur) ; chaque appelant a **sa** vue (l'ensemble de
+SES nicks lisibles), jamais celle d'un autre ; **en mémoire seulement, 5 min** (refaite à la requête suivante) ; ensembles demandés dans les 10 dernières minutes rafraîchis en fond par le watcher
+SEULEMENT quand l'empreinte de leurs nicks change (jamais de lancement sans lecteur).
 
 ---
 
@@ -3272,6 +3277,7 @@ première requête — voir `docs/borghelperrc.example`.
 | `BORGHELPERWWW_USER_HEADER` | `--user-header` | `user_header` | Header HTTP portant l'email/le nom de l'utilisateur (reverse proxy) — journalisé et enregistré avec les abonnements aux notifications (≥ 1.25.0) |
 | `BORGHELPERWWW_REQUIRE_USER` | `--require-user` / `--no-require-user` | `require_user` | Refuse (403) les requêtes sans ce header, sauf `/healthz` — défaut non ; exige `user_header` |
 | `BORGHELPERWWW_SCOPE_CACHE_DB` | `--scope-cache-db` | `scope_cache_db` | Chemin du fichier SQLite du cache de réponses **filtrées** par périmètre (Story 1.5) — défaut : co-localisé avec `cache.db`/`diff.db` (voir [Cache de réponses](#cache-de-réponses)) |
+| `BORGHELPERWWW_PAGECACHE_DB` | `--pagecache-db` | `pagecache_db` | Chemin du fichier SQLite des **facettes de la page de garde** (≥ 1.37.0, voir [Page de garde : `/frontpage`](#page-de-garde--frontpage)) : une ligne de résumé par nick, validée par l'empreinte des bases du nick, recalculée en fond — défaut `<dossier de cache>/<préfixe>-pagecache.db`, à côté de `scopecache.db` ; créé en mode 600 ; **pur cache reconstructible** (fichier illisible, corrompu ou d'un schéma plus récent : message au démarrage, facettes gardées en mémoire seulement, jamais d'arrêt ; le supprimer le reconstruit) |
 | `BORGHELPERWWW_PYCACHE_DIR` | `--pycache-dir` | `pycache_dir` | Dossier du **cache de bytecode** de borgHelper (≥ 1.36.0) : chaque borgHelper lancé par le serveur y charge son code compilé au lieu de recompiler ses 2,8 Mo (~0,6-0,8 s par commande, voir TECHNICAL.md « Exploration rapide de TreeHist ») — défaut `<dossier de cache>/<préfixe>-pycache`, à côté de `scopecache.db` ; créé en mode 700, propriétaire = le compte du serveur ; inutilisable : lancement normal sans cache (`[WARN]` une fois) |
 | `BORGHELPERWWW_BKP_WATCHER_INTERVAL` | — | — | Intervalle (secondes) d'interrogation `bkp_status` par le watcher — défaut 30 (voir `POST /bkp` asynchrone ci-dessus) |
 | `BORGHELPERWWW_PUSH_DISABLED` | — | — | `1` : **suspend l'envoi** de toutes les notifications push (1.27.2) — détection et journal inchangés, `POST /push/test` en `503`, bandeau sur la page Notifications ; lu au démarrage. Par serveur et sans redémarrage : `PUSH_MUTE = true` dans le rc |
@@ -3806,17 +3812,23 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
    Connexion et Serveurs elle-même, pour revenir directement à la liste des serveurs.
 2. **Serveurs** : liste des nicks avec un rapport sommaire hors-ligne (aucune passphrase requise pour
    cette liste — lecture SQLite uniquement). **Affichage progressif** (UI ≥ 1.29.0) : un seul `GET /access` et un seul
-   `GET /report` (ALL, ou la liste des nicks lisibles avec l'autorisation par groupes) par chargement — jamais un appel par
-   carte. Les **cartes** (nom, badges connus de `/access` : Bkp en cours, base non chiffrée, client absent…) sont dessinées dès
+   `GET /frontpage` (UI ≥ 1.30.0 ; avant : `GET /report`) par chargement — jamais un appel par carte ; le serveur ne lance **aucun**
+   `Report` à l'affichage quand ses facettes sont valides (voir [Page de garde : `/frontpage`](#page-de-garde--frontpage)). Les **cartes** (nom, badges connus de `/access` : Bkp en cours, base non chiffrée, client absent…) sont dessinées dès
    la réponse de `/access`, avec « ⏳ » à la place de la ligne ; la **ligne** (dernière, depuis, durée, taille, récupérable,
-   espace restant, modifs) et les badges qui en dépendent (retard, erreur `***`) arrivent avec la réponse de `/report`, **sur
+   espace restant, modifs) et les badges qui en dépendent (retard, erreur `***`) arrivent avec la réponse de `/frontpage`, **sur
    place** (un clic ou un groupe déplié pendant l'attente ne sont pas perdus ; `aria-busy` sur la liste pendant l'attente). Un rapport
-   partiel est dessiné et dit : « Serveurs absents du rapport : X, Y » (nicks lisibles de `/access` absents du résumé de `/report`) et les lignes
+   partiel est dessiné et dit : « Serveurs absents du rapport : X, Y » (nicks lisibles de `/access` absents de la réponse de `/frontpage`) et les lignes
    `[ERREUR]` du `stderr` (délai d'un fichier de conf du mode dossier…), une ligne chacune, à la suite des autres messages (« Serveur inconnu… »,
    « droits/périmètre indisponibles ») ; jamais les `[WARN]` ni les lignes d'état (« Bkp en cours », base non chiffrée…), ordinaires même en
    code 1 ou 2. Le
    `/access` de l'ouverture de la page (ou de la connexion) est réutilisé par la liste ; **Rafraîchir** (et le bouton
-   **Serveurs**) rejoue `/access`, `/report` et `/storage`. Ligne de **liens rapides** au-dessus de la liste (un par
+   **Serveurs**) rejoue `/access`, `/frontpage` et `/storage` (il relit les facettes : le serveur ne recalcule que ce qui a changé).
+   **Carte en recalcul** (UI ≥ 1.30.0) : l'état de chaque nick est `ok` (ligne à jour, sans marque), `stale` (les bases du nick ont changé : la ligne
+   **précédente** reste affichée, marquée « ⏳ », jusqu'à son remplacement) ou `pending` (pas encore de ligne : « ⏳ état en cours de chargement… »).
+   Tant qu'une carte n'est pas `ok`, la page relit `GET /frontpage?nick=…` (ces nicks seuls) **toutes les 2 s, au plus 60 s** ; au-delà, un message
+   « Mise à jour en cours côté serveur (X, Y) — cliquez sur Rafraîchir » (jamais en boucle ; effacé quand la relecture repart). Un nick dont le **Bkp est vivant** n'est pas relu
+   (sa ligne ne peut pas être refaite avant la fin du Bkp) ni compté dans les 60 s : sa carte dit « ⏳ Bkp en cours : ligne mise à jour à sa fin » et il est relu à la fin du Bkp. La
+   relecture s'arrête dès qu'une autre page s'affiche, qu'un nouveau chargement commence ou à la déconnexion. Ligne de **liens rapides** au-dessus de la liste (un par
    serveur) : clic → défilement direct vers la carte de ce serveur (utile quand la liste est longue).
    Nom en **rouge** (lien ET titre de la carte) si `Report` remonte une erreur pour ce serveur (`nom`
    préfixé par `***` — diff.db absent, dernière sauvegarde plus ancienne que `MAX_AGE_BKP`, ou erreur
@@ -3830,7 +3842,7 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
    Plus de tableau des 10 dernières sauvegardes sous chaque carte (UI ≥ 1.29.0, story 104 : il coûtait un `Report`
    par carte à chaque chargement) : bouton **📜 Historique complet** juste à côté pour ouvrir la vue Historique (point 5)
    de ce serveur (toutes les archives, graphiques, actions) ; la page du serveur est inchangée. Fin d'un Bkp vu par la
-   relecture de `/access` (toutes les 30 s) : la ligne de la carte est rechargée (`/report` du nick).
+   relecture de `/access` (toutes les 30 s) : la ligne de la carte est rechargée (`/frontpage?nick=` du nick ; ligne précédente marquée « ⏳ » si son recalcul n'est pas fait).
    Badge **🔓 base non chiffrée** (UI ≥ 1.17.0) sur la carte et la page d'un serveur dont une base (`diff.db`,
    `cache.db`) est restée en clair alors que `DB_ENCRYPT` est actif et qu'une passphrase est disponible — noms de
    fichiers en clair sur disque ; la bulle donne la commande `DbEncrypt`. Aucun badge pour une base chiffrée ni pour
@@ -4009,6 +4021,70 @@ les passphrases ne sont saisies et envoyées que depuis le navigateur, via `fetc
 reste la seule frontière de sécurité. En conséquence, servir `borgHelperWWW` derrière HTTPS est fortement
 recommandé dès que le navigateur n'est pas sur `localhost` : la clé API et les passphrases transitent en
 clair sur le réseau sinon.
+
+### Page de garde : `/frontpage`
+
+`GET /frontpage` (borgHelperWWW ≥ 1.37.0, UI ≥ 1.30.0 ; lecture ; `/report` est inchangé) sert la liste des serveurs **sans lancer de `Report`** : une
+**facette** par nick — sa ligne de résumé, calculée en fond par `borgHelper -c Report -n <nicks> -o -j --summary` (borgHelper ≥ 1.0.225) — gardée en mémoire et
+dans `<préfixe>-pagecache.db`, valable tant que l'**empreinte du nick** ne change pas (`diff.db`, `history.db`, leur `-wal` non vide, inode ; réglages du nick et de
+`[DEFAULT]` — clés secrètes : leur seule **présence**, jamais la valeur ; version, date et taille du binaire borgHelper ; **citation de ce nick** par l'état d'alerte des stockages,
+jamais la date du fichier : le Bkp d'un autre nick ne renouvelle pas cette ligne). Un Bkp, un Index, un Prune, un DelBkp, un IdxPurge,
+un DbEncrypt, une reconstruction ou une édition du rc change l'empreinte du seul nick concerné : **seule sa ligne** est recalculée (un sous-processus `nice` par rc et par
+lot de 10 nicks, jamais pendant un Bkp ni un Index de ce nick) ; filet de 24 h pour ce qu'aucune empreinte ne verrait, facette d'erreur refaite toutes les 5 min (1 h pour
+« passphrase absente » : rien ne change sans l'administrateur).
+
+```
+GET /api/frontpage[?nick=a,b]      (X-API-Key ; ETag / If-None-Match -> 304 ; Cache-Control: private, no-cache)
+{ "borghelper_version": "1.0.225",
+  "nicks": { "<nick>": { "state": "ok" | "stale" | "pending",
+                         "computed_at": "2026-11-24T16:41:27Z" | null,
+                         "row": { "nom", "date derniere", "depuis", "duree", "derniere", "taille", "recuperable", "reste", "modifications" } | null,
+                         "live": { "presence": "ok"|"absent"|"?", "bkp_running": bool|null, "bkp_detail": … } } },
+  "errors": [ "[ERREUR] <nick>: …" ] }
+```
+
+- **`state`** : `ok` — ligne à jour (empreinte courante) ; `stale` — ligne de l'empreinte **précédente**, recalcul en cours ou en attente (l'UI la marque « ⏳ ») ;
+  `pending` — aucune ligne encore (`row` null ; serveur tout juste démarré sans `pagecache.db`, nick neuf). Un nick **non calculable** (Bkp vivant, `index-running.lock`
+  tenu) reste `stale`/`pending` jusqu'à la fin du Bkp/Index. Facettes valides : **aucun sous-processus** à l'affichage.
+- **`errors`** : toujours des lignes `[ERREUR] <nick>: …` (la cause, sans chemin) — erreur d'un nick (facette d'erreur : sa ligne « *** nick » + « ⚠ cause »), **et** erreurs de
+  périmètre : fichier de conf illisible (`[ERREUR] fichier de conf illisible (détail : journal du serveur)`), droits illisibles. L'UI les affiche, et distingue « liste indisponible »
+  (erreur du serveur) de « aucun serveur déclaré ».
+- **Heure et état vivant, au service** (jamais dans la facette) : « depuis » et la marque de retard (`***` devant `nom`) par `report_age_mark` de borgHelper sur la date brute de
+  la dernière archive et le `MAX_AGE_BKP` du nick (`raw` de `Report --summary`) — justes à chaque affichage, sans recalcul ; dépôt **local** : « ⚠ dépôt absent » (et `nom`
+  « *** nick ») et **place libre** (`statvfs`, comme `df`) vivants, sauf quota (`min(df, quota − taille)`), dépôt distant et dépôt à chemin inconnu (marqueur `{…}` : texte et marque de la
+  facette gardés tels quels, préfixe exact de la marque compris) ; Bkp du nick en cours : mention « ⏳ Bkp en cours depuis … » par la fonction de Report. Le Bkp d'un **voisin** du même dépôt n'est pas porté
+  par cette liste (badge de `/access`) : la ligne est rangée sans sa mention. Les sondes du dépôt local sont **bornées** : une sonde de montage par dossier parent des dépôts (mémorisée 5 s),
+  au plus 3 sondes figées attendues par requête (sondes du dépôt lui-même comprises : dépôt monté par dépôt) — un montage figé ne bloque jamais la LISTE (« présent, place inconnue »).
+- **Droits** : seuls les nicks que l'appelant peut **lire** sont servis ou nommés (`nick=` d'un autre : ignoré, jamais un 403 ; `nick=` vide : aucun nick) ; un accès **direct par périmètre de
+  chemins** (`GROUPS_PATHS`) vaut lecture du nick, comme pour `/report` et `/storage` (la ligne résume le nick entier) ; la facette d'un nick ne porte aucun chemin de fichier ni adresse de dépôt
+  (liste blanche de champs ; chemins, URL et préfixes du nick des messages d'erreur expurgés) ni clé d'API ni passphrase (l'empreinte du rc ne garde que la présence des clés `*PASS*`, `*KEY*`,
+  `*SECRET*`, `*TOKEN*`, `*DSN*`) ; la passphrase d'une requête (`X-Borg-Passphrase`) n'y entre jamais : un nick dont la passphrase n'est fournie que par requête n'a, dans cette liste, que la ligne
+  calculée SANS passphrase (la liste d'avant n'en envoyait aucune non plus : sa ligne « ⚠ … passphrase absente » est une facette d'erreur espacée à 1 h) — jamais de facette partagée dérivée d'un
+  secret de requête ; sa page et ses routes gardent leur comportement. Sans clé d'API : 401, sans aucun nom de nick.
+- **Noms de nick** : tous les noms de section que `/access` expose sont servis (y compris ceux d'avant la règle de nom 1.0.175 : espace, accent, « @ »), sauf `ALL`, `DEFAULT` et « Totaux »
+  EXACTS (le CLI ne réserve que ces écritures : `all`, `All`, `default` sont des nicks ; « Totaux » n'est jamais traité comme une ligne de nick) ; un nom qui casserait `-n a,b,c` (« : », tiret initial,
+  caractère de contrôle) n'est jamais lancé : sa carte porte une ligne d'erreur dite. Une virgule ou une espace de bord dans un nom de section n'est atteignable qu'en mode dossier (le mode `-C`
+  éclate la liste des sections sur les virgules et rogne les espaces, comme le CLI). `/storage` garde sa règle stricte.
+- **Recalcul** : délai propre à chaque lancement — **300 s**, indépendant de `BORGHELPERWWW_TIMEOUT` (jamais infini), temps total d'un lot borné à 600 s, bail renouvelé avant chaque lancement. Un lot de plus d'un
+  nick dont la sortie est inexploitable (rc invalide d'un nick) est **relancé par dichotomie** : les nicks sains sont rangés, seul le fautif reçoit une facette d'erreur (sa ligne, son `[ERREUR]`), refaite après
+  5 min. Un **délai** ne bissecte pas : chaque nick local du lot est sondé, les nicks au dépôt figé sont écartés SANS sous-processus, les autres relancés une fois ; un nick dont le dernier essai a échoué
+  au lancement est ensuite relancé SEUL, après une sonde de son dépôt : figé, il n'est PAS lancé (aucun sous-processus, sa ligne reste servie « ⏳ », nouvel essai dans 5 min). Un montage figé coûte donc
+  au plus UN délai de 300 s au fil de recalcul, une fois, jamais un lancement bloqué toutes les 10 minutes (les autres recalculs attendent derrière lui, jamais 20 minutes). Un nick déjà remis en file
+  pendant son propre calcul (relecture de la page, watcher) n'est pas relancé. Une cause **passagère** (processus tué : code négatif, délai, sortie illisible) ne remplace jamais une bonne ligne par une
+  facette d'erreur : l'ancienne reste servie « ⏳ » et le nick est refait plus tard, seul ; sans ligne antérieure, ou pour une cause déterministe (`[ERREUR]` de ce nick, 4xx), la facette d'erreur est dite.
+  Une panne durable qui ne tue pas le processus (sortie illisible de code ≥ 0 sans `[ERREUR]` de ce nick, p. ex. une trace Python après une mise à jour) est dite au **3e échec consécutif** ; un signal (code < 0)
+  ou un délai (504) reste passager quel qu'en soit le nombre ; le compteur repart de zéro au premier succès.
+- **Plusieurs workers** : `pagecache.db` est partagée ; un **bail par nick** (`computing_until`, avec son détenteur `pid:début`) évite le recalcul en double ; le bail d'un processus mort (serveur redémarré
+  pendant un lot), d'un PID repris par un autre processus ou d'une horloge reculée est libre aussitôt. Une écriture de facette ne lève jamais le bail d'un autre. La base est un **pur cache** : illisible,
+  elle est revalidée toutes les 60 s (jamais figée à faux pour la vie du processus), supprimée à chaud elle est recréée ; ses lignes de nicks retirés du rc sont purgées en fond. Mode dossier : noms `préfixe:nick`, un lot par rc.
+- `/access` garde aussi en mémoire ses parties coûteuses (état de construction, dernier Index, dernier Bkp, bases en clair…) sous l'empreinte du nick et du rc (plus `cache.db`, le fantôme de
+  reconstruction et `index-last.json`) : un nick modifié ou son rc édité ne relit que lui ; l'état du Bkp reste vivant ; une lecture en erreur (base illisible, passphrase absente) n'est jamais gardée ;
+  ajouter ou retirer une passphrase dans le rc met le badge 🔓 à jour.
+- `/storage` (vue d'un ensemble de nicks lisibles) est gardée **en mémoire seulement** (jamais dans `pagecache.db` : étiquettes de montage, `df` vivants) **5 min** ; une vue plus vieille est recalculée à
+  la requête suivante, comme avant la 104d ; le watcher ne la refait en fond que si l'empreinte de ses nicks change, pour les 50 ensembles au plus demandés dans les 10 dernières minutes ; une vue en erreur n'est jamais gardée.
+- **Retard (alerte du watcher)** : `MAX_AGE_BKP` ≤ 0, `-inf` ou `nan` : **pas d'alerte de retard de borgHelperWWW** (push ni Sentry) — lu comme « désactivé » ; Report, lui, marque ≤ 0 et `-inf` toujours
+  en retard (`***` : règle de borgHelper, inchangée) ; `inf` : jamais en retard (ni Report ni le watcher) ; valeur illisible : 25 h comme avant.
+- **Index en cours** : `live.index_running` (index-running.lock tenu par un vivant) est exposé ; un nick dont l'Index tourne est traité comme un nick à Bkp vivant (jamais relancé, carte « ⏳ Index en cours : ligne mise à jour à sa fin »).
 
 ### Authentification et passphrase
 
@@ -4199,7 +4275,8 @@ elle serait resservie sans nouvel essai de migration.
 | GET | `/difftop` | DiffTop | ✓ |
 | GET | `/repohistory` | RepoHistory | ✓ |
 | GET | `/archivehistory` | ArchiveHistory | ✓ |
-| GET | `/storage` | Storage -j *(1.33.0 : sans `nick` — nicks que l'appelant peut lire seulement ; voir [`Storage`](#storage))* | |
+| GET | `/storage` | Storage -j *(1.33.0 : sans `nick` — nicks que l'appelant peut lire seulement ; voir [`Storage`](#storage) ; 1.37.0 : vue gardée en facette)* | |
+| GET | `/frontpage` | *(aucune commande lancée : facettes `Report -o -j --summary` gardées par nick, voir [Page de garde : `/frontpage`](#page-de-garde--frontpage))* | |
 | POST | `/idxpurge` | IdxPurge ⚡ | |
 | POST | `/push/subscribe` | *(aucune — spécifique à borgHelperWWW, voir [Notifications push](#notifications-push))* | |
 | PATCH | `/push/subscribe` | *(idem)* | |
@@ -4584,8 +4661,9 @@ sauvegarde réussie avec avertissements s'affiche « ⚠️ Sauvegarde terminée
 mentionne aussi ces compteurs. Le type reste « succès » ou « échec » pour les réglages par host.
 
 **Sauvegarde en retard** (borgHelperWWW ≥ 1.24.0) : le watcher compare à chaque passage l'âge de la
-dernière archive connue de chaque serveur à son `MAX_AGE_BKP` (heures, défaut 25 — la même règle qui
-marque déjà le serveur en erreur dans `Report`). Au-delà, notification de type **Échec** (réglage
+dernière archive connue de chaque serveur à son `MAX_AGE_BKP` (heures, défaut 25 — la même règle, **une seule** (1.37.0 : `report_max_age` et
+`report_age_mark` de borgHelper), qui marque déjà le serveur en erreur dans `Report` ; un `MAX_AGE_BKP` ≤ 0, `-inf` ou `nan` **désactive** l'alerte de retard de borgHelperWWW — aucune
+notification, Report garde sa marque —, `inf` : jamais en retard, illisible : 25). Au-delà, notification de type **Échec** (réglage
 « ❌ Échec / retard » par host) : « ⏰ Sauvegarde en retard — nick / Dernière sauvegarde il y a 31 h
 (seuil : 25 h) », payload `{"event":"overdue","result":"error","age_hours","max_age_hours",
 "last_backup","reminder"}`. Une alerte au franchissement du seuil, puis un **rappel** à chaque période

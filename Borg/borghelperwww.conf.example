@@ -94,6 +94,12 @@ cfgfile = /etc/borghelperrc-www
 ; (quelques os.path.getmtime) a lieu à chaque requête indépendamment de ce réglage (AD-5 : elle
 ; doit précéder la résolution du périmètre, donc avant de savoir si l'appelant est restreint).
 ;scope_cache_db = /var/cache/borghelper/borghelperrc-www-scopecache.db
+;
+; Facettes de la page de garde (1.37.0, story 104d) : une ligne de résumé par nick, recalculée en fond quand les bases du nick changent —
+; BORGHELPERWWW_PAGECACHE_DB / --pagecache-db. Défaut : <dossier de cache>/<préfixe>-pagecache.db, à côté de scopecache.db. Pur cache
+; reconstructible (créé en mode 600 ; illisible : facettes en mémoire seulement, jamais d'arrêt, revalidé toutes les 60 s ; supprimé à chaud : recréé). La vue /storage n'y
+; est jamais écrite (mémoire seule, 5 min).
+;pagecache_db = /var/cache/borghelper/borghelperrc-www-pagecache.db
 
 ; Dossier du cache de bytecode de borgHelper (1.36.0) — BORGHELPERWWW_PYCACHE_DIR / --pycache-dir. Chaque
 ; borgHelper lancé par le serveur y charge son code compilé (un petit lanceur, écrit par le serveur dans ce

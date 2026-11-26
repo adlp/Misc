@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.29.0 -->
+<!-- UI_VERSION: 1.30.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -53,6 +53,8 @@
   #machinesJump a:hover{text-decoration:underline}
   #machinesJump a.jump-err{color:var(--danger);font-weight:600}
   .nick-err{color:var(--danger)}
+  .stale-mark{cursor:help}
+  .stale-note{font-size:.85em;opacity:.85}
   /* UI 1.25.0 (story 86b) : mode dossier — un groupe par fichier de conf (préfixe), repliable ; barre de liens et
      Notifications groupées de même. Mode -C : aucune de ces classes n'est utilisée. */
   .rc-group-head{margin:18px 0 10px;font-size:16px}
@@ -161,9 +163,10 @@
           <button onclick="toggleNewServer()">+ Nouveau serveur</button>
         </div>
       </div>
-      <p class="hint">Rapport hors-ligne (base SQLite uniquement, aucune passphrase requise pour cette liste).</p>
+      <p class="hint">Rapport hors-ligne (base SQLite uniquement, aucune passphrase requise pour cette liste) — ligne gardée par serveur, recalculée en fond quand ses bases changent (⏳ : mise à jour en cours, ligne précédente affichée).</p>
       <div id="machinesJump"></div>
       <div id="machinesError" class="error"></div>
+      <div id="machinesPending" class="hint" role="status" aria-live="polite" hidden></div>
       <div id="borgCleanupNotice" class="hint" hidden></div>
       <div id="machinesList">Chargement…</div>
     </div>
@@ -607,6 +610,7 @@ function setPassphrase(nick,val){
 // ── View switching ────────────────────────────────────────────────────────
 
 function showView(id){
+  if(id!=='view-machines') stopFrontPoll();   // UI 1.30.0 (story 104d) : la relecture des cartes en recalcul ne suit pas hors de la liste
   ['view-login','view-machines','view-detail','view-browse','view-history','view-notifications'].forEach(v=>{
     document.getElementById(v).hidden=(v!==id);
   });
@@ -631,6 +635,7 @@ function updateNotifBtn(){
 function logout(){
   clearApiKey();
   myAccess=null;
+  stopFrontPoll();   // UI 1.30.0 (story 104d) : aucune relecture de cartes après la déconnexion
   // UI 1.29.0 (revue 1 story 104) : rien de la session précédente (nicks, liens rapides, cartes) pour la connexion suivante
   document.getElementById('machinesList').innerHTML=''; document.getElementById('machinesJump').innerHTML=''; machineCardsByNick={};
   sessionStorage.removeItem(SS_PASS);
@@ -641,7 +646,7 @@ function logout(){
 
 // ── API helper ────────────────────────────────────────────────────────────
 
-async function apiCall(method, path, params, needsPass, nickForPass){
+async function apiCall(method, path, params, needsPass, nickForPass, fetchOpts){
   const url=new URL(API_PREFIX+path, location.origin);
   Object.entries(params||{}).forEach(([k,v])=>{
     if(v!==undefined && v!==null && v!=='') url.searchParams.set(k,v);
@@ -653,7 +658,7 @@ async function apiCall(method, path, params, needsPass, nickForPass){
   }
   let res;
   try{
-    res=await fetch(url.toString(), {method, headers});
+    res=await fetch(url.toString(), Object.assign({method, headers}, fetchOpts||{}));   // fetchOpts : p. ex. {cache:'reload'} (aucun en-tête conditionnel)
   }catch(e){
     return {httpStatus:0, exitcode:-1, stdout:'', stderr:'Requête impossible : '+e.message};
   }
@@ -662,6 +667,7 @@ async function apiCall(method, path, params, needsPass, nickForPass){
     document.getElementById('loginError').textContent='Session expirée ou clé invalide — reconnectez-vous.';
     return {httpStatus:401, exitcode:-1, stdout:'', stderr:'401 Unauthorized'};
   }
+  if(res.status===304) return {httpStatus:304, notModified:true};   // UI 1.30.0 : « inchangé » (If-None-Match) — jamais lu comme JSON ; l'appelant garde l'état affiché
   let body;
   try{ body=await res.json(); }
   catch(e){ body={exitcode:-1, stdout:'', stderr:'Réponse invalide (HTTP '+res.status+')'}; }
@@ -811,8 +817,8 @@ function addMachinesError(text){
   const el=document.getElementById('machinesError');
   el.textContent = el.textContent ? el.textContent+'\n'+text : text;
 }
-// Vrai rapport partiel (revue 2, R2-1) : nicks lisibles de /access absents du résumé de /report, et lignes [ERREUR] du stderr (marqueur de
-// délai d'un rc du mode dossier, rc non JSON en périmètre restreint…). Jamais les [WARN] ni les lignes d'état (« Bkp en cours », base non
+// Vrai rapport partiel (revue 2, R2-1) : nicks lisibles de /access absents de la réponse de /frontpage (UI 1.30.0 : ses clés), et lignes
+// [ERREUR] (`errors` : erreur d'un nick, périmètre des droits illisible…). Jamais les [WARN] ni les lignes d'état (« Bkp en cours », base non
 // chiffrée, droits du rc, migration) : ordinaires, même avec un code 1 ou 2 (nick en retard, sans archive, stockage presque plein…).
 function partialReportLines(readable,summary,stderr){
   const out=[];
@@ -838,10 +844,15 @@ function endMachinesLoad(seq,listEl){
 // connexion) — réutilisée, jamais un second /access en série ; null = ce chargement a déjà essayé de la lire, en vain (jamais
 // relue : son message d'erreur est rappelé) ; undefined (Rafraîchir, ← Serveurs, fin de ▶ Backup) : /access relu, une fois.
 // Affichage progressif (OQ-7 A) : les cartes sont dessinées dès /access (noms, badges de /access), « ⏳ » en guise de ligne ;
-// la réponse de /report (la seule attendue ensuite) remplit les lignes SUR PLACE quand les nicks sont ceux de /access (revue 1,
+// la réponse de la liste (la seule attendue ensuite) remplit les lignes SUR PLACE quand les nicks sont ceux de /access (revue 1,
 // B-1/E-1 : un clic, le focus, un groupe déplié par un lien rapide ne sont pas perdus). Plus de bloc « 10 dernières sauvegardes ».
+// UI 1.30.0 (borgHelperWWW 1.37.0, story 104d) : la liste lit GET /frontpage (une ligne par nick lisible, facettes gardées par le serveur :
+// aucun Report à l'affichage) au lieu de /report. `state` ok : ligne à jour ; stale : ligne PRÉCÉDENTE gardée, marquée « ⏳ » (recalcul en
+// fond) ; pending : pas encore de ligne (« ⏳ » seul). Tant qu'une carte n'est pas ok : relecture toutes les 2 s, au plus 60 s, puis
+// message et bouton Rafraîchir (Q104d-2 A). Rafraîchir relit les facettes (OQ-3 A).
 async function loadMachines(seed){
   const seq=++machinesLoadSeq;
+  stopFrontPoll();
   loadStorage();   // UI 1.26.0 : bloc « Stockages », chargé à part (jamais attendu par la liste)
   const errEl=document.getElementById('machinesError');
   const listEl=document.getElementById('machinesList');
@@ -853,68 +864,144 @@ async function loadMachines(seed){
     const access=seed!==undefined ? seed : await loadMyAccess();
     if(seed===null && accessError) addMachinesError(accessError);   // /access de ce chargement en échec : son message, sans le relire
     if(seq!==machinesLoadSeq) return;
-    // Autorisation par groupes active : ne demander à Report QUE les nicks où l'utilisateur a au
-    // moins un droit de lecture — jamais 'ALL' (qui échouerait en bloc, fail-closed côté serveur, dès
-    // qu'UN SEUL nick configuré lui est inaccessible). Un nick sans aucun droit n'apparaît ainsi
-    // jamais dans la liste, exactement comme s'il n'existait pas pour cet utilisateur.
-    let nickParam='ALL';
+    // Autorisation par groupes active : la liste des nicks lisibles vient de /access (cartes « ⏳ » dessinées d'avance) ; /frontpage ne
+    // sert, côté serveur, que les nicks lisibles par l'appelant — jamais un nick sans droit, ni dessiné ni nommé.
     if(access && access.groups_auth_enabled){
       const readable=Object.keys(access.nicks).filter(n=>access.nicks[n].level!=='none').sort();
       if(readable.length===0){
         listEl.innerHTML='<p class="hint">Aucun serveur accessible avec vos droits actuels.</p>';
         jumpEl.innerHTML=''; return;
       }
-      nickParam=readable.join(',');
     }
-    // Cartes de /access (les nicks lisibles) avant la réponse de /report ; /access indisponible : liste dessinée à la réponse.
+    // Cartes de /access (les nicks lisibles) avant la réponse de /frontpage ; /access indisponible : liste dessinée à la réponse.
     const early=(access && access.nicks) ? Object.keys(access.nicks).filter(n=>access.nicks[n].level!=='none').sort() : [];
     let probed=false;
     if(early.length){ drawMachineList(early,null); probePullNicks(); probed=true; }   // UI 1.28.0 (story 118) : jamais attendue
-    const r=await apiCall('GET','/report',{nick:nickParam,offline:'true',json:'true'},false);
+    let r=await apiCall('GET','/frontpage',{},false);
+    if(r.httpStatus===304 && seq===machinesLoadSeq) r=await apiCall('GET','/frontpage',{},false,undefined,{cache:'reload'});   // 304 alors que rien n'est encore affiché : relue SANS en-tête conditionnel
     if(seq!==machinesLoadSeq) return; // un rafraîchissement plus récent a eu lieu entre-temps
     if(r.httpStatus===401) return;
-    if(r.exitcode===undefined || r.httpStatus>=500 || (!r.stdout && r.stderr)){
+    if(r.httpStatus===304){ addMachinesError('Erreur : réponse « inchangé » sans état à garder'); listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={}; return; }
+    if(r.httpStatus>=500 || r.httpStatus===undefined || (!r.nicks && (r.stderr || r.exitcode!==undefined || r.detail!==undefined))){
       addMachinesError('Erreur : '+respError(r));
       listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={};   // cartes « ⏳ » dessinées : jamais laissées sans réponse
       return;
     }
-    let parsed;
-    try{ parsed=JSON.parse(r.stdout); }
-    catch(e){ addMachinesError('Réponse Report illisible : '+r.stdout.slice(0,200)); listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={}; return; }
-    const summary=parsed.summary||{};
-    const nicks=Object.keys(summary).filter(n=>n!=='Totaux').sort();
+    if(!r.nicks || typeof r.nicks!=='object'){ addMachinesError('Réponse /frontpage illisible'); listEl.textContent=''; jumpEl.innerHTML=''; machineCardsByNick={}; return; }
+    const summary={}, states={}, lives={};
+    Object.keys(r.nicks).forEach(n=>{ const e=r.nicks[n]||{}; states[n]=e.state||'pending'; lives[n]=e.live||null; if(e.row) summary[n]=e.row; });
+    const nicks=Object.keys(r.nicks).sort();
     // Rapport partiel (revue 1 E-4, précisé en revue 2 R2-1) : liste dessinée ET raison dite, à la suite des messages déjà posés
-    partialReportLines(early,summary,r.stderr).forEach(addMachinesError);
+    partialReportLines(early,r.nicks,(r.errors||[]).join('\n')).forEach(addMachinesError);
     if(nicks.length===0){
-      listEl.innerHTML='<p class="hint">Aucun serveur déclaré dans le fichier de conf.</p>';
+      // UI 1.30.0 : une liste vide AVEC une erreur du serveur (fichier de conf ou droits illisibles) n'est pas « aucun serveur déclaré »
+      const hasErr=(r.errors||[]).some(l=>String(l).startsWith('[ERREUR]'));
+      listEl.innerHTML=hasErr ? '<p class="hint">Liste des serveurs indisponible — voir l\'erreur ci-dessus.</p>'
+                              : '<p class="hint">Aucun serveur déclaré dans le fichier de conf.</p>';
       jumpEl.innerHTML=''; machineCardsByNick={}; return;
     }
-    if(early.length===nicks.length && early.every((n,i)=>n===nicks[i])) nicks.forEach(n=>{ fillMachineCard(n,summary[n]); });   // mêmes nicks : sur place
-    else redrawMachineList(nicks,summary);   // sinon la liste de Report fait foi, comme avant
+    if(early.length===nicks.length && early.every((n,i)=>n===nicks[i])) nicks.forEach(n=>{ fillMachineCard(n,summary[n],states[n],lives[n]); });   // mêmes nicks : sur place
+    else redrawMachineList(nicks,summary,states,lives);   // sinon la liste du serveur fait foi, comme avant
     if(!probed) probePullNicks();
+    startFrontPoll(seq,states,lives);
   } finally { endMachinesLoad(seq,listEl); }
+}
+
+// ── Relecture des cartes en recalcul (UI 1.30.0, story 104d, Q104d-2 A) ───────────────────────────────────────────────────────────
+// Une carte `pending` (pas de ligne) ou `stale` (ligne précédente, « ⏳ ») est relue toutes les FRONT_POLL_MS (2 s) par GET /frontpage?nick=…
+// (ces nicks seuls) jusqu'à ce que le serveur dise `ok`, au plus FRONT_POLL_MAX_MS (60 s) depuis le chargement : au-delà, un message
+// invite à Rafraîchir (un Bkp ou un Index en cours du nick retarde le recalcul — jamais en boucle). Horloge et minuterie par uiNow/uiLater/
+// uiCancel (injectables). Arrêtée par tout nouveau chargement de la liste, une autre page, la déconnexion.
+const FRONT_POLL_MS=2000, FRONT_POLL_MAX_MS=60000;
+function uiNow(){ return Date.now(); }
+function uiLater(fn,ms){ return setTimeout(fn,ms); }
+function uiCancel(t){ clearTimeout(t); }
+let frontPoll=null;   // {seq, start, timer, nicks:Set}
+function setFrontHint(text){
+  const el=document.getElementById('machinesPending'); if(!el) return;
+  el.textContent=text; el.hidden=!text;
+}
+function stopFrontPoll(){
+  if(frontPoll && frontPoll.timer!==null) uiCancel(frontPoll.timer);
+  frontPoll=null; setFrontHint('');
+}
+// Un nick dont le Bkp est VIVANT n'est pas relu (sa ligne ne peut pas être refaite avant la fin du Bkp : jamais compté dans les 60 s, jamais
+// de message « Rafraîchir » trompeur) : sa carte dit « ⏳ Bkp en cours : ligne mise à jour à sa fin », et la fin du Bkp (pollAccess ->
+// reloadMachineCard -> addFrontPoll) le remet en relecture.
+function liveNote(l){   // UI 1.30.0 : le nick ne peut pas être recalculé tant que son Bkp ou son Index tourne
+  if(!l) return '';
+  if(l.bkp_running===true) return 'Bkp en cours : ligne mise à jour à sa fin';
+  if(l.index_running===true) return 'Index en cours : ligne mise à jour à sa fin';
+  return '';
+}
+function bkpLive(l){ return liveNote(l)!==''; }
+function startFrontPoll(seq,states,lives){
+  const ns=Object.keys(states).filter(n=>states[n]!=='ok' && !bkpLive(lives && lives[n]));
+  setFrontHint('');   // un nouveau chargement efface le message d'expiration du précédent
+  if(!ns.length) return;
+  frontPoll={seq,start:uiNow(),timer:null,nicks:new Set(ns)};
+  scheduleFrontPoll();
+}
+function addFrontPoll(nick){   // fin de Bkp (reloadMachineCard) : un nick de plus à relire
+  setFrontHint('');   // la relance efface le message d'expiration resté affiché
+  if(frontPoll){ frontPoll.nicks.add(nick); return; }
+  frontPoll={seq:machinesLoadSeq,start:uiNow(),timer:null,nicks:new Set([nick])};
+  scheduleFrontPoll();
+}
+function scheduleFrontPoll(){
+  const p=frontPoll; if(!p) return;
+  if(uiNow()-p.start>=FRONT_POLL_MAX_MS){
+    const left=[...p.nicks].sort();
+    frontPoll=null;
+    setFrontHint('Mise à jour en cours côté serveur ('+left.join(', ')+') — cliquez sur Rafraîchir pour relire les lignes.');
+    return;
+  }
+  p.timer=uiLater(()=>{ frontPollTick(p); },FRONT_POLL_MS);
+}
+async function frontPollTick(p){
+  if(frontPoll!==p) return;
+  p.timer=null;
+  if(p.seq!==machinesLoadSeq || currentViewId!=='view-machines' || !getApiKey()){ stopFrontPoll(); return; }
+  const asked=[...p.nicks];   // figé AVANT l'attente : un nick ajouté pendant la requête (fin de Bkp) n'est jamais jugé « disparu » par une réponse qui ne l'a pas demandé
+  const r=await apiCall('GET','/frontpage',{nick:asked.join(',')},false);
+  if(frontPoll!==p) return;   // chargement plus récent, déconnexion
+  if(r.httpStatus===401) return;
+  if(r.httpStatus!==304 && r.nicks && typeof r.nicks==='object'){   // 304 : inchangé, l'état affiché est gardé
+    asked.forEach(n=>{
+      const e=r.nicks[n];
+      if(!e){ p.nicks.delete(n); return; }   // nick plus lisible ou disparu : plus attendu
+      fillMachineCard(n,e.row||null,e.state,e.live);   // sans ligne (pending) : la note d'un Bkp/Index vivant, ou le texte neutre
+      if(e.state==='ok') p.nicks.delete(n);
+      else if(bkpLive(e.live)) p.nicks.delete(n);   // Bkp vivant : plus relu (la fin du Bkp le remet en relecture)
+    });
+  }
+  if(!p.nicks.size){ stopFrontPoll(); return; }
+  scheduleFrontPoll();
 }
 
 // Liste de Report différente de celle de /access : redessin complet, sans perdre un lancement en cours (bouton « Lancement… » :
 // ▶ Backup déjà confirmé) ni un groupe déplié à l'écran par un lien rapide (revue 1 de la story 104).
-function redrawMachineList(nicks,summary){
+function redrawMachineList(nicks,summary,states,lives){
   const listEl=document.getElementById('machinesList');
   const launching=new Set(Array.from(listEl.querySelectorAll('.bkp-now-btn')).filter(b=>b.textContent!=='▶ Backup').map(b=>b.dataset.nick));
   const opened=new Set(Array.from(listEl.querySelectorAll('.rc-group')).filter(g=>!g.querySelector('.rc-group-body').hidden).map(g=>g.dataset.prefix));
-  drawMachineList(nicks,summary);
+  drawMachineList(nicks,summary,states,lives);
   Array.from(listEl.querySelectorAll('.bkp-now-btn')).forEach(b=>{ if(launching.has(b.dataset.nick)){ b.disabled=true; b.textContent='Lancement…'; } });
   Array.from(listEl.querySelectorAll('.rc-group')).forEach(g=>{ if(opened.has(g.dataset.prefix) && g.querySelector('.rc-group-body').hidden) showRcGroup(g,false); });
 }
 
-// Ligne de Report d'une carte « ⏳ » mise en place SUR PLACE : ligne, titre (badge de retard, rouge si erreur `***`), lien rapide,
-// signe d'erreur du groupe. Les boutons de la carte ne sont jamais touchés. Carte déjà remplie (fin de Bkp vue pendant l'attente,
-// reloadMachineCard) ou disparue : rien.
-function fillMachineCard(nick,s){
+// Ligne d'une carte « ⏳ » mise en place SUR PLACE : ligne, titre (badge de retard, rouge si erreur `***`), lien rapide,
+// signe d'erreur du groupe. Les boutons de la carte ne sont jamais touchés. Carte déjà remplie à jour (fin de Bkp vue pendant l'attente,
+// reloadMachineCard) ou disparue : rien. UI 1.30.0 (story 104d) : une ligne « ⏳ » PÉRIMÉE (state stale : ligne précédente en attendant le
+// recalcul) est aussi remplacée — par la nouvelle, ou par elle-même quand le serveur la dit toujours périmée ; state : ok | stale | pending.
+function fillMachineCard(nick,s,state,live){
   const card=machineCardsByNick[nick];
-  if(!card || !card.isConnected || !s) return;
-  const pend=card.querySelector('.card-row-pending'); if(!pend) return;
+  if(!card || !card.isConnected) return;
+  const pend=card.querySelector('.card-row-pending, .card-row-stale'); if(!pend) return;
+  const note=state!=='ok' ? liveNote(live) : '';
+  if(!s){ pend.outerHTML=machineRowHtml(null,false,note); return; }   // pas de ligne (pending) : note du Bkp/Index vivant, ou texte neutre (la note disparue est retirée)
   const isErr=(s['nom']||'').startsWith('***');
-  pend.outerHTML=machineRowHtml(s);
+  pend.outerHTML=machineRowHtml(s,state==='stale',note);
   const h3=card.querySelector('h3');
   h3.innerHTML=machineHeadHtml(nick,s,machineCardLabels[nick]); h3.className=isErr?'nick-err':'';
   syncMachineErr(nick,card,isErr);
@@ -925,9 +1012,9 @@ function syncMachineErr(nick,card,isErr){
   if(grp) rcGroupRefresh(grp);   // groupe replié : signe d'erreur à jour
 }
 
-// Liste des serveurs et barre de liens rapides pour ces nicks (triés). summary null : cartes sans ligne (« ⏳ », avant /report) ;
-// sinon lignes de Report, nom en erreur (`***`) rouge.
-function drawMachineList(nicks,summary){
+// Liste des serveurs et barre de liens rapides pour ces nicks (triés). summary null : cartes sans ligne (« ⏳ », avant la liste) ;
+// sinon lignes de résumé, nom en erreur (`***`) rouge ; states (UI 1.30.0) : état de chaque ligne (stale : marquée « ⏳ »).
+function drawMachineList(nicks,summary,states,lives){
   const listEl=document.getElementById('machinesList');
   const jumpEl=document.getElementById('machinesJump');
   const passes=getPassphrases();
@@ -938,7 +1025,7 @@ function drawMachineList(nicks,summary){
     const s=summary?summary[nick]:null;
     const isErr=!!s && (s['nom']||'').startsWith('***');
     errFlags[nick]=isErr;
-    return machineCardHtml(nick,s,!!passes[nick],isErr,label);
+    return machineCardHtml(nick,s,!!passes[nick],isErr,label,!!states && states[nick]==='stale',(!!states && states[nick]!=='ok') ? liveNote(lives && lives[nick]) : '');
   };
   // UI 1.25.0 (story 86b) : mode dossier — un groupe par fichier de conf, cartes titrées du nick nu ; mode -C : liste plate
   const groups=nickGroups(nicks,rcOrder());
@@ -1046,18 +1133,23 @@ function rcGroupRefresh(el){
 function machineHeadHtml(nick,s,label){
   return `${label===undefined?escapeHtml(nick):`<span title="${escapeAttr(nick)}">${escapeHtml(label)}</span>`} ${s?badgeFor(s['depuis']):''} ${plainDbBadge(nick)} <span class="state-badges" data-nick="${escapeAttr(nick)}">${stateBadges(nick)}</span>`;
 }
-function machineRowHtml(s){
-  return s ? `<tr>
-            <td>${escapeHtml(s['date derniere']||'—')}</td>
+function machineRowHtml(s,stale,note){
+  // stale (UI 1.30.0, story 104d) : ligne PRÉCÉDENTE gardée pendant le recalcul de la facette du nick — « ⏳ » devant la date, jamais une ligne
+  // sans marque qui ne serait plus à jour (OQ-1 A, OQ-2 A). note : « Bkp/Index en cours : ligne mise à jour à sa fin » — le nick ne sera recalculé qu'à sa fin
+  if(!s) return note ? `<tr class="card-row-pending"><td colspan="7"><span aria-hidden="true">⏳</span> ${escapeHtml(note)}</td></tr>`
+                     : '<tr class="card-row-pending"><td colspan="7"><span aria-hidden="true">⏳</span> état en cours de chargement…</td></tr>';
+  const title=note ? note+' (ligne du dernier calcul)' : 'Mise à jour en cours : ligne du dernier calcul, remplacée dès qu\'il est refait';
+  return `<tr${stale?' class="card-row-stale"':''}>
+            <td>${stale?`<span class="stale-mark" role="img" aria-label="${escapeAttr(note||'mise à jour en cours')}" title="${escapeAttr(title)}">⏳</span> `:''}${stale&&note?`<span class="stale-note">${escapeHtml(note)}</span><br>`:''}${escapeHtml(s['date derniere']||'—')}</td>
             <td>${escapeHtml(s['depuis']||'—')}</td>
             <td>${escapeHtml(s['duree']||'—')}</td>
             <td>${escapeHtml(s['taille']||'—')}</td>
             <td>${escapeHtml(s['recuperable']||'—')}</td>
             <td>${escapeHtml(s['reste']||'—')}</td>
             <td>${escapeHtml(s['modifications']||'—')}</td>
-          </tr>` : '<tr class="card-row-pending"><td colspan="7"><span aria-hidden="true">⏳</span> état en cours de chargement…</td></tr>';
+          </tr>`;
 }
-function machineCardHtml(nick,s,hasPass,isErr,label){
+function machineCardHtml(nick,s,hasPass,isErr,label,stale,note){
     return `
       <div class="machine-card card" style="margin-bottom:14px">
         <div class="machine-head">
@@ -1071,7 +1163,7 @@ function machineCardHtml(nick,s,hasPass,isErr,label){
         </div>
         <table>
           <tr><th>Dernière</th><th>Depuis</th><th>Durée</th><th>Taille dédup.</th><th>Récupérable</th><th>Espace restant</th><th>Modifs</th></tr>
-          ${machineRowHtml(s)}
+          ${machineRowHtml(s,stale,note)}
         </table>
         <div class="pass-row">
           <span class="pill">🔑 passphrase : ${hasPass?'✓ enregistrée pour la session':'non renseignée — à saisir sur la page du serveur'}</span>
@@ -1079,18 +1171,21 @@ function machineCardHtml(nick,s,hasPass,isErr,label){
       </div>`;
 }
 
-// Fin de Bkp (UI 1.19.0) : recharge la carte d'un seul serveur (rapport hors ligne ; UI 1.29.0 : sans historique, la carte n'en a plus).
+// Fin de Bkp (UI 1.19.0) : recharge la carte d'un seul serveur (UI 1.29.0 : sans historique, la carte n'en a plus ; UI 1.30.0 : ligne de
+// GET /frontpage?nick=… — recalcul pas encore fait : ligne précédente marquée « ⏳ », relue comme celles de la liste).
 async function reloadMachineCard(nick){
   const old=machineCardsByNick[nick]; if(!old || !old.isConnected) return;
-  const r=await apiCall('GET','/report',{nick,offline:'true',json:'true'},false);
-  let s=null;
-  try{ s=(JSON.parse(r.stdout).summary||{})[nick]; }catch(e){}
-  if(!s || !old.isConnected) return;
+  const r=await apiCall('GET','/frontpage',{nick},false);
+  if(r && r.httpStatus===304) return;   // inchangé : la carte affichée est gardée
+  const e=r && r.nicks && r.nicks[nick];
+  const s=e && e.row;
+  if(!s || !old.isConnected){ if(e && e.state!=='ok' && !bkpLive(e.live)) addFrontPoll(nick); return; }
   const isErr=(s['nom']||'').startsWith('***');
   // UI 1.25.0 : titre tel que la liste l'a dessiné (nick nu en mode dossier), jamais relu sur un /access plus récent
-  const tmp=document.createElement('div'); tmp.innerHTML=machineCardHtml(nick,s,!!getPassphrase(nick),isErr,machineCardLabels[nick]).trim();
+  const tmp=document.createElement('div'); tmp.innerHTML=machineCardHtml(nick,s,!!getPassphrase(nick),isErr,machineCardLabels[nick],e.state==='stale',e.state!=='ok' ? liveNote(e.live) : '').trim();
   const card=tmp.firstElementChild; old.replaceWith(card); machineCardsByNick[nick]=card;
   syncMachineErr(nick,card,isErr);
+  if(e.state!=='ok' && !bkpLive(e.live)) addFrontPoll(nick);
 }
 
 // Relecture de /access toutes les 30 s (UI 1.19.0) sur la liste et la page d'un serveur, onglet visible :

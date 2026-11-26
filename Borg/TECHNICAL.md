@@ -4248,6 +4248,7 @@ La `schema_version` ne change **pas** à chaque release — seulement lors d'un 
 | `DIFF_DB_SCHEMA_VERSION` (maximale comprise) | `11` (base écrite : `DIFF_DB_BASE_SCHEMA_VERSION` = `11`, 1.0.164) |
 | `CACHE_DB_SCHEMA_VERSION` (maximale comprise) | `2` (base écrite : `CACHE_DB_BASE_SCHEMA_VERSION` = `1`) |
 | `SCOPE_CACHE_DB_SCHEMA_VERSION` (borgHelperWWW, maximale comprise) | `2` (base écrite : `SCOPE_CACHE_DB_BASE_SCHEMA_VERSION` = `1`) |
+| `PAGECACHE_DB_SCHEMA_VERSION` (borgHelperWWW, 1.37.0 : `pagecache.db`) | `2` (maximale comprise = base écrite ; une table d'un schéma plus ancien ou aux colonnes inattendues est recréée : pur cache, seul ce fichier est touché) |
 
 ### Migrations diff.db — table de correspondance version ↔ action
 
@@ -4637,8 +4638,28 @@ carte (`loadHistoryInline` et le bloc « 10 dernières sauvegardes » n'existent
   retard, sans archive, stockage presque plein, Bkp en cours). Les messages s'ajoutent (`addMachinesError`, une ligne chacun,
   `#machinesError{white-space:pre-line}`) : « Serveur inconnu ou inaccessible… » et « droits/périmètre indisponibles » ne sont jamais
   remplacés.
+- *UI 1.30.0 (story 104d)* : la liste lit `GET /frontpage` au lieu de `/report` — voir « Page de garde à facettes » plus bas.
 - *Fin de Bkp pendant le chargement* : `pollAccess` appelle `requestCardReload(nick)` : liste en chargement (`machinesLoading`) → nick noté
   dans `machinesReloadAfter`, `reloadMachineCard` après la mise à jour finale (`endMachinesLoad`) ; sinon aussitôt.
+
+**Page de garde à facettes (UI 1.30.0, borgHelperWWW 1.37.0, story 104d), côté navigateur.** `loadMachines` appelle `GET /frontpage` (sans `nick` :
+le serveur ne sert que les nicks lisibles) et en tire `summary[nick]` (la `row`) et `states[nick]` (`ok`/`stale`/`pending`) ; les cartes de `/access`
+sont remplies SUR PLACE comme en 1.29.0 (`fillMachineCard(nick,row,state)`) ou la liste est redessinée (`redrawMachineList(nicks,summary,states)`) quand
+les nicks diffèrent. `machineRowHtml(s,stale)` : une ligne `stale` est `<tr class="card-row-stale">` avec `<span class="stale-mark" role="img"
+aria-label="mise à jour en cours">⏳</span>` devant la date — la ligne précédente n'est JAMAIS affichée sans marque (OQ-1 A, OQ-2 A) ; `pending` : la ligne
+`card-row-pending` d'avant (« ⏳ état en cours de chargement… »). `fillMachineCard` remplace aussi une ligne `card-row-stale` (sélecteur
+`.card-row-pending, .card-row-stale`) : une ligne `ok` déjà posée (carte rechargée par `reloadMachineCard`) n'est jamais touchée.
+*Relecture* (Q104d-2 A) : `startFrontPoll(seq,states)` (nicks non `ok`) puis `scheduleFrontPoll` : une minuterie de `FRONT_POLL_MS` (2000) qui
+appelle `frontPollTick` — `GET /frontpage?nick=<ces nicks>` (liste `asked` FIGÉE avant l'attente : un nick ajouté par une fin de Bkp pendant la requête n'est jamais jugé « disparu »),
+`fillMachineCard` pour chaque ligne reçue, un nick `ok`, disparu ou à **Bkp vivant** (`live.bkp_running`) sort de l'ensemble (la fin du Bkp, vue par `pollAccess`, le remet : `reloadMachineCard` -> `addFrontPoll`) ;
+une 304 (`apiCall` : `{httpStatus:304, notModified:true}`, jamais lue comme JSON) garde l'état affiché ; `startFrontPoll` et `addFrontPoll` effacent le message d'expiration ; `machineRowHtml(s,stale,bkp)` : carte à Bkp vivant
+« ⏳ Bkp en cours : ligne mise à jour à sa fin » ; liste vide AVEC `[ERREUR]` : « Liste des serveurs indisponible » (jamais « Aucun serveur déclaré ») ;
+fini quand l'ensemble est vide ; au-delà de `FRONT_POLL_MAX_MS` (60000) depuis le chargement : `setFrontHint` (région `#machinesPending`,
+`role="status"`) invite à Rafraîchir — jamais de boucle. Horloge et minuterie par `uiNow`/`uiLater`/`uiCancel` (le test les remplace : aucun délai
+réel). `stopFrontPoll` : nouveau `loadMachines`, `showView` d'une autre page, `logout` ; `frontPollTick` ne fait rien (et arrête) si la vue ou le chargement ont changé.
+`reloadMachineCard` (fin de Bkp) lit `GET /frontpage?nick=` : ligne `ok` posée ; `stale` posée marquée puis `addFrontPoll(nick)` ; `pending` : carte gardée, `addFrontPoll`.
+Le test (`borgHelperWWW_ui_test.js`) simule `/frontpage` à partir de la réponse de Report du décor (`h.front`, états par nick `h.states`) et une horloge simulée
+(`mkClock`) : états, relecture à 2 s, 29 relectures avant 60 s puis message, Rafraîchir, arrêts (autre page, nouveau chargement, déconnexion, erreur passagère), fin de Bkp.
 
 **Titre (UI 1.15.0).** Fonction pure `pageTitle(état)` ; `syncUrl()` fixe `document.title` à chaque
 synchro, y compris pendant `routeApplying` (rejeu d'une adresse), et **après** `pushState` : posé
@@ -5163,6 +5184,82 @@ story).
 
 **Garde-fou anti-croissance** : miroir exact de la politique de `_RESPONSE_CACHE` — `DELETE FROM
 scope_cache` entièrement dès que la table dépasse 500 lignes (`_scope_cache_put`), pas de LRU.
+
+### Page de garde : facettes (`pagecache.db`, story 104d)
+
+Étude et mesures : `work/s104/etude.md` (§ 3-4 conception, § 4.6 sécurité, § 7 risques). Avant : une seule réponse « ALL » de `Report -o -j` en cache
+(`_RESPONSE_CACHE`), périmée par n'importe quel nick ou 5 min, jamais rangée si un nick était en code 2 — 4-10 s de CPU à presque chaque affichage à 30
+nicks. Maintenant : une **facette** par unité qui change ensemble, **aucun Report à l'affichage**.
+
+| Facette | Contenu | Validité | Calculée par | Gardée |
+|---|---|---|---|---|
+| **F1** ligne d'un nick | `Report -n a,b,c -o -j --summary` : ligne de résumé + `raw` (104c) | empreinte du nick (`_facet_fp`) ; filet 24 h ; erreur : 5 min (« passphrase absente » : 1 h) | fil de recalcul (watcher 30 s, ou requête), un sous-processus `nice` par rc et lot de 10, délai `_FACET_TIMEOUT` (300 s) | mémoire + table `facet` |
+| **F2** état vivant | dépôt local présent, place libre locale, Bkp en cours (`_bkp_state`, mention de Report) | jamais gardé | service, sondes bornées (`_bounded_probe`) | — |
+| **F3** heure | « depuis », retard (`***`) | jamais gardée | service : `report_age_mark` sur `raw` | — |
+| **F4** `/access` | état de construction, dernier Index, dernier Bkp, ops, bases en clair | empreinte du nick + cache.db, fantôme, index-last.json | service, `_access_cached` | mémoire |
+| **F5** `/storage` | vue d'un ensemble de nicks lisibles | empreinte de ces nicks (`_storage_fp`) ET moins de `_FACET_F5_TTL` (300 s : `df` vivants) ; jamais une vue en erreur | requête (ou, après un changement d'empreinte, fil de recalcul pour un ensemble DEMANDÉ dans les 10 dernières minutes, 50 au plus) | **mémoire seule** (jamais `pagecache.db` : étiquettes de montage) |
+
+**Base** `PAGECACHE_DB` (`BORGHELPERWWW_PAGECACHE_DB` / `--pagecache-db` / `pagecache_db`, défaut `<CACHE_DIR du maître>/<préfixe>-pagecache.db` : le nom n'a pas de « - »
+avant « cache », comme `scopecache.db`, jamais celui d'une base de nick) : `ensure_pagecache_db()` au démarrage (`_open_db` rôle `admin` : création 0600 par
+`_db_create_file`, O_EXCL ; `db_meta`/`_check_set_meta`, `PAGECACHE_DB_SCHEMA_VERSION` = 2 ; `PRAGMA table_info(facet)` validé à chaque ouverture, schéma plus ancien : `DROP TABLE facet` puis recréée, schéma plus récent : intacte et mémoire seule) ; table `facet(nick, kind, fingerprint, computed_at REAL, body TEXT NULL,
+computing_until REAL NULL, lease_by TEXT NULL, PRIMARY KEY(nick, kind))`, `kind` `f1` (nick exposé ; une ligne `f5`, clé `*<16 hex>`, n'est jamais écrite : F5 est en mémoire). **Pur cache** : fichier illisible,
+corrompu ou d'un schéma plus récent -> `[WARN]` (dit une fois), `_PC_OK[0]=False`, facettes en mémoire seulement, JAMAIS d'arrêt (contrairement à scopecache.db) ; **jamais figé** : `_pc_usable()`
+revalide (`ensure_pagecache_db`) au plus toutes les `_PC_RETRY_EVERY` (60 s, horloge `_FACET_MONO`) — une erreur passagère au démarrage de plusieurs workers (`database is locked`) ne coûte
+qu'une minute ; base supprimée à chaud (`no such table`, `_pc_reset`) : tables recréées au nouvel essai. Un corps de base qui n'est pas un objet JSON est écarté (lecture et `_facets_prime`).
+Deux ouvreurs seulement (`ensure_pagecache_db`, `_pc_run`), fermés par `try/finally` (garde AST : `_SCG_SEEN_WWW` = 30) ; aucune ouverture de fichier hors SQLite. Une ligne sans `body` est un bail seul.
+`_facets_purge` (à chaque passage du watcher) retire les lignes de nicks absents du rc (jamais quand la liste des nicks est vide ou qu'un rc est indisponible) et celles d'une sorte inconnue.
+
+**Empreinte F1** (`_facet_fp(nick)`, 32 hex, jamais un chemin ni un réglage lisible) : format ; pour `diff.db` et `history.db` : inode, date en ns, taille, et `-wal` (de taille 0
+= absent, comme `_cache_fingerprint`, story 127) ; condensé des réglages du nick et de `[DEFAULT]` (`_facet_rc_digest`) : les clés `PASS|SECRET|TOKEN|DSN|KEY` n'y entrent que par leur **présence** (« posée » /
+« vide » : jamais la valeur ni un condensé d'elle — ajouter ou retirer une passphrase change la ligne et le badge 🔓, la corriger sans changer sa présence est reprise par les 5 min des facettes d'erreur) ;
+version, date et taille du binaire borgHelper ; **citation de CE nick** par l'état d'alerte des stockages (`_facet_alert_cites(db)` : nicks cités par un état `triggered`, relu seulement quand le fichier
+change — inode, date, taille —, jamais la date globale du fichier : un Bkp d'un autre nick réécrit le fichier sans changer l'empreinte de celui-ci) ; présence de `BORGHELPERC_RUNTIME_PASSPHRASE`.
+Contrôles (un par cas d'écriture) : Bkp, Index, Prune, DelBkp, IdxPurge, DbEncrypt, reconstruction (inode : même taille et même date), édition du rc (nick, `[DEFAULT]` RÉEL fusionné par `cfgread`, clé
+ajoutée), binaire (version, date, taille), `-wal` non vide (connexion ouverte, `wal_autocheckpoint=0`), `rtp`, présence de chaque sorte de clé secrète, citation du nick ; sans effet : lecture seule `mode=ro`,
+`-wal` vide posé ou retiré, valeur d'une clé secrète, alerte réécrite pour un autre nick. Limite dite : deux écritures qui laisseraient date ET taille inchangées dans le même tic échapperaient à l'empreinte
+(le filet de 24 h les reprend).
+
+**Corps** (`_facet_body`) : liste blanche `_FRONT_FIELDS` (`nom`, `date derniere`, `depuis`, `duree`, `derniere`, `taille`, `recuperable`, `reste`, `modifications`) — les objets
+`stockage` (étiquette de montage…), `client_absent`, `bkp_*` n'y entrent jamais ; messages d'erreur expurgés (`_facet_scrub(text, known)` : préfixes connus du nick — dossier des bases, dépôt —, URL `ssh://…`/`file:/…`, chemins absolus, en `~`, à espace jusqu'au nom de fichier, relatifs à deux
+composants -> `<chemin>` ; une date « 2026/11/23 » et « GB/jour » restent) ; ce qui dépend de l'heure ou de
+l'état vivant en est RETIRÉ : `raw` (`last_date`, `max_age_bkp`), `reste` décomposé (`tok` : jeton de taille de `df`, `rest` : suite « — ⚠ stockage presque plein — 🔌 client absent… »,
+`was_absent`, `local`, `quota`), `mark` (autre cause de `***` que le retard : alerte de stockage). Une ligne calculée pendant un Bkp du nick (`bkp_en_cours`) n'est jamais rangée ; celle d'un nick dont un VOISIN du même dépôt sauvegarde (`bkp_voisin`) l'est, SANS la mention « ⏳ Bkp de X… »
+(`_facet_strip_neighbor` : elle nomme le voisin) ; dépôt local à chemin inconnu (marqueur `{`) : `local` faux, « reste » et marque de la facette gardés tels quels ; `nopass` : l'erreur dit « passphrase absente ».
+Nick seul dont le lancement échoue (rc invalide, délai) : `_facet_error_body` (« *** nick » + « ⚠ cause » expurgée, son `[ERREUR]` dans `errors`, `errf`).
+
+**Service** (`_frontpage_build`, route `GET /frontpage`, `_front_row`) : par nick lisible (`_storage_nicks(request,'/frontpage')` : droits ; noms de `/access` acceptés — `_facet_skip` écarte ALL, DEFAULT, « Totaux » et le vide, `_facet_bad` les noms qui casseraient `-n a,b,c` : jamais lancés, ligne d'erreur dite) : empreinte, `_facet_lookup` (mémoire,
+puis la ligne de la base si plus récente : autre worker), F2 (`_front_live` : `_bkp_state`, `_repo_live` = `repoLocalAbsent` de borgHelper + `statvfs`, bornés : `_mount_state(dossier parent du dépôt)` une sonde de montage mémorisée `_FACET_MOUNT_MEMO` (5 s), au plus `_FRONT_STUCK_MAX` (3) sondes figées attendues par requête — compte porté par une `ContextVar`, jamais une durée ; montage figé : `('ok', None)`), ligne = F1 + F3 + F2 dans l'ordre de
+`report_offline` (retard `***<nick>`, puis dépôt absent `*** <nick>`, puis autres causes `***<nick>` ; place libre vivante sauf quota et dépôt distant ; mention du Bkp vivant par
+`_bkp_live`/`_bkp_live_mark` de borgHelper en processus, jamais une seconde mise en forme). `state` `ok`/`stale`/`pending` ; facette absente/périmée et nick calculable : mise en file
+**prioritaire**, fil réveillé. `ETag` = condensé du contenu servi (empreintes, F2 et F3 résolus : « depuis » avance, l'ETag aussi) ; `If-None-Match` (faible compris) : 304.
+La route est dispensée de `_check_group_access` (`/frontpage` dans `_ROUTE_LEVELS` : niveau 1) : un `nick` hors droits est ignoré, jamais un 403 qui le nommerait ; rien d'un nick
+sans droit n'est lu (empreinte comprise). Erreurs de périmètre (`_storage_nicks`) : préfixées `[ERREUR] ` (l'UI ne retient que ces lignes). `If-None-Match` : liste, `W/`, `*`. `/report` est inchangé.
+
+**Recalcul** (`_facets_scan` à chaque passage du watcher, `_facet_enqueue`, `_facet_worker` : un fil démon par processus, lancé au premier besoin ; `_facet_drain` le tire à la main dans
+les contrôles) : nick dont la facette est absente, périmée, ancienne (24 h) ou en erreur (5 min) ET **calculable** (`_facet_stable` : aucun Bkp vivant, aucun `index-running.lock` tenu par un
+vivant) -> file. `_facet_take` : jusqu'à `_FACET_BATCH` (10) nicks du même rc ; `_facet_run_batch` : empreintes relevées AVANT, **bail par nick** (`_facet_lease`, sous `BEGIN IMMEDIATE` : lecture puis
+écriture atomiques entre workers), un `_facet_compute` : `_exec_borghelper('report', …, ['-o','-j','--summary'])` sous `_NICE_CALL` (`nice -n 10` devant l'argv ; mode dossier : `_exec_dir`, donc rc nettoyés et
+noms exposés, `raw` renommé par `_expose_json`) et `_TIMEOUT_CALL` = `_FACET_TIMEOUT` (300 s, `_call_timeout()` : jamais `TIMEOUT` 3600 s ni illimité), `_facet_ingest` : rangée nick par nick SI l'empreinte n'a pas
+bougé pendant le calcul et si le nick est resté calculable. Lot de plus d'un nick sans réponse exploitable (`_FacetWhole` : sortie sans `summary` ; HTTP 504/403) : **dichotomie** récursive (au plus 2n − 1
+lancements ; les sains rangés) jusqu'au nick seul, qui reçoit sa facette d'erreur (`_facet_error_body`). Lancement impossible (OSError) : rien rangé. **Délai (504)** : jamais de dichotomie (`_facet_timeout` : chaque nick local du lot est sondé par `_facet_nick_frozen` — `_mount_state` du dossier parent puis sonde bornée du dépôt —, les figés écartés sans sous-processus, les autres relancés UNE fois ; `ctx['probed']`) ; signal (code négatif) : aucun nick bissecté ; `_FACET_SOLO` : nick dont le dernier essai a échoué au lancement, pris SEUL par `_facet_take` et SONDÉ (`_facet_nick_frozen`) avant son lancement (figé : `_facet_failure` passager, aucun sous-processus) ; `_FACET_FAILS` : échecs passagers consécutifs de code ≥ 0 d'un nick (`_FACET_FAILS_MAX` = 3 : au 3e, facette d'erreur ; signal, 504, 5xx, montage figé : jamais comptés ; remis à zéro quand une ligne sans erreur est rangée) ; temps total du lot `_FACET_BATCH_BUDGET` (600 s, `_FACET_MONO`) ; bail renouvelé par `_facet_renew` avant chaque lancement ; `_facet_run_batch` écarte après le bail les nicks dont une facette à jour est déjà rangée, `_facet_enqueue` est sans effet tant que `_facet_leased` ; `_facet_failure` : cause passagère + bonne ligne antérieure = rien rangé. Échec, ligne calculée pendant un Bkp : report d'essai
+`_FACET_RETRY` (300 s, `_FACET_DEFER`) ; empreinte changée : refaite au passage suivant.
+**Bail** : `computing_until` + `lease_by` = `pid:début` du détenteur (`_facet_holder`, `_pid_alive_start` : règle de `_lock_holder`) ; tenu = non échu, pas au-delà de « maintenant +
+`_FACET_LEASE_SPAN` » (420 s : horloge reculée = libre) et détenteur vivant ; libre = échu, processus mort, PID repris (début différent), ou ce processus lui-même (restant d'un lot interrompu) ; un détenteur
+illisible reste tenu (prudence). `_facet_db_put` ne touche JAMAIS au bail, `_facet_unlease` ne lève que celui de ce processus (même échéance ET même détenteur). F5 et base inutilisable : bail en mémoire.
+Âge négatif d'une facette (horloge reculée) : due. Démarrage :
+`_facets_prime` relit la base (page tout de suite, seules les facettes périmées sont refaites). Le nick « Totaux » (ligne de totaux du tableau de Report) n'est jamais lancé ni servi.
+Horloges `_FACET_NOW` (murale) / `_FACET_MONO` (monotone) injectables : aucun contrôle ne dépend du temps réel, aucune attente murale dans le code des facettes (contrôle de source).
+
+**Retard : une seule règle.** Le watcher (`_check_overdue`) lit le seuil par `_overdue_max_age` = `report_max_age` de borgHelper (illisible : 25.0) et décide par `report_age_mark` : fin de la seconde
+règle (`_max_age_bkp`, supprimée) ; contrôle de source (aucune fonction ni littéral `'MAX_AGE_BKP'` dans WWW hors contrôles). **Décision de l'utilisateur (Q104d-3)** : un seuil `<= 0`, `-inf` ou `nan` n'envoie AUCUNE
+alerte de retard au watcher (push ni Sentry : `not max_age>0` -> retour, avant tout) ; Report garde sa marque `***` (borgHelper inchangé) ; les facettes de la page de garde suivent Report (`report_age_mark` sur `raw`).
+Avant la 104d, `_max_age_bkp` ramenait `<= 0` à 25 : un seuil `0` alertait après 25 h, il n'alerte plus du tout.
+
+**Plusieurs workers.** `pagecache.db` partagée (`BEGIN IMMEDIATE`) ; mémoire = accélérateur ; deux workers qui voient la même facette périmée : un seul prend le bail. **Sécurité** : voir README
+« Page de garde : /frontpage » ; contrôles « … (story 104d) » du `--selftest` (35 : base 0600, empreintes, états, 30 nicks, lots, filet 24 h, droits et secrets, heure et état vivant, raw exposé, `/access`, `/storage`,
+sources, bout en bout sur le bac, mode dossier réel ; revue 1 : lot empoisonné (dichotomie, délai, passphrase absente), baux à détenteur, base des facettes (nouvel essai, suppression à chaud, purge), expurgation par forme,
+voisin et marqueur `{`, noms de section, file de la route, branches d'ingestion, état vivant RÉEL (Popen espion, sondes de montage), câblage de fond (fil, worker, watcher), 401 et droits par périmètre, F5 en mémoire,
+`/access` (erreurs jamais gardées, composantes), ETag, seuil de retard du watcher). Aucun ne dépend de la vitesse de la machine : horloges injectées, sonde bornée simulée, attentes par condition.
 
 ### `GET /access` — liste des serveurs filtrée aux droits de l'utilisateur
 
@@ -6159,7 +6256,7 @@ Vérifié : `push_selftest` 54/54 ; essai réel (Bkp réussi sur un host « éch
 `_bkp_status_watcher_pass` pour chaque nick après les réclamations début/fin. Dernière archive via
 `BorgHelperDB.last_archive_stat` (borgHelper 1.0.119 : `archive_stats`, plus récente `archive_date`,
 jamais de création de base), âge via `_archive_age_hours` (heure locale naïve, comme `d2DateNSince` de
-Report), seuil `_max_age_bkp(cfg)` (`MAX_AGE_BKP`, défaut 25, illisible/≤0 → 25). Silence si : envoi push
+Report), seuil `_overdue_max_age(cfg)` (`report_max_age` de borgHelper : `MAX_AGE_BKP`, défaut 25, illisible → 25 ; depuis 1.37.0 un seuil ≤ 0, `-inf` ou `nan` ne notifie jamais). Silence si : envoi push
 indisponible, aucune archive, âge ≤ seuil, Bkp en cours (`bkp_running` : ligne `bkp_status` non finie de
 moins de `BKP_STATUS_TIMEOUT` ; 1.31.5 : `_bkp_state(nick)['bkp_running']`, état de Status — un Bkp tué sans rien de vivant
 ne suspend plus l'alerte), aucun abonné aux échecs de ce host (`_push_subscriptions_for(nick,'error')`)
