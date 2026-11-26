@@ -34,6 +34,35 @@ chmod +x /usr/local/bin/borgHelper
 
 ---
 
+## Docker
+
+`docker-compose.yml` (à la racine du dépôt) est un **exemple** qui lance `borgHelperWWW` dans un conteneur `python:3.13-slim`
+(voir « `borgHelperWWW` — API HTTP »). Il n'y a pas d'image à construire : au démarrage de chaque conteneur créé, la commande
+installe `openssh-client` et `tzdata` (apt, seulement si ssh manque), `prettytable` (pip), télécharge borg, puis copie
+`borgHelper`, l'UI, le service worker et Chart.js dans `/opt/borghelper` et lance la **version autonome** de `dist/`
+(bibliothèque standard seule, aucun fastapi/uvicorn à installer). Réseau requis à la création du conteneur ; un simple `restart`
+ne réinstalle rien.
+
+- **Chemins hôte à adapter** : le dépôt Borg (monté en lecture seule sur `/app`), le dossier de configuration (`/config`, lecture seule)
+  et les dépôts borg (`/repos/…`) ; les clés SSH des dépôts distants sont un exemple laissé en commentaire.
+- **Configuration** : dans le dossier de config, `borghelperrc` (le rc) et `borghelperwww.conf` (modèle : `borghelperwww.conf.example`,
+  avec `cfgfile = /config/borghelperrc` et une `api_key` longue et aléatoire), **en `chmod 600`** (passphrase et clé d'API en clair).
+  Dans le rc, utiliser les chemins vus du conteneur : `CACHE_DIR = /data/cache` (volume persistant `borghelper-data`) et
+  `BORG_REPO = /repos/…`.
+- **Port** : publié sur `127.0.0.1:8000` seulement (pas de TLS : un reverse proxy devant pour une exposition réseau).
+  Interface : `http://127.0.0.1:8000/`, santé : `/healthz` (sans clé).
+- **borg 1.4.5** : binaire autonome officiel des mainteneurs (méthode « Standalone Binary » de la documentation de borg),
+  choisi selon l'architecture (x86_64 ou aarch64), téléchargé dans `/data/borg-bin` puis **vérifié par sha256 épinglé** avant
+  installation dans `/usr/local/bin/borg` ; un fichier invalide est supprimé et le démarrage échoue. Version et sha256 sont les
+  variables `BORG_VERSION`, `BORG_SHA256_X86_64` et `BORG_SHA256_AARCH64` du service, à mettre à jour ensemble depuis la page de
+  release. La signature OpenPGP n'est pas vérifiée. Ce binaire se décompresse dans `/tmp` : le `/tmp` du conteneur doit être
+  exécutable et avoir environ 100 Mo libres.
+- **Dépôts borg montés, jamais copiés** : une copie garde le même ID de dépôt et fausse le cache et `security` de borg
+  (`~/.cache/borg`, `~/.config/borg`, gardés dans deux volumes persistants).
+- **Python 3.13, pas 3.14** : la version autonome de `dist/` ne fonctionne pas sous 3.14.
+
+---
+
 ## Fichier de configuration
 
 Par défaut : `~/.borghelperrc`  

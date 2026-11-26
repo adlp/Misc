@@ -1,0 +1,158 @@
+# borgHelperWWW dans un conteneur (image officielle python) — EXEMPLE, tous les chemins hôte sont À ADAPTER.
+#
+# Choix :
+#  - Version AUTONOME de borgHelperWWW (dist/, bibliothèque standard seule) : aucun fastapi/uvicorn/pydantic à installer,
+#    seul `prettytable` (requis par borgHelper) passe par pip. Alternative : le borgHelperWWW d'origine, avec
+#    `pip install fastapi uvicorn pydantic` (voir README.md, « borgHelperWWW — API HTTP / Prérequis »), plus dépendant
+#    des versions de ces paquets.
+#  - Python 3.13 et pas 3.14 : la version autonome (dist/) ne fonctionne pas sous 3.14 (couche compat/pydantic.py).
+#  - borg 1.4.5 : binaire autonome officiel des mainteneurs (méthode « Standalone Binary » de
+#    https://borgbackup.readthedocs.io/en/stable/installation.html), téléchargé au démarrage puis vérifié par sha256
+#    épinglé (voir `environment` et la commande) ; borgHelper exige borg >= 1.2 dans le PATH.
+#  - Le dépôt Borg (borgHelper, borgHelperWWW_ui.html, dist/…) est monté en lecture seule ; la commande en copie les
+#    fichiers utiles dans /opt/borghelper (la version autonome cherche borgHelper, l'UI, le service worker et
+#    vendor/chartjs à côté d'elle).
+#  - apt (ssh, tzdata), pip et le téléchargement de borg tournent au démarrage de CHAQUE conteneur créé (réseau requis) ;
+#    un simple `restart` du même conteneur ne réinstalle rien. Le binaire borg vérifié est gardé dans /data/borg-bin
+#    (volume persistant) : un conteneur recréé ne le retélécharge pas. Pour figer l'installation : construire une image
+#    dédiée avec les mêmes commandes.
+#
+# Avant le premier lancement, sur l'hôte :
+#   - créer le dossier de config (/srv/borghelper/config) avec `borghelperrc` (le rc de borgHelper) et
+#     `borghelperwww.conf` (modèle : borghelperwww.conf.example), puis `chmod 600` sur les deux (passphrase et clé d'API
+#     en clair dedans) ;
+#   - dans le rc, utiliser les chemins VUS DU CONTENEUR : CACHE_DIR = /data/cache ; BORG_REPO = /repos/machine1 ;
+#     (nick distant : voir le montage SSH commenté plus bas) ;
+#   - dans borghelperwww.conf : `cfgfile = /config/borghelperrc` et `api_key = <longue clé aléatoire>` (sans api_key,
+#     une clé est tirée au hasard à chaque démarrage et affichée sur stderr : `docker compose logs`).
+#
+# Lancement : docker compose up -d     Interface : http://127.0.0.1:8000/    Santé : /healthz (sans clé)
+
+services:
+  borghelperwww:
+    image: python:3.13-slim          # glibc >= 2.35 requis par l'asset borg arm64 : vrai pour bookworm et trixie
+    container_name: borghelperwww
+    restart: unless-stopped
+    init: true                       # PID 1 = tini : signaux relayés, zombies récoltés (borg lance des sous-processus)
+    stop_grace_period: 30s           # le serveur relaie le signal d'arrêt aux commandes en cours, puis SIGKILL
+    ports:
+      - "127.0.0.1:8000:8000"        # port d'écoute de borgHelperWWW (défaut 8000) ; publié en local seulement
+                                     # (pas de TLS : mettre un reverse proxy devant pour une exposition réseau)
+    environment:
+      TZ: Europe/Paris               # à adapter (fuseau des dates affichées et des alertes de retard)
+      PYTHONUNBUFFERED: "1"          # journal immédiat dans `docker compose logs`
+      PIP_ROOT_USER_ACTION: ignore
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      # borg : binaire autonome officiel. À mettre à jour ENSEMBLE (version et les deux sha256) depuis la page de release
+      # https://github.com/borgbackup/borg/releases (assets borg-linux-glibc231-x86_64 et borg-linux-glibc235-arm64-gh).
+      BORG_VERSION: "1.4.5"
+      BORG_SHA256_X86_64: c8457f70660064d0f45b38283ab4cc65b342970012013201d3aec713a75898fb
+      BORG_SHA256_AARCH64: aae37546320810969d2f3cb41a23ec6b86f7fa1c5f868e18f10285978bc977e7
+      BORGHELPERWWW_CONF: /config/borghelperwww.conf   # fichier de conf ini (cfgfile, api_key…), monté plus bas
+      BORGHELPERWWW_HOST: 0.0.0.0    # dans le conteneur : écoute sur toutes les interfaces (défaut 127.0.0.1 = inaccessible)
+      BORGHELPERWWW_PORT: "8000"
+      # Derrière un reverse proxy de l'hôte, l'IP vue par le conteneur est celle de la passerelle Docker : pour que
+      # X-Forwarded-For soit pris en compte dans le journal, la lister ici (défaut 127.0.0.1) :
+      # BORGHELPERWWW_TRUSTED_PROXIES: 172.16.0.0/12
+      #
+      # Sentry : désactivé par défaut (aucun DSN dans l'image ; borgHelper lit BORGHELPERC_SENTRY_DSN, puis le fichier
+      # BORGHELPERC_SENTRY_FILE, puis /usr/local/etc/borghelper-sentry). Pour l'activer : décommenter la ligne ci-dessous
+      # ET ajouter `sentry-sdk` au pip install de la commande. Pour le couper : ne pas définir cette variable
+      # (ou BORGHELPERC_SENTRY_FILE vers un fichier vide).
+      # BORGHELPERC_SENTRY_DSN: "https://clé@oXXXX.ingest.sentry.io/XXXX"
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        # 1) ssh pour les dépôts distants, fuseaux horaires
+        if ! command -v ssh >/dev/null 2>&1; then
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends openssh-client tzdata
+          rm -rf /var/lib/apt/lists/*
+        fi
+        # 1 bis) borg : binaire autonome officiel (PyInstaller), choisi selon l'architecture.
+        # - Il se décompresse dans /tmp (dossiers _MEI*) : le /tmp du conteneur doit être exécutable (pas noexec) et avoir
+        #   ~100 Mo libres. borgHelper gère déjà les _MEI* laissés par un borg tué.
+        # - Vérification par le sha256 épinglé ci-dessus (la signature OpenPGP .asc existe pour x86_64, non vérifiée ici :
+        #   gnupg et la clé alourdiraient le conteneur).
+        # - Autre méthode : pip install "borgbackup==1.4.5" (sdist seul, compilé sur place ; il faut alors, par apt :
+        #   build-essential pkg-config libacl1-dev libssl-dev liblz4-dev libzstd-dev libxxhash-dev).
+        case "$$(uname -m)" in
+          x86_64)  BORG_ARCH=x86_64;  BORG_ASSET=borg-linux-glibc231-x86_64;  BORG_SHA256="$${BORG_SHA256_X86_64:?}" ;;
+          aarch64) BORG_ARCH=aarch64; BORG_ASSET=borg-linux-glibc235-arm64-gh; BORG_SHA256="$${BORG_SHA256_AARCH64:?}" ;;
+          *) echo "erreur : architecture $$(uname -m) non prise en charge (x86_64 ou aarch64 seulement)" >&2; exit 1 ;;
+        esac
+        BORG_CACHED="/data/borg-bin/borg-$${BORG_VERSION:?}-$${BORG_ARCH}"
+        mkdir -p /data/borg-bin
+        borg_sha_ok() { printf '%s  %s\n' "$$BORG_SHA256" "$$1" | sha256sum -c --status -; }
+        if [ -f "$$BORG_CACHED" ] && borg_sha_ok "$$BORG_CACHED"; then
+          echo "borg $$BORG_VERSION ($$BORG_ARCH) : binaire du cache vérifié"
+        else
+          rm -f "$${BORG_CACHED:?}" "$${BORG_CACHED:?}.part"
+          echo "borg $$BORG_VERSION ($$BORG_ARCH) : téléchargement de $$BORG_ASSET"
+          python3 - "https://github.com/borgbackup/borg/releases/download/$${BORG_VERSION}/$${BORG_ASSET}" "$${BORG_CACHED:?}.part" <<'PY'
+        import shutil, sys, urllib.request
+        with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2], "wb") as f:
+            shutil.copyfileobj(r, f)
+        PY
+          if ! borg_sha_ok "$${BORG_CACHED:?}.part"; then
+            rm -f "$${BORG_CACHED:?}.part"
+            echo "erreur : sha256 de $$BORG_ASSET différent de celui attendu, fichier supprimé" >&2
+            exit 1
+          fi
+          mv -f "$${BORG_CACHED:?}.part" "$${BORG_CACHED:?}"
+        fi
+        cp "$$BORG_CACHED" /usr/local/bin/borg.new
+        chmod 755 /usr/local/bin/borg.new
+        mv -f /usr/local/bin/borg.new /usr/local/bin/borg
+        borg --version
+        # 2) seule dépendance Python hors bibliothèque standard (cryptography, facultative, accélère seulement le Web Push)
+        python3 -c 'import prettytable' 2>/dev/null || pip install --no-cache-dir prettytable
+        # 3) copie de travail : borgHelper, UI, service worker, Chart.js, et la version autonome de borgHelperWWW
+        mkdir -p /opt/borghelper/vendor
+        cp -L /app/borgHelper /app/borgHelperWWW_ui.html /app/borgHelperWWW_sw.js /opt/borghelper/
+        ln -sf borgHelper /opt/borghelper/borgHelper.py
+        cp -RL /app/vendor/chartjs /opt/borghelper/vendor/
+        cp -L /app/dist/borgHelperWWW /opt/borghelper/borgHelperWWW
+        # 4) premier plan (exec) : borgHelperWWW devient le processus du conteneur
+        exec python3 /opt/borghelper/borgHelperWWW
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s             # apt + pip + téléchargement de borg au premier démarrage
+    volumes:
+      # --- Dépôt Borg (contient borgHelper, l'UI, dist/) : lecture seule ---
+      - /opt/src/Borg:/app:ro    # à adapter : chemin hôte du dépôt git Borg
+
+      # --- Dépôts borg d'exemple (lecture/écriture : borg y pose ses verrous) ---
+      # Un dépôt borg se MONTE, il ne se copie JAMAIS : une copie garde le même ID de dépôt et fait
+      # perdre la cohérence du cache et de security de borg (~/.cache/borg, ~/.config/borg).
+      - /srv/borg/repo-machine1:/repos/machine1        # à adapter : BORG_REPO = /repos/machine1 dans le rc
+      - /srv/borg/repo-machine2:/repos/machine2        # à adapter : BORG_REPO = /repos/machine2 dans le rc
+
+      # --- Configuration (lecture seule) : borghelperrc + borghelperwww.conf ---
+      # chmod 600 sur l'hôte (passphrase et clé d'API en clair).
+      - /srv/borghelper/config:/config:ro              # à adapter
+
+      # --- Bases borgHelper (cache.db, history.db, pagecache.db, scopecache.db, verrous…) : persistant ---
+      # = CACHE_DIR = /data/cache dans le rc. Reconstructible par réindexation, mais long : à garder.
+      - borghelper-data:/data
+
+      # --- cache et security de borg du compte du conteneur (root) : persistant ---
+      # Sans eux, borg refait son cache à chaque création du conteneur et redemande de valider l'ID des dépôts.
+      - borg-cache:/root/.cache/borg
+      - borg-config:/root/.config/borg
+
+      # --- Dépôts distants (ssh://…) : clé SSH en lecture seule, À ADAPTER (exemple, laissé en commentaire) ---
+      # - /srv/borghelper/ssh/id_ed25519:/root/.ssh/id_ed25519:ro
+      # - /srv/borghelper/ssh/known_hosts:/root/.ssh/known_hosts:ro
+      # (sur l'hôte : chmod 600 sur la clé ; adapter au BORG_RSH / SSH_* du rc, voir README.md)
+
+volumes:
+  borghelper-data:
+  borg-cache:
+  borg-config:

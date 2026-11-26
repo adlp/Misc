@@ -1,5 +1,16 @@
 # Changelog — borgHelper
 
+## Documentation (Docker) — exemple docker-compose.yml, borg 1.4.5 binaire autonome vérifié — 2026-11-26
+
+Documentation et exemple de déploiement seulement : aucun code de `borgHelper`, `borgHelperWWW` ni de l'UI changé (aucune des trois versions bumpée).
+
+- `docker-compose.yml` (nouveau, exemple) : `borgHelperWWW` autonome (`dist/`) dans `python:3.13-slim`, port `127.0.0.1:8000`, bases dans le volume `borghelper-data`
+  (`CACHE_DIR = /data/cache`), dépôts borg montés (jamais copiés), configuration montée en lecture seule (`chmod 600`).
+- borg : binaire autonome officiel 1.4.5 (x86_64 ou aarch64 selon `uname -m`), téléchargé dans `/data/borg-bin` et vérifié par sha256 épinglé (`BORG_VERSION`,
+  `BORG_SHA256_X86_64`, `BORG_SHA256_AARCH64`) avant installation ; fichier invalide supprimé, démarrage en erreur ; pas de borg Debian (apt ne sert qu'à `openssh-client` et `tzdata`).
+- README : section « Docker » (après « Installation »). Validé par `docker compose config -q` et `sh -n` sur le script ; sections borg du script exécutées avec un
+  `python3` factice (cache valide, téléchargement au mauvais hash, bon hash) ; aucun conteneur lancé, aucun binaire téléchargé.
+
 ## borgHelperWWW 1.37.0, UI 1.30.0 — Page de garde : caches à facettes (pagecache.db), recalcul en fond, un nick modifié = une ligne recalculée — 2026-11-24
 
 Story 104d (étude `work/s104/etude.md` § 3-4 ; demande de l'utilisateur du 2026-11-23 : « caches partiels ou globaux, à facettes ; entrées modifiées au plus une fois par jour,
