@@ -1,5 +1,24 @@
 # Changelog — borgHelper
 
+## UI 1.31.0 — Graphiques de la page Historique : même échelle temporelle — 2026-12-01
+
+Story 132 (demande de l'utilisateur du 2026-12-01 : « les graphs d'une page tous à la même échelle temporelle, qu'ils commencent tous à la même date »). UI seule : `borgHelper`
+et `borgHelperWWW` inchangés (versions non bumpées). Avant : chaque graphique bornait son axe X à SES données (story 67 : « axe borné aux dates des données ») ; les sources
+(taille du dépôt, Prune, archives) ayant des débuts et fins différents, les cinq axes différaient. Maintenant : « axe borné aux dates des données de la page ».
+
+- **Plage commune** = union des dates lisibles de `/repohistory` (`updated_at`, UTC) et de `/archivehistory` (`archive_date`, heure locale), calculée une fois par chargement
+  (`loadCharts`, avant tout dessin, aucun appel réseau en plus) et passée aux cinq graphiques ; une source en erreur ou sans ligne ne compte pas, des lignes servies avec
+  « Données partielles » comptent, une date illisible est écartée de l'axe et de la plage ; une seule date sur la page, **à la minute près** (étendue de la plage < 60 s, ex. une mesure et une archive à 30 s d'écart) : fenêtre d'un jour centrée sur le milieu de la plage pour les cinq (étendue ≥ 60 s : plage avec marge). Rien gardé d'un
+  chargement (ou d'un nick) à l'autre. Plage jamais étendue jusqu'à « maintenant » (décision de l'utilisateur) : un graphique à l'historique court est tassé à droite.
+- Masquer une série par la légende ne recadre que l'axe Y ; graphique sans donnée : message inchangé, hors du calcul de la plage.
+- **Alignement visuel (décision Q132-1)** : axe Y de largeur fixe commune (88 px), `offset` identique sur les cinq (barres comme lignes), marge de 3 % de l'étendue (en temps)
+  aux deux bouts, marge automatique de Chart.js coupée (`autoPadding`, propre au rayon des points de chaque graphique) et remplacée par un `layout.padding` identique
+  (10 px réservés à droite) ; les marqueurs peuvent déborder de 10 px de la zone de tracé de chaque côté (`clip`), car la marge en temps ne garantit rien en pixels sur un canvas
+  étroit. Mesuré avec la vraie Chart.js sur canvas simulé de 800 et de 360 px de large : mêmes `scales.x.min/max`, une même date à ≤ 1 px d'un graphique à l'autre (800 px), même
+  largeur d'axe Y, points, croix « gain inconnu » et barres de 8 px des extrémités visibles. Pas vérifié dans un navigateur réel.
+- `borgHelperWWW_ui_test.js` : plage commune (sources décalées, une source en erreur, graphique vide, dates illisibles, données partielles, une date, rechargement), vraie
+  Chart.js (bornes identiques, ≤ 1 px, largeur d'axe Y, série masquée, marqueurs des extrémités visibles à 800 et 360 px) ; contrôle de version 1.31.0.
+
 ## Documentation (Docker) — exemple docker-compose.yml, borg 1.4.5 binaire autonome vérifié — 2026-11-26
 
 Documentation et exemple de déploiement seulement : aucun code de `borgHelper`, `borgHelperWWW` ni de l'UI changé (aucune des trois versions bumpée).

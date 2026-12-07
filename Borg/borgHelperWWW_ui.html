@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.30.0 -->
+<!-- UI_VERSION: 1.31.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -1436,12 +1436,45 @@ function _installDateAdapter(){   // Chart peut arriver du CDN de repli après c
   Chart._adapters._date.override(_dateAdapter());
   dateAdapterReady=true;
 }
-// Axe X temporel borné aux dates des données ; une seule date : fenêtre d'un jour centrée, une graduation à cette date.
-function _timeAxis(ts,extra){
-  const ax=Object.assign({type:'time',bounds:'data',time:{minUnit:'second'},ticks:{maxRotation:0,autoSkipPadding:12}},extra||{});
-  const u=[...new Set(ts)];
-  if(u.length===1){ ax.min=u[0]-432e5; ax.max=u[0]+432e5; ax.time={unit:'minute'}; ax.ticks={...ax.ticks,source:'data'}; }
+// Axe X temporel commun à toute la page (UI 1.31.0, story 132) : `range` = {min,max} calculé une fois par loadCharts sur les
+// dates lisibles de /repohistory et /archivehistory (_commonTimeRange) ; les cinq graphiques reçoivent la même plage, une petite
+// marge (3 % de l'étendue, en temps : pas une garantie en pixels, voir _alignedCfg) aux deux bouts, `offset` identique partout (jamais celui,
+// dépendant des données, des barres). Une seule date sur la page (étendue < 60 s, à la minute près) : fenêtre d'un jour centrée sur le milieu de la plage, une graduation à cette date.
+// Sans plage (branche atteinte seulement quand aucune date n'est lisible sur la page) : axe borné aux données du graphique
+// (`bounds:'data'`), sans fenêtre d'un jour.
+function _timeAxis(range,extra){
+  const ax=Object.assign({type:'time',time:{minUnit:'second'},offset:false,grid:{offset:false},ticks:{maxRotation:0,autoSkipPadding:12}},extra||{});
+  if(range && isFinite(range.min) && isFinite(range.max)){
+    if(range.max-range.min<60000){ const c=Math.round((range.min+range.max)/2);   // « une seule date » : à la minute près
+      ax.min=c-432e5; ax.max=c+432e5; ax.time={unit:'minute'}; ax.ticks={...ax.ticks,source:'data'}; }
+    else { const pad=Math.max(1000,Math.round((range.max-range.min)*0.03)); ax.min=range.min-pad; ax.max=range.max+pad; }
+  } else ax.bounds='data';
   return ax;
+}
+// Axe Y : largeur fixe commune aux cinq graphiques (le début de la zone de tracé ne dépend plus des graduations de l'axe).
+function _yAxis(extra){
+  return Object.assign({afterFit:scale=>{ scale.width=88; }},extra||{});
+}
+// Alignement des cinq graphiques : Chart.js réserve sinon à droite (et en haut) une marge selon le rayon des points du graphique
+// (autoPadding), donc propre à chacun ; la zone de tracé est la même partout (padding identique : 10 px réservés à droite, pour
+// qu'un marqueur de l'extrémité ne soit pas coupé par le bord du canvas). La marge de _timeAxis (en temps, non en pixels) ne
+// garantit rien sur un canvas étroit : les marqueurs peuvent déborder de 10 px de la zone de tracé de chaque côté (clip).
+function _alignedCfg(cfg){
+  cfg.options.layout={autoPadding:false,padding:{left:0,top:0,bottom:0,right:10}};
+  cfg.data.datasets.forEach(d=>{ d.clip={left:10,right:10,top:10,bottom:10}; });
+  return cfg;
+}
+// Plage commune de la page : plus ancienne et plus récente des dates lisibles de /repohistory (updated_at, UTC) et
+// /archivehistory (archive_date, heure locale) ; une source en erreur ou sans ligne ne compte pas (lignes servies avec
+// `partial` : comptées) ; null si aucune date lisible. Recalculée à chaque chargement, rien gardé d'une page à l'autre.
+function _commonTimeRange(repoR,archR){
+  let min=null, max=null;
+  [[repoR,'updated_at',true],[archR,'archive_date',false]].forEach(([r,key,utc])=>{
+    let p; try{ p=_parseHistoryResponse(r); }catch(e){ return; }
+    if(!p.rows) return;
+    _datedRows(p.rows,key,utc).forEach(d=>{ if(min===null||d.t<min) min=d.t; if(max===null||d.t>max) max=d.t; });
+  });
+  return min===null?null:{min,max};
 }
 // Titre d'infobulle : date du point (heure locale ISO), « (supprimée) » pour une archive retirée (pruned).
 function _tsTitle(pts){
@@ -1509,9 +1542,11 @@ async function loadCharts(nick){
 
   // Chaque graphique finit TOUJOURS dessiné ou remplacé par un message — jamais un indicateur de
   // chargement laissé en place (exception de Chart.js, réponse inattendue...).
-  _safeRender(()=>_renderRepoSizeAndPruneGainCharts(repoR),['chartRepoSize','chartPruneGain']);
-  _safeRender(()=>_renderArchiveSizeChart(archR),['chartArchiveSize']);
-  ARCHIVE_EXTRA_CHARTS.forEach(id=>_safeRender(()=>_renderArchiveExtraChart(id,archR),[id]));
+  // UI 1.31.0 (story 132) : plage de dates commune, calculée une fois avant tout dessin, passée aux cinq graphiques.
+  let range=null; try{ range=_commonTimeRange(repoR,archR); }catch(e){}
+  _safeRender(()=>_renderRepoSizeAndPruneGainCharts(repoR,range),['chartRepoSize','chartPruneGain']);
+  _safeRender(()=>_renderArchiveSizeChart(archR,range),['chartArchiveSize']);
+  ARCHIVE_EXTRA_CHARTS.forEach(id=>_safeRender(()=>_renderArchiveExtraChart(id,archR,range),[id]));
   // UI 1.23.0 (A87) : lignes servies malgré une erreur (code 1, ex. history.db illisible : mesures absentes) -> graphique dessiné
   // ET l'erreur dite dessous — jamais présenté comme complet.
   [[repoR,['chartRepoSize','chartPruneGain']],[archR,['chartArchiveSize',...ARCHIVE_EXTRA_CHARTS]]].forEach(([r,ids])=>{
@@ -1567,7 +1602,7 @@ function _parseHistoryResponse(r){
   return {rows:parsed.rows,baseline};
 }
 
-function _renderRepoSizeAndPruneGainCharts(r){
+function _renderRepoSizeAndPruneGainCharts(r,range){
   if(chartRepoSizeInstance){ chartRepoSizeInstance.destroy(); chartRepoSizeInstance=null; }
   if(chartPruneGainInstance){ chartPruneGainInstance.destroy(); chartPruneGainInstance=null; }
   const note=document.getElementById('chartPruneGainNote'); note.hidden=true; note.textContent='';
@@ -1593,7 +1628,7 @@ function _renderRepoSizeAndPruneGainCharts(r){
   const pointStyles=pts.map(p=>p.row.op==='prune'?'triangle':(p.row.op==='index'?'rect':'circle'));
   const serie=key=>pts.map(p=>({x:p.t,y:p.row[key]}));
   _hideChartMsg('chartRepoSizeMsg','chartRepoSize');
-  chartRepoSizeInstance=new Chart(document.getElementById('chartRepoSize'), {
+  chartRepoSizeInstance=new Chart(document.getElementById('chartRepoSize'), _alignedCfg({
     type:'line',
     data:{
       datasets:[
@@ -1604,13 +1639,13 @@ function _renderRepoSizeAndPruneGainCharts(r){
     },
     options:{
       responsive:true,
-      scales:{x:_timeAxis(pts.map(p=>p.t)),y:{ticks:{callback:v=>_fmtBytes(v)}}},
+      scales:{x:_timeAxis(range),y:_yAxis({ticks:{callback:v=>_fmtBytes(v)}})},
       plugins:{tooltip:{callbacks:{title:_tsTitle(pts),label:ctx=>{
         const row=pts[ctx.dataIndex].row;
         return ctx.dataset.label+': '+_fmtBytes(ctx.parsed.y)+' ('+row.op+')';
       }}}}
     }
-  });
+  }));
 
   // Graphique 2 : gain Prune, calculé côté client uniquement à partir des mêmes lignes repohistory
   // (pas de second appel) — pour chaque ligne op='prune', delta = unique_csize de la ligne précédente
@@ -1641,17 +1676,17 @@ function _renderRepoSizeAndPruneGainCharts(r){
       borderColor:'#c0392b',backgroundColor:'#c0392b',showLine:false,pointStyle:'crossRot',pointRadius:8,pointBorderWidth:2});
     const byDs=[gains,unknown];
     _hideChartMsg('chartPruneGainMsg','chartPruneGain');
-    chartPruneGainInstance=new Chart(document.getElementById('chartPruneGain'), {
+    chartPruneGainInstance=new Chart(document.getElementById('chartPruneGain'), _alignedCfg({
       type:'bar',
       data:{datasets},
       options:{
         responsive:true,
-        scales:{x:_timeAxis([...gains,...unknown].map(g=>g.t)),y:{ticks:{callback:v=>_fmtBytes(v)}}},
+        scales:{x:_timeAxis(range),y:_yAxis({ticks:{callback:v=>_fmtBytes(v)}})},
         plugins:{tooltip:{callbacks:{
           title:items=>{ const g=items.length?byDs[items[0].datasetIndex][items[0].dataIndex]:null; return g?_fmtTs(g.t):''; },
           label:ctx=>ctx.datasetIndex===1?'Prune : '+UNKNOWN:'Gain : '+_fmtBytes(ctx.parsed.y)}}}
       }
-    });
+    }));
     if(unknown.length){
       note.textContent=unknown.map(u=>'Prune du '+_fmtTs(u.t)+' : '+UNKNOWN+'.').join(' ');
       note.hidden=false;
@@ -1663,7 +1698,7 @@ function _renderRepoSizeAndPruneGainCharts(r){
 // après la disparition de l'archive — dessinée atténuée, infobulle suffixée « (supprimée) ».
 function _fadeFor(rows,color){ return rows.map(row=>row.pruned?color+'4D':color); }
 
-function _renderArchiveSizeChart(r){
+function _renderArchiveSizeChart(r,range){
   if(chartArchiveSizeInstance){ chartArchiveSizeInstance.destroy(); chartArchiveSizeInstance=null; }
 
   const {rows,error}=_parseHistoryResponse(r);
@@ -1680,7 +1715,7 @@ function _renderArchiveSizeChart(r){
   const pts=_datedRows(rows,'archive_date',false), prs=pts.map(p=>p.row);
   const serie=key=>pts.map(p=>({x:p.t,y:p.row[key]}));
   _hideChartMsg('chartArchiveSizeMsg','chartArchiveSize');
-  chartArchiveSizeInstance=new Chart(document.getElementById('chartArchiveSize'), {
+  chartArchiveSizeInstance=new Chart(document.getElementById('chartArchiveSize'), _alignedCfg({
     type:'line',
     data:{
       datasets:[
@@ -1691,15 +1726,15 @@ function _renderArchiveSizeChart(r){
     },
     options:{
       responsive:true,
-      scales:{x:_timeAxis(pts.map(p=>p.t)),y:{ticks:{callback:v=>_fmtBytes(v)}}},
+      scales:{x:_timeAxis(range),y:_yAxis({ticks:{callback:v=>_fmtBytes(v)}})},
       plugins:{tooltip:{callbacks:{title:_tsTitle(pts),label:ctx=>ctx.dataset.label+': '+_fmtBytes(ctx.parsed.y)}}}
     }
-  });
+  }));
 }
 
 // Un graphique par archive (fichiers modifiés / durée) — archives sans valeur
 // (null : paire non indexée, statistique absente) laissées vides plutôt que comptées à zéro.
-function _renderArchiveExtraChart(id,r){
+function _renderArchiveExtraChart(id,r,range){
   if(chartExtraInstances[id]){ chartExtraInstances[id].destroy(); delete chartExtraInstances[id]; }
   const {rows,error}=_parseHistoryResponse(r);
   if(error!==undefined){
@@ -1712,7 +1747,7 @@ function _renderArchiveExtraChart(id,r){
   const pts=_datedRows(rows,'archive_date',false), prs=pts.map(p=>p.row);
   const num=v=>(v===null||v===undefined)?null:v;
   const serie=f=>pts.map(p=>({x:p.t,y:num(f(p.row))}));
-  const xAxis=_timeAxis(pts.map(p=>p.t));
+  const xAxis=_timeAxis(range);
   let cfg, empty;
   if(id==='chartFileChanges'){
     empty=!prs.some(row=>row.files_added!=null||row.files_modified!=null||row.files_removed!=null
@@ -1727,13 +1762,13 @@ function _renderArchiveExtraChart(id,r){
          borderColor:'#6b46c1',backgroundColor:'#6b46c1',pointBackgroundColor:_fadeFor(prs,'#6b46c1'),pointBorderColor:_fadeFor(prs,'#6b46c1'),showLine:false,pointRadius:5,pointStyle:'rectRot',stack:'w1'},
         {type:'line',label:'⚠ Erreurs de lecture',data:serie(row=>row.read_errors),
          borderColor:'#1a202c',backgroundColor:'#1a202c',pointBackgroundColor:_fadeFor(prs,'#1a202c'),pointBorderColor:_fadeFor(prs,'#1a202c'),showLine:false,pointRadius:6,pointStyle:'crossRot',stack:'w2'}]},
-      options:{responsive:true,scales:{x:{...xAxis,stacked:true},y:{stacked:true,beginAtZero:true,ticks:{precision:0}}},
+      options:{responsive:true,scales:{x:{...xAxis,stacked:true},y:_yAxis({stacked:true,beginAtZero:true,ticks:{precision:0}})},
         plugins:{tooltip:{callbacks:{title:_tsTitle(pts),label:ctx=>ctx.dataset.label+' : '+(ctx.parsed.y??'—').toLocaleString()+' fichier(s)'}}}}};
   } else if(id==='chartDuration'){
     empty=!prs.some(row=>row.duration!=null);   // lignes datées seules : une valeur hors de l'axe ne se dessine pas
     cfg={type:'bar',
       data:{datasets:[{label:'Durée',data:serie(row=>row.duration),backgroundColor:_fadeFor(prs,'#2b6cb0'),barThickness:8}]},
-      options:{responsive:true,scales:{x:xAxis,y:{beginAtZero:true,ticks:{callback:v=>_fmtDuration(v)}}},
+      options:{responsive:true,scales:{x:xAxis,y:_yAxis({beginAtZero:true,ticks:{callback:v=>_fmtDuration(v)}})},
         plugins:{tooltip:{callbacks:{title:_tsTitle(pts),label:ctx=>'Durée : '+_fmtDuration(ctx.parsed.y)}}}}};
   } else throw new Error('graphique par archive inconnu : '+id);   // jamais dessiné en « Durée » par défaut
   if(empty){
@@ -1743,7 +1778,7 @@ function _renderArchiveExtraChart(id,r){
     return;
   }
   _hideChartMsg(id+'Msg',id);
-  chartExtraInstances[id]=new Chart(document.getElementById(id),cfg);
+  chartExtraInstances[id]=new Chart(document.getElementById(id),_alignedCfg(cfg));
 }
 
 document.getElementById('historyBody').addEventListener('click', e=>{

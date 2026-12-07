@@ -553,6 +553,9 @@ ${grab('_fmtTs')}
 ${grab('_dateAdapter')}
 ${grab('_installDateAdapter')}
 ${grab('_timeAxis')}
+${grab('_yAxis')}
+${grab('_alignedCfg')}
+${grab('_commonTimeRange')}
 ${grab('_tsTitle')}
 ${grab('_datedRows')}
 ${grab('_fmtBytes')}
@@ -760,12 +763,109 @@ ${grab('_renderArchiveExtraChart')}
   eq('valeurs seulement sur une ligne non datée : Durée et Fichiers modifiés -> leur message « Aucun… », rien construit pour eux',
      [eUnd,built.map(b=>b.id).sort(),charts.extra.map(id=>[cdom.byId(id).hidden,cdom.byId(id+'Msg').hidden,cdom.byId(id+'Msg').textContent.startsWith('Aucun')])],
      [null,['chartArchiveSize','chartPruneGain','chartRepoSize'],charts.extra.map(()=>[true,false,true])]);
-  // Une seule ligne : un point, axe d'un jour centré sur lui, une graduation à sa date.
-  resp={'/repohistory':ok([repoRows[0]]),'/archivehistory':ok([archRows(1)[1]])}; built.length=0;
+  // Une seule ligne par source, à la même date : un point, axe d'un jour centré sur lui, une graduation à sa date (story 132 :
+  // une seule date sur la PAGE -> fenêtre d'un jour pour les cinq graphiques).
+  const locStr=t=>{ const d=new globalThis.Date(t), p=n=>String(n).padStart(2,'0');   // archive_date (heure locale) du même instant
+    return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'.000000'; };
+  const arch1={archive_date:locStr(TU0),original_size:1100,compressed_size:650,deduplicated_size:40,files_added:0,
+               files_modified:3,files_removed:1,changed_during_backup:0,read_errors:0,duration:15,pruned:false};
+  resp={'/repohistory':ok([repoRows[0]]),'/archivehistory':ok([arch1])}; built.length=0;
   const e1=await tryLoad(); const x1=cfgOf('chartRepoSize').options.scales.x;
   eq('une seule ligne : graphiques dessinés, axe d\'un jour centré sur le point, graduation à sa date',
      [e1,built.map(b=>b.id).sort(),x1.max-TU0,TU0-x1.min,x1.ticks.source,x1.time.unit],
      [null,['chartArchiveSize','chartDuration','chartFileChanges','chartRepoSize'],432e5,432e5,'data','minute']);
+  // ── UI 1.31.0 (story 132) : même échelle temporelle sur tous les graphiques de la page ──
+  // Lectures de configuration / d'échelle : jamais d'exception si une clé manque (le code de l'UI change) — l'écart sort en FAIL du contrôle visé.
+  const opt=(o,...ks)=>ks.reduce((a,k)=>a==null?undefined:a[k],o);
+  const sxv=(c,k)=>opt(c,'scales','x',k);   // vraie Chart.js : min / max de l'axe X d'un graphique (undefined si absent)
+  const pxv=(c,t)=>{ const sc=opt(c,'scales','x'); return sc&&typeof sc.getPixelForValue==='function'?sc.getPixelForValue(t):NaN; };
+  const spreadOf=a=>Math.max(...a)-Math.min(...a);   // NaN si une valeur manque
+  const xs=()=>chartIds.filter(id=>built.some(b=>b.id===id)).map(id=>{ const x=opt(cfgOf(id),'options','scales','x')||{}; return [id,x.min,x.max]; });
+  const sameXY=a=>a.length>0 && a.every(r=>r[1]===a[0][1] && r[2]===a[0][2]);
+  const loc=(y,m,d,h,mi,sec)=>new globalThis.Date(y,m,d,h||0,mi||0,sec||0).getTime();
+  const archAt=(dates,extra)=>dates.map((d,i)=>Object.assign({archive_date:d,original_size:1000+i,compressed_size:600,deduplicated_size:50,files_added:1,
+    files_modified:2,files_removed:0,changed_during_backup:0,read_errors:0,duration:10+i,pruned:false},extra||{}));
+  const repoAt=dates=>dates.map((d,i)=>({id:i+1,op:i>0?'prune':'bkp',unique_csize:100+i,total_size:300,total_csize:200,updated_at:d}));
+  const pad=(a,b)=>Math.max(1000,Math.round((b-a)*0.03));
+  // Sources décalées : dépôt depuis janvier, archives depuis mars -> les cinq axes vont de janvier à la date la plus récente.
+  {
+    const rMin=globalThis.Date.UTC(2026,0,5,8,0,0), rMax=globalThis.Date.UTC(2026,3,20,8,0,0);
+    const aMax=loc(2026,4,2,10);   // la plus récente : une archive de mai
+    resp={'/repohistory':ok(repoAt(['2026-01-05 08:00:00','2026-04-20 08:00:00'])),'/archivehistory':ok(archAt(['2026-03-01T10:00:00.000000','2026-05-02T10:00:00.000000']))};
+    built.length=0; const e=await tryLoad(); const lo=rMin, hi=Math.max(rMax,aMax);
+    eq('plage commune, sources décalées : les cinq axes X ont les mêmes min/max = plus ancienne et plus récente date de la page (+ marge)',
+       [e,xs().length,sameXY(xs()),(xs()[0]||[])[1],(xs()[0]||[])[2]],[null,5,true,lo-pad(lo,hi),hi+pad(lo,hi)]);
+    const cs=chartIds.map(id=>opt(cfgOf(id),'options','scales')||{});
+    eq('plage commune : axe X sans offset (barres comme lignes) ni décalage de grille, axe Y de largeur fixe commune, sur les cinq',
+       [cs.map(sc=>[opt(sc,'x','offset'),opt(sc,'x','grid','offset'),opt(sc,'x','type')]),cs.map(sc=>{ const o={width:1}; const f=opt(sc,'y','afterFit'); if(typeof f!=='function') return null; try{ f(o); }catch(e){ return null; } return o.width; })],
+       [chartIds.map(()=>[false,false,'time']),chartIds.map(()=>88)]);
+    eq('plage commune : zone de tracé identique (autoPadding coupé) et marqueurs des extrémités non rognés (clip 10 px, 10 px réservés à droite), sur les cinq',
+       chartIds.map(id=>{ const c=cfgOf(id); return [opt(c,'options','layout','autoPadding'),opt(c,'options','layout','padding'),
+         (opt(c,'data','datasets')||[]).length>0&&c.data.datasets.every(d=>!!d&&!!d.clip&&['left','right','top','bottom'].every(k=>d.clip[k]===10))]; }),
+       chartIds.map(()=>[false,{left:0,top:0,bottom:0,right:10},true]));
+  }
+  // Une date sur la page « à la minute près » (matrice) : étendue < 60 s -> fenêtre d'un jour centrée sur le milieu, identique sur les cinq ;
+  // étendue >= 60 s -> plage avec marge, pas la fenêtre.
+  for(const [gap,window1j] of [[0,true],[30,true],[59,true],[60,false],[61,false]]){
+    const t0=globalThis.Date.UTC(2026,5,10,8,0,0), tA=t0+gap*1000;
+    resp={'/repohistory':ok(repoAt(['2026-06-10 08:00:00']).concat([{id:2,op:'prune',unique_csize:50,total_size:1,total_csize:1,updated_at:'2026-06-10 08:00:00'}])),
+          '/archivehistory':ok(archAt([locStr(tA)]))};
+    built.length=0; const e=await tryLoad(); const x=(xs()[0]||[]);
+    const mid=Math.round((t0+tA)/2), p=pad(t0,tA);
+    eq('plage commune, écart de '+gap+' s entre la mesure et l\'archive : '+(window1j?'fenêtre d\'un jour centrée sur le milieu':'plage avec marge, pas la fenêtre'),
+       [e,xs().length,sameXY(xs()),x[1],x[2],opt(cfgOf('chartRepoSize'),'options','scales','x','time','unit')||null],
+       window1j?[null,5,true,mid-432e5,mid+432e5,'minute']:[null,5,true,t0-p,tA+p,null]);
+  }
+  // Une source en erreur : dépôt en erreur -> deux messages, trois graphiques d'archives sur la plage des archives seule.
+  {
+    const a0=loc(2026,2,1,10), a1=loc(2026,4,2,10);
+    resp={'/repohistory':{httpStatus:500,stdout:'',stderr:''},'/archivehistory':ok(archAt(['2026-03-01T10:00:00.000000','2026-05-02T10:00:00.000000']))};
+    built.length=0; const e=await tryLoad();
+    eq('plage commune, /repohistory en erreur : les trois graphiques d\'archives sur la plage des archives seule',
+       [e,built.map(b=>b.id).sort(),sameXY(xs()),(xs()[0]||[])[1],(xs()[0]||[])[2],['chartRepoSize','chartPruneGain'].map(id=>cdom.byId(id+'Msg').className)],
+       [null,['chartArchiveSize','chartDuration','chartFileChanges'],true,a0-pad(a0,a1),a1+pad(a0,a1),['error','error']]);
+    // et l'inverse : archives en erreur -> les deux graphiques du dépôt sur la plage du dépôt
+    const r0=globalThis.Date.UTC(2026,0,5,8), r1=globalThis.Date.UTC(2026,3,20,8);
+    resp={'/repohistory':ok(repoAt(['2026-01-05 08:00:00','2026-04-20 08:00:00'])),'/archivehistory':{httpStatus:500,stdout:'',stderr:''}};
+    built.length=0; await tryLoad();
+    eq('plage commune, /archivehistory en erreur : les deux graphiques du dépôt sur la plage du dépôt seule',
+       [built.map(b=>b.id).sort(),(xs()[0]||[])[1],(xs()[0]||[])[2]],[['chartPruneGain','chartRepoSize'].sort(),r0-pad(r0,r1),r1+pad(r0,r1)]);
+  }
+  // Graphique vide : aucune durée enregistrée -> message propre, les quatre autres sur la plage de la page (dates de ses archives comprises).
+  {
+    const r0=globalThis.Date.UTC(2026,0,5,8), a1=loc(2026,4,2,10);
+    resp={'/repohistory':ok(repoAt(['2026-01-05 08:00:00'])),'/archivehistory':ok(archAt(['2026-03-01T10:00:00.000000','2026-05-02T10:00:00.000000'],{duration:null}))};
+    built.length=0; const e=await tryLoad();
+    eq('plage commune, graphique vide (aucune durée) : son message, les autres axes sur la plage de la page',
+       [e,built.map(b=>b.id).sort(),sameXY(xs()),(xs()[0]||[])[1],(xs()[0]||[])[2],cdom.byId('chartDurationMsg').textContent.startsWith('Aucune durée'),cdom.byId('chartDuration').hidden],
+       [null,['chartArchiveSize','chartFileChanges','chartRepoSize'],true,r0-pad(r0,a1),a1+pad(r0,a1),true,true]);
+  }
+  // Dates illisibles : écartées de la plage ; données partielles (code 1 avec lignes) : comptées dans la plage.
+  {
+    const r0=globalThis.Date.UTC(2026,5,10,8), r1=globalThis.Date.UTC(2026,5,12,8);
+    resp={'/repohistory':ok(repoAt(['','2026-06-10 08:00:00','pas une date','2026-06-12 08:00:00','2026-02-30 08:00:00'])),
+          '/archivehistory':ok(archAt(['2026-13-01T00:00:00','2026-06-11T10:00:00.000000','']))};
+    built.length=0; const e=await tryLoad();
+    eq('plage commune, dates illisibles : hors axe et hors plage, sans exception',
+       [e,sameXY(xs()),(xs()[0]||[])[1],(xs()[0]||[])[2]],[null,true,r0-pad(r0,r1),r1+pad(r0,r1)]);
+    const a0=loc(2026,5,1,10);
+    const partR={exitcode:1,httpStatus:400,stdout:JSON.stringify({rows:archAt(['2026-06-01T10:00:00.000000'])}),stderr:'[ERREUR] SQLite error (h.db): database is locked\n'};
+    resp={'/repohistory':ok(repoAt(['2026-06-10 08:00:00','2026-06-12 08:00:00'])),'/archivehistory':partR};
+    built.length=0; const e2=await tryLoad();
+    eq('plage commune, données partielles : les lignes servies comptent dans la plage, le message reste dessous',
+       [e2,sameXY(xs()),(xs()[0]||[])[1],(xs()[0]||[])[2],cdom.byId('chartDurationMsg').textContent],
+       [null,true,a0-pad(a0,r1),r1+pad(a0,r1),'Données partielles : SQLite error (h.db): database is locked']);
+  }
+  // Une date sur la page (graphique vide compris) et navigation : la plage est recalculée, rien gardé d'un chargement à l'autre.
+  {
+    resp={'/repohistory':ok(repoAt(['2026-01-05 08:00:00','2026-04-20 08:00:00'])),'/archivehistory':ok(archAt(['2026-03-01T10:00:00.000000']))};
+    built.length=0; await tryLoad(); const first=(xs()[0]||[]).slice(1);
+    resp={'/repohistory':ok(repoAt(['2026-07-05 08:00:00','2026-07-06 08:00:00'])),'/archivehistory':ok(archAt(['2026-07-05T10:00:00.000000']))};
+    built.length=0; await tryLoad(); const second=xs();
+    const aL=loc(2026,6,5,10), r0=Math.min(globalThis.Date.UTC(2026,6,5,8),aL), r1=Math.max(globalThis.Date.UTC(2026,6,6,8),aL);   // archive en heure locale : indépendant du fuseau
+    eq('plage commune : recalculée à chaque chargement (autre nick : aucune borne de la page précédente)',
+       [first[0]!==(second[0]||[])[1],sameXY(second),(second[0]||[])[1],(second[0]||[])[2]],[true,true,r0-pad(r0,r1),r1+pad(r0,r1)]);
+  }
 
   // Vraie Chart.js (vendor/chartjs, servie par borgHelperWWW) sur un canvas simulé, avec l'adaptateur de la page : graduations,
   // position des points. TZ Europe/Paris : updated_at (UTC) et archive_date (local) diffèrent de 2 h dans le texte.
@@ -790,6 +890,9 @@ ${grab('_fmtTs')}
 ${grab('_dateAdapter')}
 ${grab('_installDateAdapter')}
 ${grab('_timeAxis')}
+${grab('_yAxis')}
+${grab('_alignedCfg')}
+${grab('_commonTimeRange')}
 ${grab('_tsTitle')}
 ${grab('_datedRows')}
 ${grab('_fmtBytes')}
@@ -804,7 +907,7 @@ ${grab('_fadeFor')}
 ${grab('_renderArchiveSizeChart')}
 ${grab('_renderArchiveExtraChart')}
       _installDateAdapter();
-      return {repo:r=>_renderRepoSizeAndPruneGainCharts(r),arch:r=>_renderArchiveSizeChart(r),extra:(id,r)=>_renderArchiveExtraChart(id,r),
+      return {repo:(r,g)=>_renderRepoSizeAndPruneGainCharts(r,g),arch:(r,g)=>_renderArchiveSizeChart(r,g),extra:(id,r,g)=>_renderArchiveExtraChart(id,r,g),range:(a,b)=>_commonTimeRange(a,b),
               get:id=>({chartRepoSize:chartRepoSizeInstance,chartPruneGain:chartPruneGainInstance,chartArchiveSize:chartArchiveSizeInstance})[id]||chartExtraInstances[id]};`)(rdom,RealChart);
     const tryR=f=>{ try{ f(); return null; } catch(e){ return String(e); } };
     const px=(c,ds=0)=>c.getDatasetMeta(ds).data.map(e=>e.x);
@@ -823,8 +926,12 @@ ${grab('_renderArchiveExtraChart')}
     'sb/archivehistory':{exitcode:0,httpStatus:200,stderr:"",stdout:JSON.stringify({"borghelper_version":"1.0.192","nick":"sb","rows":[{"archive":"p-sxb-35-b-2026-10-09T155057","archive_date":"2026-10-09T15:50:57.000000","duration":0.024958,"original_size":20808,"compressed_size":20800,"deduplicated_size":20800,"nfiles":1,"changed_during_backup":0,"read_errors":0,"files_added":null,"files_modified":null,"files_removed":null,"borg_version":null,"borg_server_version":null,"reconciled":false,"pruned":true},{"archive":"p-sxb-35-b-2026-10-09T155102","archive_date":"2026-10-09T15:51:02.000000","duration":0.026051,"original_size":50808,"compressed_size":50843,"deduplicated_size":30800,"nfiles":2,"changed_during_backup":0,"read_errors":0,"files_added":1,"files_modified":0,"files_removed":0,"borg_version":null,"borg_server_version":null,"reconciled":false,"pruned":true},{"archive":"p-sxb-35-b-2026-10-09T155149","archive_date":"2026-10-09T15:51:49.000000","duration":0.032272,"original_size":75812,"compressed_size":75889,"deduplicated_size":25803,"nfiles":3,"changed_during_backup":0,"read_errors":0,"borg_version":"1.2.6","borg_server_version":"1.2.6","reconciled":false,"files_added":1,"files_modified":0,"files_removed":0,"pruned":false}]})}
     };
     const capRows=k=>JSON.parse(CAP[k].stdout).rows;
-    const eR=[tryR(()=>real.repo(CAP['sa/repohistory'])),tryR(()=>real.arch(CAP['sa/archivehistory'])),
-              ...charts.extra.map(id=>tryR(()=>real.extra(id,CAP['sa/archivehistory'])))];
+    // Plage réelle de la page (_commonTimeRange des mêmes réponses, comme loadCharts) ; source absente = réponse vide explicite.
+    const rg=(r,a)=>real.range(r||ok([]),a||ok([]));
+    const extraR=(id,a)=>real.extra(id,a,rg(null,a)), repoR=r=>real.repo(r,rg(r));
+    const gSa=rg(CAP['sa/repohistory'],CAP['sa/archivehistory']);
+    const eR=[tryR(()=>real.repo(CAP['sa/repohistory'],gSa)),tryR(()=>real.arch(CAP['sa/archivehistory'],gSa)),
+              ...charts.extra.map(id=>tryR(()=>real.extra(id,CAP['sa/archivehistory'],gSa)))];
     const rc=real.get('chartRepoSize'), ac=real.get('chartArchiveSize'), du=real.get('chartDuration');
     const rT=capRows('sa/repohistory').map(r=>globalThis.Date.parse(r.updated_at.replace(' ','T')+'Z'));
     const aT=capRows('sa/archivehistory').map(r=>new globalThis.Date(r.archive_date).getTime());
@@ -841,7 +948,7 @@ ${grab('_renderArchiveExtraChart')}
        [g.data.datasets[0].data.map(p=>p.y),titleOf(g,0)],[[rowsSa[2].unique_csize-rowsSa[3].unique_csize],'2026-10-09 15:51']);
     // sb : premier Prune de la fenêtre, gain tiré de baseline (réponse réelle)
     const sb=JSON.parse(CAP['sb/repohistory'].stdout);
-    const eS=tryR(()=>real.repo(CAP['sb/repohistory'])); const gs=real.get('chartPruneGain'), rs=real.get('chartRepoSize');
+    const eS=tryR(()=>repoR(CAP['sb/repohistory'])); const gs=real.get('chartPruneGain'), rs=real.get('chartRepoSize');
     eq('vraie Chart.js, réponse capturée (sb) : premier Prune chiffré par baseline, baseline jamais dessinée, une graduation lisible',
        [eS,gs.data.datasets.map(d=>d.data.map(p=>p.y)),rs.data.datasets[0].data.map(p=>p.y),ticks(rs),
         px(rs)[0]>rs.chartArea.left && px(rs)[0]<rs.chartArea.right,rdom.byId('chartPruneGainNote').hidden],
@@ -849,19 +956,19 @@ ${grab('_renderArchiveExtraChart')}
     // Matrice : J, J+1, J+10 (barres) ; même minute ; une ligne ; graduations par unité (heures, mois)
     const arch=dates=>({exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:dates.map((d,i)=>({archive_date:d,duration:10+i,original_size:1,compressed_size:1,deduplicated_size:1,
       files_added:1,files_modified:2,files_removed:1}))})});
-    tryR(()=>real.extra('chartDuration',arch(['2026-09-01T10:00:00','2026-09-02T10:00:00','2026-09-11T10:00:00'])));
+    tryR(()=>extraR('chartDuration',arch(['2026-09-01T10:00:00','2026-09-02T10:00:00','2026-09-11T10:00:00'])));
     const dj=real.get('chartDuration'), J=new globalThis.Date(2026,8,1,10).getTime(), D=864e5;
     eq('matrice : barres à J, J+1, J+10 -> espacement proportionnel, graduations « AAAA-MM-JJ »',
        [proportional(px(dj),[J,J+D,J+10*D]),ticks(dj).every(l=>/^\d{4}-\d{2}-\d{2}$/.test(l))],[true,true]);
     const same={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[{op:'bkp',unique_csize:5,updated_at:'2026-10-04 08:46:17'},
       {op:'index',unique_csize:7,updated_at:'2026-10-04 08:46:17'}],baseline:null})};
-    const eSame=tryR(()=>real.repo(same)); const sm=real.get('chartRepoSize');
+    const eSame=tryR(()=>repoR(same)); const sm=real.get('chartRepoSize');
     eq('matrice : même minute -> deux points distincts (même x, deux valeurs), aucun perdu ; graduation « 2026-10-04 10:46 »',
        [eSame,px(sm).length,px(sm)[0]===px(sm)[1],sm.getDatasetMeta(0).data.map(e=>Math.round(e.y)).filter((y,i,a)=>a.indexOf(y)===i).length,ticks(sm)],
        [null,2,true,2,['2026-10-04 10:46']]);
-    tryR(()=>real.extra('chartDuration',arch(['2026-10-04T10:00:00','2026-10-04T15:00:00','2026-10-04T19:00:00'])));
+    tryR(()=>extraR('chartDuration',arch(['2026-10-04T10:00:00','2026-10-04T15:00:00','2026-10-04T19:00:00'])));
     const hh=ticks(real.get('chartDuration'));
-    tryR(()=>real.extra('chartDuration',arch(['2026-01-15T10:00:00','2026-04-15T10:00:00','2026-09-15T10:00:00'])));
+    tryR(()=>extraR('chartDuration',arch(['2026-01-15T10:00:00','2026-04-15T10:00:00','2026-09-15T10:00:00'])));
     const mm=ticks(real.get('chartDuration'));
     eq('graduations selon l\'unité : heures « AAAA-MM-JJ HH:00 », mois « AAAA-MM »',
        [hh.length>1&&hh.every(l=>/^\d{4}-\d{2}-\d{2} \d{2}:00$/.test(l)),mm.length>1&&mm.every(l=>/^\d{4}-\d{2}$/.test(l))],[true,true]);
@@ -875,13 +982,87 @@ ${grab('_renderArchiveExtraChart')}
       .concat(dates.map((d,i)=>({op:'prune',unique_csize:90-i,updated_at:d}))),baseline:null})});
     const wErr=[];
     const spread=['2026-09-01T10:00:00','2026-09-01T10:00:05','2026-10-01T10:00:00'];
-    wErr.push(...['chartDuration','chartFileChanges'].map(id=>tryR(()=>real.extra(id,arch(spread)))),tryR(()=>real.repo(pr(['2026-09-01 08:00:00','2026-09-01 08:00:05','2026-10-01 08:00:00']))));
+    wErr.push(...['chartDuration','chartFileChanges'].map(id=>tryR(()=>extraR(id,arch(spread)))),tryR(()=>repoR(pr(['2026-09-01 08:00:00','2026-09-01 08:00:05','2026-10-01 08:00:00']))));
     const w3=widths();
-    wErr.push(...['chartDuration','chartFileChanges'].map(id=>tryR(()=>real.extra(id,arch(['2026-09-01T10:00:00'])))),tryR(()=>real.repo(pr(['2026-09-01 08:00:00']))));
+    wErr.push(...['chartDuration','chartFileChanges'].map(id=>tryR(()=>extraR(id,arch(['2026-09-01T10:00:00'])))),tryR(()=>repoR(pr(['2026-09-01 08:00:00']))));
     const w1=widths();
     eq('barres de largeur fixe 8 px : J, J+5 s, J+30 j et barre seule (Durée, Fichiers modifiés empilés, Gain Prune)',
        [wErr.every(e=>e===null),w3,w1],[true,Array(15).fill(8),Array(5).fill(8)]);
-    const eBadR=[tryR(()=>real.repo(ok(badRepo))),tryR(()=>real.extra('chartFileChanges',ok(badArch)))];
+    // ── Story 132 : même échelle temporelle, vraie Chart.js, cinq graphiques, canvas de même largeur (800 px) ──
+    {
+      const dd=(y,m,d,h)=>new globalThis.Date(y,m,d,h||0).getTime();
+      const repoJ={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[
+        {op:'bkp',unique_csize:100,total_size:300,total_csize:200,updated_at:'2026-01-05 08:00:00'},
+        {op:'prune',unique_csize:60,total_size:250,total_csize:150,updated_at:'2026-02-10 08:00:00'},
+        {op:'bkp',unique_csize:90,total_size:350,total_csize:250,updated_at:'2026-04-20 08:00:00'}],baseline:null})};
+      const archJ={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[
+        {archive_date:'2026-03-01T10:00:00.000000',original_size:1e12,compressed_size:6e11,deduplicated_size:5e10,files_added:12000,files_modified:2,files_removed:1,
+         changed_during_backup:0,read_errors:0,duration:3700,pruned:false},
+        {archive_date:'2026-05-02T10:00:00.000000',original_size:1.1e12,compressed_size:6.5e11,deduplicated_size:4e10,files_added:0,files_modified:3,files_removed:1,
+         changed_during_backup:0,read_errors:0,duration:15,pruned:false}]})};
+      const draw=(rR,aR)=>{ const g=real.range(rR,aR); return [tryR(()=>real.repo(rR,g)),tryR(()=>real.arch(aR,g)),
+        ...charts.extra.map(id=>tryR(()=>real.extra(id,aR,g)))]; };
+      const errs=draw(repoJ,archJ);
+      const five=chartIds.map(id=>real.get(id));
+      const lo=globalThis.Date.UTC(2026,0,5,8), hi=dd(2026,4,2,10);
+      eq('vraie Chart.js, plage commune : cinq graphiques dessinés, scales.x.min/max identiques, début = date la plus ancienne de la page',
+         [errs,five.every(c=>!!c),new Set(five.map(c=>sxv(c,'min'))).size,new Set(five.map(c=>sxv(c,'max'))).size,
+          sxv(five[0],'min')<lo,sxv(five[0],'min')>lo-0.05*(hi-lo),sxv(five[0],'max')>hi,sxv(five[0],'max')<hi+0.05*(hi-lo)],
+         [[null,null,null,null],true,1,1,true,true,true,true]);
+      // Alignement visuel (Q132-1) : une même date tombe au même endroit, largeur d'axe Y et zone de tracé communes.
+      const probe=[lo,dd(2026,2,1,10),hi,dd(2026,3,1)];
+      const maxGap=Math.max(...probe.map(t=>spreadOf(five.map(c=>pxv(c,t)))));
+      eq('vraie Chart.js, alignement : getPixelForValue à ≤ 1 px d\'un graphique à l\'autre, même largeur d\'axe Y, même zone de tracé',
+         [maxGap<=1,new Set(five.map(c=>opt(c,'scales','y','width'))).size,new Set(five.map(c=>Math.round(opt(c,'chartArea','left')))).size,
+          new Set(five.map(c=>Math.round(opt(c,'chartArea','right')))).size,opt(five[0],'scales','y','width')],[true,1,1,1,88]);
+      // Marqueurs des extrémités (points, croix « gain inconnu », barres de 8 px) : visibles dans le canvas ET dans la zone de tracé
+      // élargie du débord autorisé (clip 10 px), à 800 et à 360 px de large ; Prune sans baseline à la date la plus ancienne de la page.
+      const half=e=>(e.options&&e.options.radius!==undefined)?e.options.radius+(e.options.borderWidth||0)/2:(e.width||0)/2;
+      const edgeRepo={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[
+        {op:'prune',unique_csize:60,total_size:250,total_csize:150,updated_at:'2026-01-05 08:00:00'},
+        {op:'bkp',unique_csize:90,total_size:350,total_csize:250,updated_at:'2026-04-20 08:00:00'}],baseline:null})};
+      const edgeAt=async w=>{ chartIds.forEach(id=>{ rdom.byId(id).width=w; });
+        const errsW=draw(edgeRepo,archJ), cs=chartIds.map(id=>real.get(id)); let n=0, worst=Infinity, marks=0;
+        cs.filter(c=>!!c&&!!c.chartArea).forEach(c=>(c.data.datasets||[]).forEach((d,i)=>c.getDatasetMeta(i).data.forEach(e=>{ if(!isFinite(e.x)) return; n++;
+          if(e.options&&e.options.radius!==undefined&&half(e)>=9) marks++;
+          const cl=d.clip||{left:0,right:0};   // débord réellement configuré du dataset
+          worst=Math.min(worst,e.x-half(e)-Math.max(c.chartArea.left-cl.left,0),Math.min(c.chartArea.right+cl.right,w)-(e.x+half(e))); })));
+        return [errsW,cs.every(c=>!!c&&!!c.chartArea),n>0,marks>0,worst>=-1e-6,new Set(cs.map(c=>Math.round(opt(c,'chartArea','right')))).size]; };
+      eq('vraie Chart.js, extrémités à 800 px et à 360 px (croix « gain inconnu » r8 à la date la plus ancienne comprise) : marqueurs et barres visibles, zone de tracé commune',
+         [await edgeAt(800),await edgeAt(360)],
+         [[[null,null,null,null],true,true,true,true,1],[[null,null,null,null],true,true,true,true,1]]);
+      chartIds.forEach(id=>{ rdom.byId(id).width=800; });
+      draw(repoJ,archJ);
+      // Série masquée par la légende : Y recadré, X inchangé
+      const rcc=real.get('chartRepoSize'), acc=real.get('chartArchiveSize');
+      const ends=c=>[sxv(c,'min'),sxv(c,'max'),opt(c,'scales','y','max')];
+      const before=[rcc,acc].map(ends);
+      const hide=(c,...is)=>tryR(()=>{ is.forEach(i=>c.setDatasetVisibility(i,false)); c.update(); });
+      const eHide=[hide(acc,0,1),hide(rcc,1)];
+      const after=[rcc,acc].map(ends);
+      eq('vraie Chart.js, série masquée (légende) : axe Y recadré, axe X identique sur les cinq',
+         [after.map((a,i)=>a[0]===before[i][0]&&a[1]===before[i][1]),after.map((a,i)=>a[2]<before[i][2]),
+          new Set(five.map(c=>sxv(c,'min'))).size,new Set(five.map(c=>sxv(c,'max'))).size,eHide],[[true,true],[true,true],1,1,[null,null]]);
+      // Graphique vide (aucune durée) : les quatre autres gardent la plage, alignés
+      const archNoDur={...archJ,stdout:JSON.stringify({rows:JSON.parse(archJ.stdout).rows.map(r=>({...r,duration:null}))})};
+      draw(repoJ,archNoDur);
+      const four=['chartRepoSize','chartPruneGain','chartArchiveSize','chartFileChanges'].map(id=>real.get(id));
+      eq('vraie Chart.js, graphique vide : message « Aucune durée… », les quatre autres sur la plage de la page, alignés',
+         [rdom.byId('chartDurationMsg').textContent.startsWith('Aucune durée'),new Set(four.map(c=>sxv(c,'min'))).size,new Set(four.map(c=>sxv(c,'max'))).size,
+          sxv(four[0],'min')<lo,spreadOf(four.map(c=>pxv(c,hi)))<=1],
+         [true,1,1,true,true]);
+      // Une seule date sur la page : fenêtre d'un jour centrée sur les cinq, alignés
+      const t1=globalThis.Date.UTC(2026,5,10,8,0,0), lstr=dt=>{ const p=n=>String(n).padStart(2,'0'), d=new globalThis.Date(dt);
+        return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'.000000'; };
+      const r1={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[{op:'prune',unique_csize:60,total_size:1,total_csize:1,updated_at:'2026-06-10 08:00:00'}],baseline:{unique_csize:90,op:'bkp'}})};
+      const a1={exitcode:0,httpStatus:200,stderr:'',stdout:JSON.stringify({rows:[{archive_date:lstr(t1),original_size:5,compressed_size:4,deduplicated_size:3,files_added:1,files_modified:1,files_removed:1,changed_during_backup:0,read_errors:0,duration:9}]})};
+      const e1=draw(r1,a1); const one=chartIds.map(id=>real.get(id));
+      eq('vraie Chart.js, une seule date sur la page : fenêtre d\'un jour centrée sur les cinq, une date au même pixel (±1 px)',
+         [e1,one.every(c=>!!c),one.map(c=>[sxv(c,'min')-t1,sxv(c,'max')-t1]),
+          spreadOf(one.map(c=>pxv(c,t1)))<=1],
+         [[null,null,null,null],true,one.map(()=>[-432e5,432e5]),true]);
+    }
+    const eBadR=[tryR(()=>real.repo(ok(badRepo),rg(ok(badRepo),ok(badArch)))),tryR(()=>real.extra('chartFileChanges',ok(badArch),rg(ok(badRepo),ok(badArch))))];
     eq('vraie Chart.js : dates illisibles ignorées, sans exception',[eBadR,real.get('chartRepoSize').getDatasetMeta(0).data.length],[[null,null],3]);
   } finally { if(tzPrev===undefined) delete process.env.TZ; else process.env.TZ=tzPrev; }
 
@@ -1954,7 +2135,7 @@ async ${grab('loadStorage')}
     eq('décision Q104d-2 A : 2 s, 60 s ; horloge et minuterie par uiNow/uiLater/uiCancel (jamais Date/setTimeout directs dans la relecture) ; message en région vivante',
        [/const FRONT_POLL_MS=2000, FRONT_POLL_MAX_MS=60000;/.test(src),/function uiNow\(\)\{ return Date\.now\(\); \}/.test(src),
         !/Date\.now|setTimeout|clearTimeout/.test(grab('scheduleFrontPoll')+grab('frontPollTick')+grab('startFrontPoll')+grab('addFrontPoll')+grab('stopFrontPoll')),
-        /<div id="machinesPending" class="hint" role="status" aria-live="polite" hidden><\/div>/.test(src),/^<!-- UI_VERSION: 1\.30\.0 -->$/m.test(src)],[true,true,true,true,true]);
+        /<div id="machinesPending" class="hint" role="status" aria-live="polite" hidden><\/div>/.test(src),/^<!-- UI_VERSION: 1\.31\.0 -->$/m.test(src)],[true,true,true,true,true]);
   }catch(e){ eq('page de garde, facettes (story 104d) : rendu sans exception',String(e&&e.stack||e),''); }
   // UI 1.27.1 (story 114) : POST /restore -> commandes CLI équivalentes (sûr, --fidele), texte échappé, bouton copier par commande
   try{

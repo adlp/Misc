@@ -3997,8 +3997,13 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
      locale du navigateur, en ISO : infobulle « 2026-10-04 10:46 », graduations selon l'échelle (« 2026-10-04 »,
      « 2026-10 », « 2026-10-04 10:00 »). `updated_at` est en UTC, `archive_date` en heure locale de l'hôte de borgHelper,
      lue dans le fuseau du navigateur : les heures des deux familles de graphiques concordent quand navigateur et hôte
-     partagent le même fuseau (sinon, les dates par archive sont décalées de l'écart entre les deux). Axe borné aux dates des données ; une seule date : un jour centré sur elle. Ligne à date illisible : hors de
-     l'axe, le graphique reste dessiné. Barres de largeur fixe (8 px). Adaptateur de dates écrit dans l'UI : aucune dépendance ni ressource externe en plus.
+     partagent le même fuseau (sinon, les dates par archive sont décalées de l'écart entre les deux). **Même échelle temporelle sur toute la page** (UI ≥ 1.31.0) : les cinq graphiques partagent le même axe X, de la date la plus ancienne à la plus récente
+     de l'ensemble des données de la page (historique de taille du dépôt et archives confondus, plus une petite marge aux deux bouts) — un graphique à l'historique
+     plus court est tassé à droite, une même date tombe au même endroit sur les cinq (axe Y de largeur fixe commune, zone de tracé identique ; écart mesuré ≤ 1 px
+     à 800 px de large, marqueurs des extrémités visibles à 800 et 360 px). Une source en
+     erreur ou sans ligne ne compte pas ; un graphique sans donnée garde son message ; masquer une série par la légende ne recadre que l'axe Y ; une seule date
+     sur la page, à la minute près (étendue < 60 s) : un jour centré sur le milieu de la plage, pour les cinq. Plage recalculée à chaque chargement. Ligne à date illisible : hors de
+     l'axe et de la plage, le graphique reste dessiné. Barres de largeur fixe (8 px). Adaptateur de dates écrit dans l'UI : aucune dépendance ni ressource externe en plus.
      **Premier Prune** (UI ≥ 1.24.0, borgHelper ≥ 1.0.192) : un Prune sans mesure précédente dans la fenêtre a désormais son
      gain, tiré de `baseline` de `RepoHistory` ; sans aucune mesure antérieure (`baseline` nulle, ou borgHelper plus ancien),
      il est marqué d'une croix sans barre, infobulle et ligne sous le graphique « gain inconnu : aucune mesure précédente ».
