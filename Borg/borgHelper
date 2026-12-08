@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.225"
+Version="1.0.226"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -1971,7 +1971,8 @@ def _hl_store_pass(db_path,nick,budget=_HL_STORE_BUDGET,stop=None,target=None,re
     archive nouvelle à la fois, jusqu'à une demande d'arrêt (`stop()` vrai : échéance de tranche, opération prioritaire — revue
     88-3 row 34 —, vérifiée AVANT chaque archive, la première comprise) ou `budget` secondes (vérifié après chaque archive) ;
     retire les valeurs de paires disparues et les marqueurs 'snap_hl:' des snapshots disparus. target (Bkp) : seules les paires
-    qui se terminent par l'archive du Bkp ('' : aucune, Index en attente repris par un Bkp ; l'arriéré au prochain Index).
+    qui se terminent par l'archive du Bkp ('' : aucune, Index en attente repris par un Bkp ; l'arriéré au prochain Index, ou au Bkp qui le
+    rattrape dans son Index de fin, 1.0.226 : target=None, `BorgHelper._bkp_hl_catchup`).
     repair (Index simple) : _hl_link_repair d'abord. Empreinte et calcul lus dans UNE transaction ; écriture courte (BEGIN
     IMMEDIATE, mode de la base relu : row 45). Erreur d'une archive (row 46) : [WARN], archive suivante ; mode de la base changé
     ou toute autre erreur (row 35) : [WARN], passe arrêtée — jamais d'échec de l'appelant (les lecteurs calculent à la volée).
@@ -3959,6 +3960,8 @@ _HELP={
               "(et borgHelper_files avec -d) ; messages sur stderr.",
               "Plusieurs nicks : un Bkp après l'autre ; un nick en échec n'arrête pas les suivants ; code = le pire.",
               "En fin de Bkp : place libre du stockage mesurée (borgHelper_storage ; voir Storage), jamais un échec du Bkp.",
+              "Index de fin : rattrape aussi l'arriéré des comptes par inode (budget ~15 s ; reste : « … au prochain Bkp ou",
+              "Index ») — fin du Bkp annoncée d'autant plus tard, cumulé par nick avec -n ALL.",
               "Bkp tiré (SSH_REMFO) avec SSH_REPO_USER : BORG_REPO et BORG_RSH du client construits ici (clé d'hôte",
               "épinglée : /etc/ssh ou SSH_REPO_HOSTKEY ; OpenSSH >= 8.5 sur le client) ; vus par Status et -d.",
               "BKP_PULL = direct : Bkp tiré SANS tunnel -R, le borg du client joint SSH_REPO lui-même (SSH_REPO requis,",
@@ -11224,6 +11227,29 @@ class BorgHelper:
         except Exception as e:   # jamais d'échec du Bkp ni de mesure perdue pour une version
             return None,f"{type(e).__name__}: {e}"
 
+    def _bkp_hl_catchup(self,nick,db_path):
+        """1.0.226 (story 130) : rattrapage, par l'Index de fin d'un Bkp réussi, des paires sans comptes par inode gardés (arriéré :
+        paires d'avant 1.0.211, valeurs périmées par la rétention). Avant, l'Index de fin ne calculait que la paire de son archive : seul
+        un Index lancé à part rattrapait, et chaque Report recalculait ces paires à la volée (_hl_adjust). Appelée par backup() SOUS le
+        tour d'Index qu'il tient (index-running.lock), APRÈS l'Index de fin et la reprise index-pending réussis, AVANT la fermeture de
+        la ligne bkp_status et le rendu du verrou : aucune fenêtre où un Bkp « fini » tient le verrou. Même passe que l'Index
+        (_hl_store_pass : target=None, plus récentes d'abord, sans repair, budget _HL_STORE_BUDGET vérifié après chaque archive),
+        lecture de la base seule (aucun borg), arrêt avant chaque archive (la première comprise : « gardés pour 0 paire(s) ») sur
+        opération prioritaire d'un autre processus (Bkp/Restore/Prune/DelBkp) ou Report DÉJÀ en cours (_index_stop_reason) — un Report
+        lancé pendant la passe voit le Bkp en cours, lit la base seule et ne l'arrête pas. priority.lock du Bkp relâché d'abord, comme
+        avant l'Index de fin. Sans repair : la réparation des liens d'une base chiffrée par DbEncrypt 1.0.209 demande toujours un
+        `Index -n <nick>` simple. Reste-t-il un arriéré : une ligne sur stderr. Une erreur ou une panne de la passe : [WARN] — ni code, ni JSON, ni bkp_status
+        touchés. Ctrl-C et signaux : comme l'Index de fin (propagés)."""
+        stop=lambda: self._index_stop_reason(nick,None) is not None
+        try:
+            self.db.clear_priority_lock(nick)
+            with contextlib.redirect_stdout(sys.stderr):
+                hd,hl_left=_hl_store_pass(db_path,nick,stop=stop)
+            if hl_left>0: printer(f"{nick}: comptes par inode gardés pour {hd} paire(s), {hl_left} au prochain Bkp ou Index")
+            # hl_left<0 (panne de la passe) : _hl_store_pass a déjà dit son [WARN] « non gardés (<cause>) » — pas de second
+        except Exception as e:
+            printer(f"[WARN] {nick}: rattrapage des comptes par inode échoué : {_etxt(e)} — calculés à la lecture")
+
     def backup(self,nick,no_index=False,debug=0):
         cfg=self.borg.cfgreaded(nick,debug=debug)
         if not no_index and self._nick_noidx(nick): no_index=True
@@ -11440,13 +11466,14 @@ class BorgHelper:
                         self.db.set_index_pending_lock(nick)   # le prochain Bkp relancera l'Index
                         printer(f"[WARN] {nick}: Index occupé — indexation de fin de Bkp reportée (index-pending)")
                     try:
+                        idx_ok=True   # 1.0.226 (story 130) : Index de fin (et sa reprise) réussi -> rattrapage de l'arriéré des comptes par inode
                         if idx_turn and archive_new and archive_old:
                             # borg diff réel de la nouvelle paire, PUIS snapshot incrémental (index() finit par
                             # indexsnap) — jamais l'inverse : le snapshot s'appuie sur le diff de la paire.
                             # Messages d'Index sur stderr : le stdout de Bkp reste le seul JSON de sortie.
                             self.db.clear_priority_lock(nick)
                             with contextlib.redirect_stdout(sys.stderr):
-                                self.index(nick,debug=debug,target_archive=archive_new,set_pending=False)
+                                idx_ok=self.index(nick,debug=debug,target_archive=archive_new,set_pending=False)==0
                             if out is not None:
                                 fc=self._pair_file_counts(nick,archive_old,archive_new,db_path,with_files=bool(debug))
                                 if fc is not None:
@@ -11454,12 +11481,15 @@ class BorgHelper:
                                     if debug: out['borgHelper_files']=fc[1]
                         elif idx_turn:
                             with contextlib.redirect_stdout(sys.stderr):
-                                self.indexsnap(nick,debug=debug)  # première archive : pas de paire, snapshot complet
+                                idx_ok=self.indexsnap(nick,debug=debug)==0  # première archive : pas de paire, snapshot complet
                         if idx_turn and self.db.check_index_pending_lock(nick):
                             self.db.clear_index_pending_lock(nick)
                             printer(f"{nick}: reprise de l'Index interrompu...")
                             with contextlib.redirect_stdout(sys.stderr):
-                                self.index(nick,debug=debug,set_pending=False)
+                                idx_ok=self.index(nick,debug=debug,set_pending=False)==0 and idx_ok
+                        # 1.0.226 (story 130, décision de l'utilisateur 2026-12-07) : arriéré rattrapé sous le tour d'Index tenu, APRÈS l'Index de fin
+                        # réussi et AVANT store_bkp_status_finish et le rendu du verrou (ni -I, ni Index occupé/en erreur, ni archive inconnue)
+                        if idx_turn and archive_new and idx_ok: self._bkp_hl_catchup(nick,db_path)
                     finally:
                         if idx_turn: self.db.release_index_running_lock(nick)
                 except Exception as e:
@@ -15127,7 +15157,7 @@ class BorgHelper:
             if snap_del: printer(f"  {nick}: {snap_count:,} entrées snapshot supprimées ({len(snap_del)} archives)")
             # 1.0.211 (décision 7 de l'utilisateur, revue 88 row 57) : aucune passe de calcul ici — les corrections gardées des paires
             # touchées sont périmées (empreinte : lignes de la paire, génération des sentinelles) ; les lecteurs calculent à la volée
-            # sans écrire (décision 6) jusqu'au prochain Index, qui les refait
+            # sans écrire (décision 6) jusqu'au prochain Index — ou Bkp réussi, qui rattrape aussi (1.0.226, _bkp_hl_catchup) —, qui les refait
             self._vacuum_db(db_path,verbose=True,nick=nick)
             if stale_new: printer(f"  {nick}: lancer Index pour recalculer les comptes (borgHelper -c Index -n {nick})")   # dernière ligne (story 112)
         except DbCodecError as e:
@@ -23681,6 +23711,225 @@ def codec_selftest(pattern=None,list_only=False):
             try: return _hl_counts_twins()
             finally: _q_build('qp',False); _q_build('qe',True)
         check("Liens physiques : comptes par inode (snapshot), DiffTop = IdxTop = Report -o, snapshot absent -> « ~ » (plain et chiffré)",_hl_counts_twins_restored)
+        def _hl_rattrapage_bkp():
+            """1.0.226 (story 130) : rattrapage des comptes par inode DANS l'Index de fin d'un Bkp réussi (borg et Index de fin simulés,
+            vraie passe _hl_store_pass sur une vraie diff.db de 3 paires sans valeur gardée). Passe appelée sous le tour d'Index du Bkp,
+            APRÈS l'Index de fin (chemin normal : index(target_archive) ; première archive : indexsnap) et AVANT la fermeture de la ligne
+            bkp_status : à ce moment la ligne est ouverte, Bkp « en cours » (_bkp_live, marqueurs du processus compris), index-running
+            tenu, priority.lock relâché ; ensuite ligne success, verrous rendus. Passe sans cible ni repair (défauts de l'Index),
+            budget réduit à 0 (une archive par passe) : l'arriéré diminue de 1 à chaque Bkp jusqu'à 0, ligne « … pour 1 paire(s), N
+            au prochain Bkp ou Index » tant qu'il en reste, aucune ligne soldé ni sans arriéré. Aucune passe : -I, Bkp en échec,
+            client absent, nick NOIDX, archive inconnue, Index de fin occupé (index-pending), Index de fin en erreur (exception, retour
+            1/2/'killed'/'interrupted', chemin normal ET premier Bkp indexsnap), Index de fin en échec puis reprise index-pending RÉUSSIE
+            (idx_ok), reprise index-pending en échec. Arrêt : priority.lock ou Report d'un autre processus (avant la 1re archive), arrêt demandé
+            en cours de passe (valeur déjà écrite gardée). Erreur d'archive : [WARN], suivante calculée ; panne de la passe (exception,
+            retour -1) : [WARN], code, JSON et statut inchangés ; Ctrl-C : propagé comme celui de l'Index de fin, verrous rendus.
+            Directement sur qp (plain) et qe (chiffrée) : arriéré soldé, Report (_diff_stats_for_nick, tel qu'il l'appelle) ensuite sans _hl_adjust, second appel muet."""
+            d,b=_sp_rc('hlr',"[hp]\nBORG_REPO=ssh://bk@serve.example/r\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\n"
+                              "BORG_ARCHNAME=t\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\n"
+                              "\n[hpa]\nBORG_REPO=ssh://bk@serve.example/r\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nSSH_REMFO=2222:localhost:22\n"
+                              "GLOB_ARCH=*\nBORG_ARCHNAME=ta\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\n"
+                              "\n[hpn]\nBORG_REPO=ssh://bk@serve.example/r\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nNOIDX=1\n"
+                              "GLOB_ARCH=*\nBORG_ARCHNAME=tn\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\n")
+            res={}; nk='hp'; seq=[0]; ev=[]; kids=[]; hook=[]; budget0=[False]; mode=[]; prev=[True]
+            idx_ret=[0,0]; idx_exc=[]; ncall=[0]
+            real_pass=_hl_store_pass; real_adj=_hl_adjust
+            held=lambda: (os.path.exists(b.db._priority_holder_path(nk)),os.path.exists(b.db._index_running_lock_path(nk)))
+            def live():   # comme un autre processus : le marqueur du Bkp compté
+                real=b.db.bkp_markers
+                with mock.patch.object(b.db,'bkp_markers',lambda n,include_me=False: real(n,include_me=True)):
+                    return b._bkp_live(nk,quiet=True)
+            def seed(n):
+                dp=b.db.get_diff_db(nk); b.db.ensure_diff_db(dp,nick=nk); c=_open_db(dp,nick=nk,role='write')
+                try:
+                    for t in ('diff_pair_hl','diff_indexed_pairs'): c.execute(f"DELETE FROM {t} WHERE nick=?",(nk,))
+                    for i in range(n): c.execute("INSERT INTO diff_indexed_pairs(nick,archive_old,archive_new,entry_count) VALUES(?,?,?,0)",(nk,f's{i+1}',f's{i+2}'))
+                    c.commit()
+                finally: c.close()
+            def arrears():
+                c=_open_db(b.db.get_diff_db(nk),nick=nk,role='read')
+                try:
+                    fp=_hl_fps(c,nk); have={(r[0],r[1]):tuple(r[2:]) for r in c.execute(
+                        "SELECT archive_old,archive_new,pair_id,entry_count,snap_old,snap_new FROM diff_pair_hl WHERE nick=?",(nk,))}
+                    return sum(1 for k in fp if have.get(k)!=fp[k])
+                finally: c.close()
+            def spy(dbp,n,**kw):   # la passe vue du dehors : ligne bkp_status encore ouverte, Bkp « en cours », verrous
+                ls=b.db.last_bkp_status(n) or {}
+                ev.append(('pass',sorted(kw),ls.get('finished_at') is None and ls.get('result') in (None,'running'),live() is not None,
+                           bool(b.db.bkp_markers(n,include_me=True)),held()))
+                if budget0[0]: kw['budget']=0
+                return real_pass(dbp,n,**kw)
+            def fake_boex(nick,cmd,**kw):
+                if cmd and cmd[0]=='create':
+                    if 'absent' in mode: return {'exitcode':255,'stdout':[],'stderr':['ssh: connect to host h port 22: Connection refused']}
+                    if 'fail' in mode: return {'exitcode':2,'stdout':[],'stderr':[{'type':'log_message','levelname':'ERROR','message':'boom'}]}
+                    seq[0]+=1
+                    ar={} if 'unknown' in mode else {'name':f'hp-a{seq[0]}','start':time.strftime('%Y-%m-%dT%H:%M:%S.000000'),'duration':1,
+                        'stats':{'original_size':1,'compressed_size':1,'deduplicated_size':1,'nfiles':1}}
+                    return {'exitcode':0,'stdout':[{'archive':ar,'cache':{'stats':{'unique_csize':9000,'total_size':1,'total_csize':1}}}],'stderr':[]}
+                return {'exitcode':0,'stdout':[{}],'stderr':[]}
+            def meas(n,cfg,**k): return None
+            def mk_index(name):
+                def fake_index(n,*a,**k):
+                    i=ncall[0]; ncall[0]+=1
+                    ev.append((name,live() is not None,held()))
+                    if hook: hook[0]()
+                    if idx_exc: raise idx_exc[0]
+                    return idx_ret[min(i,1)]
+                return fake_index
+            def bkp(patch=None,glob_=None,nick=None,**kw):
+                o=io.StringIO(); code=0; del ev[:]; ncall[0]=0
+                with _sp_ctx() as e, mock.patch.object(b.borg,'boex',fake_boex),mock.patch.object(b,'_storage_measure',meas), \
+                     mock.patch.object(b,'index',mk_index('index')),mock.patch.object(b,'indexsnap',mk_index('indexsnap')), \
+                     mock.patch.object(b,'_pair_file_counts',lambda *a,**k: None), \
+                     mock.patch.object(b.borg,'getlastbkp',lambda n,*a,**k: [{'name':'hp-prev'}] if prev[0] else []), \
+                     mock.patch.dict(globals(),dict({'_hl_store_pass':spy},**(glob_ or {}))), contextlib.redirect_stdout(o):
+                    with contextlib.ExitStack() as es:
+                        for k_,v_ in (patch or {}).items(): es.enter_context(mock.patch.object(b,k_,v_))
+                        try: b.backup(nick or nk,**kw)
+                        except SystemExit as x: code=x.code
+                    err=e.getvalue()
+                try: j=json.loads(o.getvalue())
+                except ValueError: j={}
+                return code,j,err
+            def child():
+                p=subprocess.Popen(['sleep','60']); kids.append(p); return p.pid
+            def foreign(pathfn):   # verrou PID d'un autre processus vivant (enfant sleep)
+                pid=child(); pth=pathfn(pid)
+                with open(pth,'w') as f: f.write(str(pid))
+                return pth
+            def unlink(p_):
+                try: os.unlink(p_)
+                except OSError: pass
+            line=lambda hd,left: f"{nk}: comptes par inode gardés pour {hd} paire(s), {left} au prochain Bkp ou Index"
+            ok_st=lambda: (b.db.last_bkp_status(nk) or {}).get('result')=='success'
+            npass=lambda: len([x for x in ev if x[0]=='pass'])
+            try:
+                # arriéré, Bkp réussi (chemin normal : archive précédente) : trois Bkp à une archive par passe (budget 0) -> 3, 2, 1, 0
+                seed(3); budget0[0]=True; steps=[]
+                for want_left in (2,1,0):
+                    c_,j_,e_=bkp()
+                    steps.append((c_,arrears(),ev[:],line(1,want_left) in e_ if want_left else 'au prochain Bkp' not in e_,'archive' in j_,ok_st(),held()))
+                w_ev=[('index',True,(False,True)),('pass',['stop'],True,True,True,(False,True))]
+                res['chemin normal : arriéré 2, 1, 0 ; Index de fin PUIS passe, ligne ouverte, Bkp en cours, index-running tenu ; ensuite success, verrous rendus']=(
+                    [(s[0],s[1],s[3],s[4],s[5],s[6]) for s in steps]==[(0,2,True,True,True,(False,False)),(0,1,True,True,True,(False,False)),(0,0,True,True,True,(False,False))]
+                    and all(s[2]==w_ev for s in steps),steps)
+                # premier Bkp (aucune archive précédente : indexsnap) : mêmes garanties
+                seed(3); prev[0]=False; c_,j_,e_=bkp(); prev[0]=True
+                res['premier Bkp (indexsnap) : passe après l\'Index de fin, ligne ouverte, ligne d\'arriéré, ensuite success']=(
+                    c_==0 and ev==[('indexsnap',True,(True,True)),('pass',['stop'],True,True,True,(False,True))] and arrears()==2 and line(1,2) in e_
+                    and ok_st() and held()==(False,False),c_,ev,arrears(),e_[-300:])
+                # reprise index-pending réussie : l'Index repris PUIS la passe
+                seed(3); b.db.set_index_pending_lock(nk); c_,j_,e_=bkp(); b.db.clear_index_pending_lock(nk)
+                res['reprise index-pending : Index de fin, reprise, puis la passe']=(c_==0 and [x[0] for x in ev]==['index','index','pass'] and arrears()==2,ev,arrears())
+                # arriéré soldé et sans arriéré : aucune ligne, rien écrit
+                for _i in range(3):
+                    if arrears()==0: break
+                    bkp()
+                c_,j_,e_=bkp(); c2,_j,e2=bkp()
+                res['soldé : aucune ligne']=(c_==0 and 'au prochain Bkp' not in e_ and 'au prochain Bkp' not in e2 and arrears()==0 and npass()==1,e_[-200:])
+                seed(0); c_,j_,e_=bkp(); res['aucun arriéré : aucune ligne, passe muette']=(c_==0 and npass()==1 and 'comptes par inode' not in e_,e_[-200:])
+                # budget de l'Index : tout l'arriéré en une passe, aucune ligne
+                seed(3); budget0[0]=False; c_,j_,e_=bkp()
+                res['budget de l\'Index suffisant : soldé en un Bkp, aucune ligne']=(c_==0 and arrears()==0 and 'au prochain Bkp' not in e_,arrears(),e_[-200:])
+                # Bkp sans Index
+                seed(3); c1,_j,_e=bkp(no_index=True); n1=npass()
+                mode[:]=['fail']; c2,_j,_e=bkp(); n2=npass()
+                mode[:]=['unknown']; c3,_j,_e=bkp(); n3=npass()
+                mode[:]=['absent']; c4,_j,e4=bkp(nick='hpa'); n4=npass(); mode[:]=[]
+                c5,_j,e5=bkp(nick='hpn'); n5=npass(); ev5=ev[:]
+                res['-I, Bkp en échec, archive inconnue, client absent, nick NOIDX : aucune passe']=(c1==0 and c2==2 and c3==0 and c4==1 and c5==0 and '[ABSENT]' in e4
+                    and (n1,n2,n3,n4,n5)==(0,0,0,0,0) and ev5==[] and arrears()==3,(c1,c2,c3,c4,c5,n1,n2,n3,n4,n5,ev5,arrears(),e4[-200:]))
+                # Index de fin occupé (verrou d'index-running pas obtenu après l'attente) : index-pending, aucune passe
+                real_acq=b.db.acquire_index_running_lock
+                with mock.patch.object(b.db,'acquire_index_running_lock',lambda n,wait=0: False): c_,j_,e_=bkp()
+                pend=b.db.check_index_pending_lock(nk); b.db.clear_index_pending_lock(nk)
+                res['Index de fin occupé : index-pending, aucune passe, aucun Index']=(c_==0 and pend and ev==[] and arrears()==3 and 'Index occupé' in e_,c_,pend,ev,arrears(),e_[-200:])
+                # Index de fin en erreur : exception, retour 1, 2, 'killed' ; reprise index-pending en échec ; premier Bkp (indexsnap) en erreur
+                outs=[]
+                idx_exc[:]=[RuntimeError('boum')]; c_,j_,e_=bkp(); outs.append(('exception',c_,npass(),arrears(),'indexation post-backup échouée' in e_)); idx_exc[:]=[]
+                for rv in (1,2,'killed','interrupted'):
+                    idx_ret[:]=[rv,0]; c_,j_,e_=bkp(); outs.append((rv,c_,npass(),arrears()))
+                idx_ret[:]=[0,1]; b.db.set_index_pending_lock(nk); c_,j_,e_=bkp(); b.db.clear_index_pending_lock(nk); outs.append(('reprise en échec',c_,npass(),arrears()))
+                prev[0]=False
+                for rv in (1,'killed','interrupted'):
+                    idx_ret[:]=[rv,0]; c_,j_,e_=bkp(); outs.append((f'indexsnap {rv}',c_,npass(),arrears()))
+                idx_exc[:]=[RuntimeError('boum')]; c_,j_,e_=bkp(); outs.append(('indexsnap exception',c_,npass(),arrears())); idx_exc[:]=[]
+                prev[0]=True; idx_ret[:]=[0,0]
+                res['Index de fin en erreur (exception ou retour) ou reprise en échec : aucune passe, code 0, arriéré intact']=(
+                    all(o_[1]==0 and o_[2]==0 and o_[3]==3 for o_ in outs) and outs[0][4],outs)
+                # Index de fin en échec PUIS reprise index-pending réussie : pas de rattrapage (idx_ok), la reprise a bien eu lieu (2 appels)
+                outs2=[]
+                for pv,lbl in ((True,'normal'),(False,'premier Bkp')):
+                    prev[0]=pv
+                    for rv in (1,'killed'):
+                        idx_ret[:]=[rv,0]; b.db.set_index_pending_lock(nk); c_,j_,e_=bkp(); b.db.clear_index_pending_lock(nk)
+                        outs2.append((lbl,rv,c_,[x[0] for x in ev],arrears()))
+                prev[0]=True; idx_ret[:]=[0,0]
+                res['Index de fin en échec puis reprise index-pending réussie : reprise faite, aucune passe, arriéré intact']=(
+                    all(o_[2]==0 and o_[3]==['index','index'] if o_[0]=='normal' else o_[2]==0 and o_[3]==['indexsnap','index'] for o_ in outs2)
+                    and all(o_[4]==3 for o_ in outs2),outs2)
+                # priority.lock / Report d'un autre processus (posé pendant l'Index de fin) : arrêt avant la 1re archive, arriéré intact, ligne
+                for nm,pf in (('priority.lock',lambda pid: f"{b.db._priority_lock_path(nk)}.{pid}"),('Report',lambda pid: b.db._report_running_lock_path(nk))):
+                    seed(3); made=[]; hook[:]=[lambda pf=pf: made.append(foreign(pf))]
+                    c_,j_,e_=bkp(); hook[:]=[]
+                    res[f"{nm} d'un autre processus : arrêt avant la 1re archive, arriéré intact, ligne"]=(
+                        c_==0 and npass()==1 and arrears()==3 and line(0,3) in e_ and ok_st() and held()==(False,False),c_,ev,e_[-200:],arrears(),held())
+                    for p_ in made: unlink(p_)
+                # arrêt demandé EN COURS de passe : première archive écrite, puis arrêt (appels : archive 1, archive 2)
+                seed(3); budget0[0]=False; cnt=[0]
+                def stop_reason(n,deadline):
+                    cnt[0]+=1; return 'priority' if cnt[0]>=2 else None
+                c_,j_,e_=bkp({'_index_stop_reason':stop_reason})
+                res['arrêt en cours de passe : valeur déjà écrite gardée, ligne']=(c_==0 and arrears()==2 and line(1,2) in e_ and held()==(False,False),c_,arrears(),e_[-250:],cnt[0])
+                # erreur d'archive : [WARN], archive suivante calculée ; code et JSON inchangés
+                seed(3)
+                def adj_err(conn,n,**kw):
+                    if kw.get('archives')==['s3']: raise RuntimeError('lecture en échec')
+                    return real_adj(conn,n,**kw)
+                c_,j_,e_=bkp(glob_={'_hl_adjust':adj_err})
+                res['erreur d\'archive : [WARN], suivante calculée, code, JSON et statut inchangés']=(
+                    c_==0 and 'archive' in j_ and ok_st() and arrears()==1 and '[WARN] hp: comptes par inode de s3 non gardés' in e_ and line(2,1) in e_,
+                    c_,arrears(),e_[-300:])
+                # panne de la passe (exception, retour -1) : [WARN], code 0, JSON, statut success, verrous rendus
+                def boom(dbp,n,**kw): raise RuntimeError('panne')
+                def fps_boom(*a,**k): raise RuntimeError('lecture')
+                for lbl,gl,txt,absent_txt in (('exception',{'_hl_store_pass':boom},"[WARN] hp: rattrapage des comptes par inode échoué : panne",None),
+                                              ('retour -1',{'_hl_fps':fps_boom},"[WARN] hp: comptes par inode non gardés (RuntimeError : lecture)","rattrapage des comptes par inode échoué")):
+                    seed(3); c_,j_,e_=bkp(glob_=gl)   # retour -1 : vraie passe en panne ; son [WARN] seul, pas de second
+                    res[f"passe en panne ({lbl}) : [WARN], code 0, JSON, statut success, verrous rendus"]=(
+                        c_==0 and 'archive' in j_ and ok_st() and e_.count(txt)==1 and (absent_txt is None or absent_txt not in e_)
+                        and held()==(False,False),c_,e_[-250:],held())
+                # Ctrl-C pendant la passe : propagé comme celui de l'Index de fin, verrous rendus
+                def ctrlc(dbp,n,**kw): raise KeyboardInterrupt()
+                try: bkp(glob_={'_hl_store_pass':ctrlc}); kint=False
+                except KeyboardInterrupt: kint=True
+                res['Ctrl-C pendant la passe : propagé, verrous rendus']=(kint and held()==(False,False),kint,held())
+            finally:
+                for p in kids:
+                    if hasattr(p,'kill'): p.kill(); p.wait()
+            # directement : plain et chiffré — arriéré soldé, Report ensuite sans recalcul, second appel sans écriture
+            try:
+                for q,enc_ in (('qp',False),('qe',True)):
+                    _q_build(q,enc_); dp=bhq.db.get_diff_db(q); cnt=[0]
+                    def adj_count(conn,n,**kw): cnt[0]+=1; return real_adj(conn,n,**kw)
+                    def n_hl():
+                        c=_open_db(dp,nick=q,role='read')
+                        try: return c.execute("SELECT count(*) FROM diff_pair_hl WHERE nick=?",(q,)).fetchone()[0]
+                        finally: c.close()
+                    rep_=lambda: _q_run(lambda: bhq.db._diff_stats_for_nick(q))   # comme Report (prep_report_from_db, prep_report) l'appelle : _hl_get -> _hl_adjust
+                    with mock.patch.dict(globals(),{'_hl_adjust':adj_count}): rep_()
+                    before=(cnt[0],n_hl()); cnt[0]=0
+                    out=_q_run(bhq._bkp_hl_catchup,q,dp); kept1=n_hl()
+                    with mock.patch.dict(globals(),{'_hl_adjust':adj_count}): rep_(); _q_run(bhq.difftop,q,f"{A1},{A2}")
+                    after=cnt[0]; out2=_q_run(bhq._bkp_hl_catchup,q,dp)
+                    res[f"{q} : arriéré soldé, Report sans recalcul, second appel muet"]=(before[0]>0 and before[1]==0 and kept1==2 and after==0 and n_hl()==2 and out=='' and out2=='',before,kept1,after,out,out2)
+            finally:
+                _q_build('qp',False); _q_build('qe',True)
+            ok=all(v[0] is True for v in res.values())
+            if not ok: print(f"  {res}")
+            return ok
+        check("rattrapage des comptes par inode après Bkp (dans l'Index de fin, ligne ouverte, arriéré réduit à chaque Bkp, exclusions, arrêt, erreurs, plain et chiffré)",_hl_rattrapage_bkp)
         def _chart_old_column():
             """1.0.211 (revue 88-2 row 28 B) : history.db d'avant 1.0.211 (archive_chart sans files_approx) — un lecteur la lit
             (files_approx None, colonne non ajoutée), un figeage ajoute la colonne sous verrou et l'écrit, la ligne d'avant

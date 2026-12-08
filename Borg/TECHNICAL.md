@@ -883,12 +883,11 @@ dans leur famille `_XADDED`/`_XREMOVED`), ou ajouté au type compté s'il est n�
 `pair_h`, `computed_at`) : table ajoutée par un écrivain (même bloc que `link`), `DIFF_DB_SCHEMA_VERSION` inchangée, ignorée
 d'un ancien binaire. Écrivain : `_hl_store_pass` en fin de passe d'Index (`_index_finish` : Index, tranche, Bkp,
 fantôme de `--rebuild`) — jamais par IdxPurge (décision 7 de l'utilisateur, row 57 : ses paires touchées, périmées par
-l'empreinte, sont calculées à la volée par les lecteurs jusqu'à ce que les refasse un `Index -n <nick>` simple (ou une tranche `Index -t` qui finit avant son échéance), 15 s de calcul par passe — jamais un Bkp (sa passe ne garde que la paire de son archive ; un Index en attente repris par un Bkp : aucune) ni une tranche arrivée à son échéance ; mesuré, `q1.out`, `q2.out`) — paires sans valeur valide, plus récentes d'abord, une archive
+l'empreinte, sont calculées à la volée par les lecteurs jusqu'à ce que les refasse un `Index -n <nick>` simple, un Bkp réussi (1.0.226, `_bkp_hl_catchup`, plus bas) ou une tranche `Index -t` qui finit avant son échéance, 15 s de calcul par passe — jamais une tranche arrivée à son échéance ; mesuré, `q1.out`, `q2.out`) — paires sans valeur valide, plus récentes d'abord, une archive
 nouvelle à la fois ; demande d'arrêt (`_index_stop_reason` : échéance de tranche, opération prioritaire ou Report) vérifiée
 avant chaque archive, la première comprise (déjà là en fin de passe : passe sautée) ; budget de 15 s (`_HL_STORE_BUDGET`)
 vérifié après chaque archive, le reste au prochain Index ; Index d'un Bkp (tour tenu par l'appelant) : la seule paire de
-son archive (`target`, l'Index repris par `index-pending` : aucune) — `store_bkp_status_finish` et le push jamais retardés
-par l'arriéré ; empreinte et calcul lus dans une transaction, écriture courte ; valeurs des paires disparues retirées ;
+son archive (`target`, l'Index repris par `index-pending` : aucune) — l'arriéré est rattrapé à part par `_bkp_hl_catchup` (paragraphe ci-dessous) ; empreinte et calcul lus dans une transaction, écriture courte ; valeurs des paires disparues retirées ;
 toute erreur (`except Exception`, `MemoryError` comprise, row 35) : [WARN], jamais d'échec. Lecteur : `_hl_get` (Report
 live et hors ligne via `_diff_stats_for_nick`, ArchiveHistory, figeage, IdxTop, DiffTop ; borgHelperWWW par la CLI) prend
 une valeur seulement si son empreinte est celle de maintenant (row 36) — `diff_indexed_pairs.id`, `COUNT(*)` et `MAX(id)`
@@ -926,12 +925,24 @@ processus — IdxPurge, reconstruction d'un nick partageant DB_NAME — entre le
 « repris au prochain Index ») ; marqueurs `snap_hl:` retirés seulement sans la sentinelle EXACTE (row 54 : nick `a` et `a:b`
 sur une même base) ; erreur d'une archive : `[WARN]`, archive suivante (row 46). Tranches `Index -t` qui
 finissent toujours à leur échéance (row 49) : la passe est sautée à chaque fois — les valeurs gardées viennent alors de
-l'Index simple et du Bkp (sa paire) ; sans eux, les lecteurs calculent à la volée. Hors empreinte : versions d'un snapshot jamais modifiées sur place
+l'Index simple et du Bkp (sa paire, puis l'arriéré : `_bkp_hl_catchup`) ; sans eux, les lecteurs calculent à la volée. Hors empreinte : versions d'un snapshot jamais modifiées sur place
 (1.0.164). Coût mesuré le 2026-10-21, avant les rows 51-56, la fusion de la story 94 et la décision 7 (`work/s88/cost/h1.out`, `h2.out`, `i1.out`, `i2.out`, inodes de 4 noms, 12
 snapshots) : arbre de type rsnapshot (400 000 fichiers par snapshot, 80 % de liens, 570 000 lignes touchées) — Report -o, IdxTop, DiffTop, figeage : 0,55 / 1,21 / 0,46 / 0,17 s avec les valeurs gardées (1.0.209 : 0,58 / 1,12 / 0,46 / 0,13 s), 9,8 / 10,5 / 1,5 / 9,3 s à la volée ; écrivain 1,17 s par paire nouvelle, 12,74 s pour 11 (remesuré sur le code actuel, `q2.out`) ; base de 1 Go à 2 % de liens : 0,63 / 1,64 / 0,52 / 0,24 s gardées (1.0.209 : 0,59 / 1,55 / 0,50 / 0,19 s), 1,20 / 2,23 / 0,61 / 0,80 s à la volée, écrivain 0,14 s par paire, 1,65 s pour 11 (`q1.out`) ; auto-réparation : 0,04 / 0,11 s (attributs NULL) plus, une fois après la mise à jour, 0,32 / 0,14 s (seconds noms du snapshot précédent non marqué) ; IdxPurge du même motif (purge restreinte, sans passe de calcul depuis la décision 7, `q1.out`, `q2.out`) : 8,4 -> 8,2 s à
 2 % de liens (bruit), 5,5 -> 14,5 s sur l'arbre de type rsnapshot (avec la passe : 25,6 s, `p2.out`) ; Report -o juste après,
 à la volée : 0,43 / 0,70 s (motif qui retire 96 % des lignes : meilleur cas ; une purge de peu de lignes qui touche toutes les paires laisse les lecteurs au coût à la volée de `h1.out`/`h2.out`, Report -o 1,20 / 9,8 s, jusqu'à l'`Index -n` simple suivant) ; passe de cet Index : 0,30 / 3,58 s. Exclus de l'Index (comptes sans chemin) : par nom. Le JSON du Bkp
 (`borgHelper_file_counts`, `_pair_file_counts`) reste par nom.
+
+**Rattrapage de l'arriéré par le Bkp (1.0.226, story 130).** `BorgHelper._bkp_hl_catchup(nick,db_path)`, appelée par `backup()` dans le bloc de l'Index de fin (le `try` qui suit la prise du tour
+d'Index `acquire_index_running_lock(nick,wait=120)`), après `index(target_archive=archive_new)` (ou `indexsnap` pour une première archive) et la reprise `index-pending`, sous le tour d'Index déjà tenu,
+AVANT le `finally` qui le rend (`release_index_running_lock`) et AVANT `store_bkp_status_finish` : pendant la passe, la ligne `bkp_status` est ouverte (`_bkp_live` : Bkp « en cours »), `index-running.lock`
+tenu par le Bkp (Status peut dire « Index en cours »), `priority.lock` relâché par elle (`clear_priority_lock`, comme avant l'Index de fin : un Bkp/Restore/Prune/DelBkp d'un autre processus ou un Report DÉJÀ en cours (`report-running`) l'interrompt par
+`_index_stop_reason(nick,None)` avant chaque archive, la première comprise — « gardés pour 0 paire(s) » ; un Report lancé pendant la passe voit le Bkp en cours, lit la base seule et ne l'arrête pas). Condition : `idx_ok` (valeur de retour de `index()`/`indexsnap()` et de la reprise `index-pending` égale à 0 — 1, 2, `'killed'`
+ou `'interrupted'` : aucune passe ; une exception saute le bloc, déjà rattrapée en `[WARN] indexation post-backup échouée`), `idx_turn` (ni `-I`/`noidx`, ni Index occupé) et `archive_new` connue ; le Bkp est
+déjà réussi (`newretC==0`) et le client absent sort plus tôt. Appelle `_hl_store_pass(db_path,nick,stop=…)` telle quelle (`target=None`, `repair=False` : la réparation `_hl_link_repair` des liens d'une base chiffrée par DbEncrypt 1.0.209 reste celle d'un `Index -n <nick>` simple, budget `_HL_STORE_BUDGET`), stdout redirigé sur stderr ;
+lecture de la base seule, aucun borg. Reste-t-il de l'arriéré (`left>0`) : `<nick>: comptes par inode gardés pour N paire(s), M au prochain Bkp ou Index` (stderr, `printer`). Erreur : `except Exception` ou retour -1 de la
+passe -> `[WARN] <nick>: rattrapage des comptes par inode échoué` ; code de sortie, JSON et résultat `bkp_status` inchangés. `KeyboardInterrupt`/`SystemExit` : propagés, comme pour l'Index de fin (le `finally` rend le verrou). Durée :
+la fin du Bkp (statut, notification, page de garde) est retardée d'au plus le budget (+ la paire en cours) ; pas de borne stricte — le budget n'est vérifié qu'après chaque archive (une au moins, sauf arrêt demandé avant la première) et
+`_open_db(role='write',timeout=60)` ou une écriture peuvent attendre SQLite. Ni `index()`, ni `_index_finish`, ni `_hl_get`/`_hl_adjust` modifiés ; l'arriéré diminue d'un budget par Bkp réussi.
 
 ### `Index` (indexation manuelle, parallèle)
 

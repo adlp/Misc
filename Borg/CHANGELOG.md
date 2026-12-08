@@ -1,5 +1,32 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.226 — Le Bkp rattrape l'arriéré des comptes par inode, dans son Index de fin — 2026-12-07
+
+Story 130 (décision de l'utilisateur du 2026-11-23 : découpage de l'étude 104 § 3, cause 3 ; `work/perf-rapport.md`, cause n° 1 ; amendée le 2026-12-07 après la revue 1). Avant : les paires
+sans comptes par inode gardés (`diff_pair_hl` : paires indexées avant 1.0.211, valeurs périmées par la rétention, un snapshot purgé, `--rebuild`) étaient recalculées à la volée (`_hl_adjust`)
+par CHAQUE Report et chaque carte de la page de garde ; seul un `Index` lancé à part les rattrapait (l'Index de fin de Bkp ne garde que la paire de son archive), donc jamais sur une
+installation où seuls des Bkp tournent. Maintenant : un Bkp réussi rattrape aussi, dans un budget, l'arriéré. `borgHelperWWW`, l'UI, le schéma des bases, le rc (aucune clé nouvelle),
+`index()`, `_index_finish`, `_hl_get` et `_hl_adjust` : inchangés.
+
+- **Dans l'Index de fin du Bkp** (nouvelle méthode `BorgHelper._bkp_hl_catchup`, appelée par `backup()`) : sous le tour d'Index (`index-running.lock`) que le Bkp tient déjà, APRÈS l'Index
+  de fin (`index(target_archive)`, ou `indexsnap` pour une première archive) et la reprise `index-pending` réussis, AVANT `store_bkp_status_finish` et le rendu du verrou. Pendant la passe, la ligne
+  `bkp_status` est donc encore ouverte (Bkp « en cours » pour Status, Report et la page de garde) ; statut, notification de fin et page de garde viennent au plus le budget (+ la paire en cours)
+  plus tard qu'avant — aucune fenêtre nouvelle où un Bkp « fini » tient le verrou.
+- **Même passe que l'Index** : `_hl_store_pass` inchangée (`target=None` : tout l'arriéré, plus récentes d'abord, sans `repair`), budget `_HL_STORE_BUDGET` (15 s, vérifié après chaque
+  archive : une au moins, sauf arrêt demandé avant la première ; l'ouverture de la base et ses attentes SQLite ne sont pas bornées par lui), arrêt avant chaque archive, la première comprise, sur
+  opération prioritaire d'un autre processus (Bkp, Restore, Prune, DelBkp) ou Report DÉJÀ en cours (`_index_stop_reason`, `priority.lock` du Bkp relâché d'abord) : un Report lancé pendant la passe voit le Bkp
+  en cours, lit la base seule et ne l'arrête pas. Les valeurs déjà écrites sont gardées, le reste au prochain Bkp ou Index (arrêt avant la première : « gardés pour 0 paire(s) »). Lecture de la base seule :
+  aucun borg lancé. Bases chiffrées comme l'Index. Sans `repair` : la réparation des liens d'une base chiffrée par DbEncrypt 1.0.209 demande toujours un `Index -n <nick>` simple.
+- **Seulement un Bkp réussi dont l'Index de fin a réussi** : ni `-I` (ou nick `noidx`), ni échec de borg create, ni client absent, ni archive inconnue, ni Index de fin occupé (`index-pending`),
+  ni Index de fin en erreur (exception ou valeur de retour d'échec/interruption, reprise `index-pending` comprise).
+- **Sortie** : quand il reste de l'arriéré, `<nick>: comptes par inode gardés pour N paire(s), M au prochain Bkp ou Index` sur stderr (l'Index garde son texte « … au prochain Index ») ;
+  rien sans arriéré ni une fois soldé. Une erreur d'archive : `[WARN]` et archive suivante (`_hl_store_pass`) ; une panne de la passe (exception, retour -1) :
+  `[WARN] <nick>: rattrapage des comptes par inode échoué`. **Code de sortie, JSON de stdout et résultat `bkp_status` jamais changés** ; Ctrl-C et signaux : comme pour l'Index de fin.
+- **Aide** `borgHelper -H Bkp` : une phrase sur ce rattrapage (budget ~15 s, ligne « … au prochain Bkp ou Index », fin du Bkp d'autant plus tardive, cumulé par nick avec `-n ALL`).
+- Contrôle ajouté : « rattrapage des comptes par inode après Bkp (dans l'Index de fin, ligne ouverte, arriéré réduit à chaque Bkp, exclusions, arrêt, erreurs, plain et chiffré) » (borg et Index de
+  fin simulés, vraie passe sur une vraie diff.db : arriéré 3 -> 2 -> 1 -> 0 par chemin normal et premier Bkp ; ligne ouverte, Bkp en cours et verrou tenu pendant la passe ; chaque exclusion ; arrêt ;
+  erreurs ; plain et chiffré, Report ensuite sans `_hl_adjust`). Pas de série de mutants dans cette entrée : à la charge du coordinateur (`mutrun_lib`).
+
 ## UI 1.31.0 — Graphiques de la page Historique : même échelle temporelle — 2026-12-01
 
 Story 132 (demande de l'utilisateur du 2026-12-01 : « les graphs d'une page tous à la même échelle temporelle, qu'ils commencent tous à la même date »). UI seule : `borgHelper`

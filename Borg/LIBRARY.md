@@ -188,6 +188,13 @@ bh.backup('mon-serveur', no_index=True)
 # (sonde ssh rapide, celle de GET /bkp/probe de borgHelperWWW)
 # backup() ne prend qu'UN nick : la boucle multi-nicks (`-n ALL`, 1.0.167 : un nick après l'autre, pire code, Ctrl-C
 # = sys.exit(130) relancé) est dans la CLI — un appelant Python boucle lui-même en attrapant SystemExit par nick.
+# 1.0.226 : un Bkp réussi dont l'Index de fin (et la reprise index-pending) a réussi rattrape aussi, SOUS le tour d'Index qu'il tient et AVANT de fermer sa
+# ligne bkp_status, les paires sans comptes par inode gardés (méthode interne BorgHelper._bkp_hl_catchup(nick, db_path), jamais appelée seule par un
+# appelant) : budget _HL_STORE_BUDGET (15 s, vérifié après chaque archive — une au moins, sauf arrêt demandé avant la première ; les accès SQLite peuvent attendre),
+# base seule (aucun borg), arrêt avant chaque archive sur opération prioritaire d'un autre processus (Bkp/Restore/Prune/DelBkp) ou Report DÉJÀ en cours,
+# sans repair (un Index -n <nick> simple répare toujours les liens d'une base chiffrée par DbEncrypt 1.0.209). backup() peut donc rendre la main
+# jusqu'à ce budget (+ la paire en cours) plus tard ; aucune clé rc, SystemExit(code) et JSON de stdout inchangés ; reste-t-il un arriéré : une ligne sur stderr
+# « <nick>: comptes par inode gardés pour N paire(s), M au prochain Bkp ou Index » ; une panne de la passe : [WARN], jamais un échec. Pas de passe avec no_index=True.
 
 # Indexation manuelle (après backup sans -I)
 bh.index('mon-serveur')
