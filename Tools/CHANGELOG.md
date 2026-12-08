@@ -1,5 +1,9 @@
 # Changelog — Tools
 
+## cronMutt 0.25.2 — aide : -o no documenté — 2026-12-08
+
+- **`-h`** : ligne sous `-o` pour la valeur `no` (aucun mail quand tout va bien ; échec ou Nextcloud en échec : mail aux `-d`). Aucun changement de logique.
+
 ## cronMutt 0.25.1 — aide : nom des clés du fichier de configuration — 2026-12-08
 
 - **`-h`** : chaque option affiche la clé correspondante du fichier `-C` (`[subject]`, `[to]`…) ; ligne `-C` complétée par `[default]` puis `[section]`. Aucun changement de logique.

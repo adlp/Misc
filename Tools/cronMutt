@@ -65,8 +65,9 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.25.1"
+Version="0.25.2"
 ### Todo intercepter le keyboard interrupt
+# 0.25.2 aide : -o no documenté
 # 0.25.1 aide : nom des clés du fichier de configuration
 # 0.25 -C fichier[:section] : options lues dans un fichier INI ([default] puis section, la ligne de commande l'emporte) ;
 #      erreurs de fichier = code 123 sans rien lancer ; avertissement si nextcloud_auth est lisible par d'autres
@@ -310,6 +311,7 @@ def printUsage():
     print("     s:      Mail subject [subject]")
     print("     d:      Destination email [to]")
     print("     o:      Destinataire ok mail (sinon c'est uniquement pour les d) [ok_to]")
+    print("             -o no : aucun mail quand tout va bien (echec ou nextcloud en echec : mail aux -d)")
     print("     r:      ReplyTo [reply_to]")
     print("     f:      from (si different du reply to) [from]")
     print("     m:      message id (defaut: unique a chaque mail) [message_id]")
