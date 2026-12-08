@@ -1,5 +1,9 @@
 # Changelog — Tools
 
+## cronMutt 0.25.1 — aide : nom des clés du fichier de configuration — 2026-12-08
+
+- **`-h`** : chaque option affiche la clé correspondante du fichier `-C` (`[subject]`, `[to]`…) ; ligne `-C` complétée par `[default]` puis `[section]`. Aucun changement de logique.
+
 ## cronMutt 0.25 — fichier de configuration -C fichier[:section] — 2026-12-08
 
 - **`-C fichier[:section]`** : les options peuvent être lues dans un fichier INI (`configparser`, sans interpolation :

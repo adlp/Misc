@@ -65,8 +65,9 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.25"
+Version="0.25.1"
 ### Todo intercepter le keyboard interrupt
+# 0.25.1 aide : nom des clés du fichier de configuration
 # 0.25 -C fichier[:section] : options lues dans un fichier INI ([default] puis section, la ligne de commande l'emporte) ;
 #      erreurs de fichier = code 123 sans rien lancer ; avertissement si nextcloud_auth est lisible par d'autres
 # 0.24.3 tee : stdout ferme (| head) ne bloque plus la commande ; mail envoye meme si piece jointe impossible
@@ -304,24 +305,25 @@ def printVersion():
 
 def printUsage():
     """Affiche l'aide des options et quitte (code 123, aussi sur option inconnue)."""
-    print("     E       Mail even empty data")
-    print("     i:      in-reply-to")
-    print("     s:      Mail subject")
-    print("     d:      Destination email")
-    print("     o:      Destinataire ok mail (sinon c'est uniquement pour les d)")
-    print("     r:      ReplyTo")
-    print("     f:      from (si different du reply to)")
-    print("     m:      message id (defaut: unique a chaque mail)")
-    print("     e:      excute command")
-    print("     c       cache la commande du header")
-    print("     t:      type du mail")
-    print("     X       fonctionelle avec le mode -e xxxx, ne change pas le sujet sur exit code")
-    print("     p:      code Page encoding (default: utf8 / ISO-8859–16)")
-    print("     T       mode tee affiche a l'ecran")
-    print("     n:      url path avec nom de fichier webdav du nextcloud")
-    print("     N:      login:password du nextcloud")
-    print("     D       debug")
+    print("     E       Mail even empty data [even_empty]")
+    print("     i:      in-reply-to [in_reply_to]")
+    print("     s:      Mail subject [subject]")
+    print("     d:      Destination email [to]")
+    print("     o:      Destinataire ok mail (sinon c'est uniquement pour les d) [ok_to]")
+    print("     r:      ReplyTo [reply_to]")
+    print("     f:      from (si different du reply to) [from]")
+    print("     m:      message id (defaut: unique a chaque mail) [message_id]")
+    print("     e:      excute command [command]")
+    print("     c       cache la commande du header [hide_command]")
+    print("     t:      type du mail [content_type]")
+    print("     X       fonctionelle avec le mode -e xxxx, ne change pas le sujet sur exit code [keep_subject]")
+    print("     p:      code Page encoding (default: utf8 / ISO-8859–16) [encoding]")
+    print("     T       mode tee affiche a l'ecran [tee]")
+    print("     n:      url path avec nom de fichier webdav du nextcloud [nextcloud_url]")
+    print("     N:      login:password du nextcloud [nextcloud_auth]")
+    print("     D       debug [debug]")
     print("     C:      fichier[:section] de configuration INI (cles = noms longs des options)")
+    print("             fichier INI : [default] puis [section], les arguments l'emportent")
     print("     h       Helpeur")
     print("     V       Version")
     sys.exit(123)
