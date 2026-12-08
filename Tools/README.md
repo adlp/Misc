@@ -5,7 +5,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | Outil | Langage | Version | Description |
 |---|---|---|---|
 | `checkssl` | bash | 1.5 | État d'un certificat TLS (serveur ou fichier) et jours restants avant expiration |
-| `cronMutt` | Python 3 | 0.24.3 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
+| `cronMutt` | Python 3 | 0.25 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
@@ -71,9 +71,59 @@ fil. cronMutt rend le code retour de la commande (128+signal si elle est tuée p
 | `-n url` | URL WebDAV Nextcloud, nom de fichier compris, où déposer la sortie | — |
 | `-N login:motdepasse` | Identifiants Nextcloud (le mot de passe peut contenir `:`) | — |
 | `-D` | Debug | — |
+| `-C fichier[:section]` | Lit les options dans un fichier INI, voir « Fichier de configuration » | — |
 | `-V` / `-h`, `--help` | Version / aide | — |
 
 `-n` et `-N` vont ensemble : un seul des deux ⇒ avertissement sur stderr, traité comme un dépôt en échec.
+
+### Fichier de configuration (`-C fichier[:section]`)
+
+```bash
+cronMutt -C ~/.cronMuttrc:modeleA -e "backup.sh"     # [default] puis [modeleA]
+cronMutt -C ~/.cronMuttrc -e "backup.sh"             # [default] seule
+```
+
+Le découpage se fait sur le **dernier** `:` ; `~` est développé. Sans `:section` (ou avec `:default`), seule `[default]`
+s'applique. Format INI (`configparser`, sans interpolation : `%` est un caractère comme un autre dans un mot de passe) ;
+la section `[default]` est héritée par toutes les autres. Un modèle commenté est fourni : `cronMuttrc.example`.
+
+**Priorité**, de la plus faible à la plus forte : valeurs par défaut < `[default]` < `[section]` < ligne de commande.
+Les valeurs dérivées sont calculées après la fusion, comme si la valeur avait été passée en argument : `reply_to` dans
+le fichier pose l'en-tête `Reply-To` et sert de `From` par défaut, `In-Reply-To` est le md5 du sujet final, etc.
+Un drapeau de la ligne de commande (`-E`, `-c`, `-X`, `-T`, `-D`) force `true` ; il ne peut pas redescendre une valeur
+`true` du fichier (retirez-la du fichier ou de la section utilisée).
+
+| Clef | Option | Type |
+|---|---|---|
+| `subject` | `-s` | texte |
+| `to` | `-d` | texte |
+| `ok_to` | `-o` (la valeur `no` est gardée telle quelle) | texte |
+| `reply_to` | `-r` | texte |
+| `from` | `-f` | texte |
+| `message_id` | `-m` | texte |
+| `in_reply_to` | `-i` | texte |
+| `command` | `-e` | texte |
+| `content_type` | `-t` | texte |
+| `encoding` | `-p` | texte |
+| `nextcloud_url` | `-n` | texte |
+| `nextcloud_auth` | `-N` | texte (`login:motdepasse`) |
+| `even_empty` | `-E` | booléen |
+| `hide_command` | `-c` | booléen |
+| `keep_subject` | `-X` | booléen |
+| `tee` | `-T` | booléen : absent = détection automatique (stdin sur un terminal), `true`/`false` forcent la valeur |
+| `debug` | `-D` | booléen |
+
+Booléens : `true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`. `-h`, `-V` et `-C` n'ont pas de clef.
+
+**Erreurs** : fichier absent ou illisible, erreur de syntaxe INI, section demandée absente (sauf `default`), clef
+inconnue dans `[default]` ou dans la section demandée (le message donne la clef et la section ; cela attrape les fautes
+de frappe), booléen invalide. cronMutt écrit `cronMutt: …` sur stderr et sort avec le code 123 (comme l'aide) :
+**la commande n'est pas lancée et aucun mail ne part**. Les messages ne recopient jamais une ligne du fichier. Les
+sections non demandées ne sont pas vérifiées.
+
+**Droits** : si le fichier est lisible par le groupe ou les autres et contient `nextcloud_auth` (dans n'importe quelle
+section), cronMutt avertit sur stderr (`cronMutt: attention, <fichier> contient nextcloud_auth et est lisible par
+d'autres (chmod 600 conseillé)`) et continue. La valeur du secret n'est jamais affichée, debug compris.
 
 ### Quand un mail part-il ?
 
@@ -119,6 +169,9 @@ Si `mutt` est introuvable, cronMutt le dit sur stderr ; son code retour reste ce
 
 # mode pipe
 df -h | cronMutt -s "disques" -d admin@example.com
+
+# options dans un fichier : modèle « silencieux » de ~/.cronMuttrc, sujet forcé en ligne de commande
+0 5 * * * cronMutt -C ~/.cronMuttrc:silencieux -s "purge" -e "purge.sh"
 ```
 
 Dépendances : Python ≥ 3.6, `mutt` configuré pour envoyer, et `requests` seulement avec `-n`/`-N` (absent, le dépôt

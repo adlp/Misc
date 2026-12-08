@@ -1,0 +1,48 @@
+# Configuration de cronMutt : copier dans ~/.cronMuttrc (chmod 600 : nextcloud_auth contient un mot de passe)
+# puis lancer :  cronMutt -C ~/.cronMuttrc:modeleA -e "commande"
+#                cronMutt -C ~/.cronMuttrc -e "commande"          (seule [default] s'applique)
+#
+# Priorité, de la plus faible à la plus forte :
+#   valeurs par défaut < [default] < [section demandée] < ligne de commande
+# [default] est héritée par toutes les sections.
+#
+# Clefs reconnues (une autre clef, dans [default] ou dans la section demandée, est une erreur) :
+#   subject        (-s)  sujet du mail
+#   to             (-d)  destinataire(s), séparés par des virgules
+#   ok_to          (-o)  destinataire quand tout va bien ; "no" = aucun mail quand tout va bien
+#   reply_to       (-r)  en-tête Reply-To (et From par défaut)
+#   from           (-f)  expéditeur
+#   message_id     (-m)  Message-ID
+#   in_reply_to    (-i)  identifiant du fil (In-Reply-To / References)
+#   command        (-e)  commande à lancer (sans elle : mode pipe, stdin lu)
+#   content_type   (-t)  type du mail (html, plain...)
+#   encoding       (-p)  encodage de la sortie lue
+#   nextcloud_url  (-n)  URL WebDAV Nextcloud, nom de fichier compris
+#   nextcloud_auth (-N)  login:motdepasse Nextcloud (le mot de passe peut contenir ':' et '%')
+#   even_empty     (-E)  booléen : mail même si la sortie est vide
+#   hide_command   (-c)  booléen : ne pas écrire la commande dans X-cronMuttCmd
+#   keep_subject   (-X)  booléen : pas de "*** " devant le sujet en cas d'échec
+#   tee            (-T)  booléen : afficher la sortie à l'écran ; absent = automatique (stdin sur un terminal)
+#   debug          (-D)  booléen
+# Booléens : true/false, yes/no, 1/0, on/off. Un flag de la ligne de commande force true.
+#
+# Commentaires sur leur propre ligne seulement : un ';' ou un '#' en fin de ligne
+# ferait partie de la valeur (un mot de passe peut en contenir).
+
+[default]
+to = admin@example.com
+from = cron <cron@example.com>
+encoding = utf-8
+hide_command = false
+
+# cronMutt -C ~/.cronMuttrc:modeleA -e "backup.sh"
+[modeleA]
+subject = backup srv1
+nextcloud_url = https://nc.example.com/remote.php/dav/files/bot/backup-srv1.txt
+# Mot de passe factice. Le fichier doit être en chmod 600, sinon cronMutt avertit sur stderr.
+nextcloud_auth = bot:p%ss:w0rd-factice
+
+# cronMutt -C ~/.cronMuttrc:silencieux -e "purge.sh"   (mail seulement en cas d'échec)
+[silencieux]
+subject = purge
+ok_to = no

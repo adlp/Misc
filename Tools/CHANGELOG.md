@@ -1,5 +1,22 @@
 # Changelog — Tools
 
+## cronMutt 0.25 — fichier de configuration -C fichier[:section] — 2026-12-08
+
+- **`-C fichier[:section]`** : les options peuvent être lues dans un fichier INI (`configparser`, sans interpolation :
+  un mot de passe peut contenir `%`). Découpage sur le dernier `:`, `~` développé. Priorité : valeurs par défaut <
+  `[default]` < `[section]` < ligne de commande ; la ligne de commande est lue d'abord dans un dict, le fichier
+  appliqué dessous, et les valeurs dérivées (`From` = `Reply-To`, md5 du sujet pour `In-Reply-To`, `Reply-To` posé
+  seulement si donné…) sont calculées après la fusion.
+- Clefs : `subject`, `to`, `ok_to`, `reply_to`, `from`, `message_id`, `in_reply_to`, `command`, `content_type`,
+  `encoding`, `nextcloud_url`, `nextcloud_auth`, `even_empty`, `hide_command`, `keep_subject`, `tee`, `debug`
+  (booléens : true/false, yes/no, 1/0, on/off). `tee` absent = détection automatique comme avant.
+- **Erreurs** (code 123, rien n'est lancé ni envoyé) : fichier absent ou illisible, syntaxe INI, section absente, clef
+  inconnue dans `[default]` ou dans la section demandée, booléen invalide. Les messages ne recopient jamais une ligne
+  du fichier.
+- **Sécurité** : avertissement sur stderr si le fichier est lisible par le groupe ou les autres et contient
+  `nextcloud_auth` ; la valeur n'est jamais affichée, debug compris.
+- Nouveau `cronMuttrc.example` ; le TODO « fichier de mode » est réalisé.
+
 ## cronMutt 0.24.3 — tube de sortie fermé, pièce jointe ou mutt en échec, requests optionnel — 2026-12-08
 
 - **Mode tee, stdout fermé** (`cronMutt -T -e '…' | head -1`) : le `BrokenPipeError` tuait le thread de lecture, plus

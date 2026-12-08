@@ -40,12 +40,19 @@ Pensé pour cron : au lieu du mail systématique de cron, cronMutt
     dépôt Nextcloud en échec, sortie non vide, ou demande explicite (-E, -o) ;
   * regroupe les mails d'une même tâche en fil (In-Reply-To / References),
     marque le sujet en cas d'échec ("*** ", "**Output non sauvé**") ;
-  * rend le code retour de la commande (128+signal si elle est tuée).
+  * rend le code retour de la commande (128+signal si elle est tuée) ;
+  * peut lire ses options dans un fichier INI (-C fichier[:section]) : priorité
+    défauts internes < [default] < [section] < ligne de commande. Les clés sont
+    les noms longs des options (subject, to, ok_to, reply_to, from, message_id,
+    in_reply_to, command, content_type, encoding, nextcloud_url, nextcloud_auth,
+    even_empty, hide_command, keep_subject, tee, debug). Fichier ou clé en
+    erreur : code 123, rien n'est lancé ni envoyé.
 
 Les options et les règles d'envoi sont détaillées dans le README.md de Tools.
 """
 
 import getopt,sys
+import configparser
 import io
 import re
 import os
@@ -58,9 +65,10 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.24.3"
+Version="0.25"
 ### Todo intercepter le keyboard interrupt
-### Todo ajouter l'usage d'un fichier de donc mode@fichier => muodule mode du fichier fichier
+# 0.25 -C fichier[:section] : options lues dans un fichier INI ([default] puis section, la ligne de commande l'emporte) ;
+#      erreurs de fichier = code 123 sans rien lancer ; avertissement si nextcloud_auth est lisible par d'autres
 # 0.24.3 tee : stdout ferme (| head) ne bloque plus la commande ; mail envoye meme si piece jointe impossible
 #      ou mutt absent (rc inchange) ; requests importe seulement pour -n/-N (absent = depot en echec)
 # 0.24.2 commentaires et docstrings, sans changement de comportement
@@ -201,6 +209,93 @@ def escapeMuttValue(value):
     value=value.replace('\r',' ').replace('\n',' ')
     return(re.sub(r'([\\;#`$])',r'\\\1',value))
 
+# Options de la ligne de commande <-> clefs du fichier de configuration (-C)
+CONFIG_STRING_OPTIONS={'-s':'subject','-d':'to','-o':'ok_to','-r':'reply_to','-f':'from',
+                       '-m':'message_id','-i':'in_reply_to','-e':'command','-t':'content_type',
+                       '-p':'encoding','-n':'nextcloud_url','-N':'nextcloud_auth'}
+CONFIG_FLAG_OPTIONS={'-E':'even_empty','-c':'hide_command','-X':'keep_subject','-T':'tee','-D':'debug'}
+CONFIG_STRING_KEYS=set(CONFIG_STRING_OPTIONS.values())
+CONFIG_BOOLEAN_KEYS=set(CONFIG_FLAG_OPTIONS.values())
+CONFIG_SECRET_KEY='nextcloud_auth'
+
+def configError(message):
+    """Signale une erreur de configuration sur stderr et quitte (code 123, comme l'usage).
+
+    Appelée avant tout lancement de commande : rien n'est exécuté ni envoyé.
+    Les messages ne contiennent jamais le texte d'une ligne du fichier (il
+    pourrait s'agir d'un mot de passe).
+    """
+    print(f"cronMutt: {message}",file=sys.stderr)
+    sys.exit(123)
+
+def loadConfigFile(spec):
+    """Lit l'option -C "fichier[:section]" et renvoie les réglages du fichier.
+
+    spec : chemin du fichier, éventuellement suivi de ":section" (découpage sur
+           le DERNIER ':' ; "~" développé). Sans section (ou section "default"),
+           seule la section [default] s'applique.
+
+    Format INI (configparser, sans interpolation : un mot de passe peut contenir
+    '%'). La section [default] est héritée par toutes les autres. Renvoie un
+    dict {clef: valeur} (chaînes, ou booléens pour even_empty, hide_command,
+    keep_subject, tee, debug) : [default] puis la section demandée par-dessus.
+    Fichier illisible, erreur de syntaxe, section absente, clef inconnue ou
+    booléen invalide : configError (code 123).
+    Si le fichier est lisible par le groupe ou les autres et contient
+    nextcloud_auth, un avertissement est affiché (sans la valeur) et on continue.
+    """
+    path,separator,section=spec.rpartition(':')
+    if not separator:
+        path,section=spec,None
+    path=os.path.expanduser(path)
+    if section in ('','default'):
+        section=None
+    config=configparser.ConfigParser(interpolation=None,default_section='default')
+    try:
+        with open(path,encoding='utf-8') as configFile:
+            config.read_file(configFile,source=path)
+    except (OSError,UnicodeDecodeError) as err:
+        configError(f"fichier de configuration {path} illisible : {getattr(err,'strerror',None) or err}")
+    except configparser.MissingSectionHeaderError as err:
+        configError(f"{path} ligne {err.lineno} : valeur hors de toute section [...]")
+    except configparser.ParsingError as err:
+        # Pas str(err) : il recopie les lignes fautives, donc peut-etre un mot de passe
+        linenos=", ".join(str(error[0]) for error in getattr(err,'errors',[]))
+        configError(f"erreur de syntaxe dans {path}" + (f" (ligne {linenos})" if linenos else ""))
+    except configparser.DuplicateSectionError as err:
+        configError(f"{path} ligne {err.lineno} : section [{err.section}] en double")
+    except configparser.DuplicateOptionError as err:
+        configError(f"{path} ligne {err.lineno} : clef {err.option} en double dans [{err.section}]")
+    except configparser.Error as err:
+        configError(f"erreur de syntaxe dans {path} ({type(err).__name__})")
+
+    # Avertissement : mot de passe Nextcloud lisible par d'autres
+    try:
+        fileMode=os.stat(path).st_mode
+    except OSError:
+        fileMode=0
+    if fileMode & 0o044 and any(CONFIG_SECRET_KEY in config[name] for name in ['default']+config.sections()):
+        print(f"cronMutt: attention, {path} contient {CONFIG_SECRET_KEY} et est lisible par d'autres (chmod 600 conseillé)",file=sys.stderr)
+
+    # [default] d'abord, puis la section demandée (qui hérite de [default])
+    layers=[('default',config.defaults())]
+    if section is not None:
+        if not config.has_section(section):
+            configError(f"section [{section}] absente de {path}")
+        layers.append((section,dict(config.items(section,raw=True))))
+    settings={}
+    for layerName,layerValues in layers:
+        for key,value in layerValues.items():
+            if key not in CONFIG_STRING_KEYS and key not in CONFIG_BOOLEAN_KEYS:
+                configError(f"clef inconnue \"{key}\" dans [{layerName}] de {path}")
+            if key in CONFIG_BOOLEAN_KEYS:
+                if value.lower() not in config.BOOLEAN_STATES:
+                    configError(f"valeur booléenne invalide \"{value}\" pour {key} dans [{layerName}] de {path} (true/false, yes/no, 1/0, on/off)")
+                settings[key]=config.BOOLEAN_STATES[value.lower()]
+            else:
+                settings[key]=value
+    return(settings)
+
 
 def printVersion():
     """Affiche la version de cronMutt et quitte (code 0)."""
@@ -226,6 +321,7 @@ def printUsage():
     print("     n:      url path avec nom de fichier webdav du nextcloud")
     print("     N:      login:password du nextcloud")
     print("     D       debug")
+    print("     C:      fichier[:section] de configuration INI (cles = noms longs des options)")
     print("     h       Helpeur")
     print("     V       Version")
     sys.exit(123)
@@ -279,77 +375,59 @@ def silenceStdout():
 ################################################################################
 
 try:
-    options, _ = getopt.getopt(sys.argv[1:], "hVDEi:s:d:o:r:f:m:e:ct:XTp:n:N:", ["help"])
+    options, _ = getopt.getopt(sys.argv[1:], "hVDEi:s:d:o:r:f:m:e:ct:XTp:n:N:C:", ["help"])
 except getopt.GetoptError as err:
     print(err)  # will print something like "option -a not recognized"
     printUsage()
 
-# Valeurs par defaut
-debug=False
-sendEvenIfEmpty=False                           # -E
-mailSubject=f"//cron//{os.path.basename(__file__)}"   # -s
-inReplyTo=None                                  # -i, defaut : md5 du sujet
-recipients=os.getenv('LOGNAME','nobody')        # -d
-recipientsIfOk=None                             # -o, "no" = pas de mail si tout va bien
-messageId=None                                  # -m, defaut : unique a chaque mail
-command=None                                    # -e, None = mode pipe
-mailContentType=None                            # -t
-replyTo=os.getenv("LOGNAME",'nobody')           # -r
-replyToGiven=False                              # Reply-To pose seulement si -r est donne
-markSubjectOnError=True                         # -X le desactive
-# Mode tee (affichage en direct) actif d'office quand on est lance a la main
-if sys.stdin.isatty():
-    teeMode=True
-else:
-    teeMode=False
-teeDisplayBroken=False                          # passe a True si l'affichage tee echoue (tube ferme)
-mailFrom=None                                   # -f, defaut : -r
-#-e "set content_type=text/html"
-hideCommandHeader=False                         # -c
-outputEncoding="utf-8"                          # -p
-nextcloudUrl=None                               # -n
-nextcloudCredentials=None                       # -N
-
+# 1/3 La ligne de commande est lue d'abord dans un dict {clef: valeur}, avec les
+# memes clefs que le fichier -C : le fichier ne peut ainsi jamais l'emporter.
+# Priorite : valeurs par defaut < [default] < [section] < ligne de commande
+commandLineSettings={}
+configSpec=None                                 # -C fichier[:section]
 for option,value in options:
     if   option in ('-h','--help'):
         printUsage()
-    elif option in '-V':
+    elif option == '-V':
         printVersion()
-    elif option in '-D':
-        debug=True
-    elif option in '-E':
-        sendEvenIfEmpty=True
-    elif option in '-i':
-        inReplyTo=value
-    elif option in '-s':
-        mailSubject=value
-    elif option in "-d":
-        recipients=value
-    elif option in '-o':
-        recipientsIfOk=value
-    elif option in '-f':
-        mailFrom=value
-    elif option in "-r":
-        replyTo=value
-        replyToGiven=True
-    elif option in "-m":
-        messageId=value
-    elif option in "-e":
-        command=value
-    elif option in '-t':
-        mailContentType=value
-    elif option in '-X':
-        markSubjectOnError=False
-    elif option in '-T':
-        teeMode=True
-    elif option in '-c':
-        hideCommandHeader=True
-    elif option in '-p':
-        outputEncoding=value
-    elif option in '-n':
-        nextcloudUrl=value
-    elif option in "-N":
-        nextcloudCredentials=value
+    elif option == '-C':
+        configSpec=value
+    elif option in CONFIG_FLAG_OPTIONS:
+        commandLineSettings[CONFIG_FLAG_OPTIONS[option]]=True
+    elif option in CONFIG_STRING_OPTIONS:
+        commandLineSettings[CONFIG_STRING_OPTIONS[option]]=value
+
+# 2/3 Le fichier de configuration (erreur : code 123 ici, avant de lancer quoi que ce soit)
+settings={}
+if configSpec is not None:
+    settings.update(loadConfigFile(configSpec))
+settings.update(commandLineSettings)
+
+# 3/3 Valeurs par defaut pour ce qui n'est donne ni par le fichier ni par la ligne de commande
+debug=settings.get('debug',False)               # -D
+if debug and configSpec is not None:
+    print(f"config: {configSpec}")
+sendEvenIfEmpty=settings.get('even_empty',False)                           # -E
+mailSubject=settings.get('subject',f"//cron//{os.path.basename(__file__)}")   # -s
+inReplyTo=settings.get('in_reply_to')           # -i, defaut : md5 du sujet
+recipients=settings.get('to',os.getenv('LOGNAME','nobody'))                # -d
+recipientsIfOk=settings.get('ok_to')            # -o, "no" = pas de mail si tout va bien
+messageId=settings.get('message_id')            # -m, defaut : unique a chaque mail
+command=settings.get('command')                 # -e, None = mode pipe
+mailContentType=settings.get('content_type')    # -t
+replyToGiven='reply_to' in settings             # Reply-To pose seulement si -r (ou reply_to) est donne
+replyTo=settings.get('reply_to',os.getenv("LOGNAME",'nobody'))             # -r
+markSubjectOnError=not settings.get('keep_subject',False)                  # -X le desactive
+# Mode tee (affichage en direct) actif d'office quand on est lance a la main ;
+# -T ou tee=true/false (fichier) force la valeur
+teeMode=settings['tee'] if 'tee' in settings else sys.stdin.isatty()
+teeDisplayBroken=False                          # passe a True si l'affichage tee echoue (tube ferme)
+mailFrom=settings.get('from')                   # -f, defaut : -r
+#-e "set content_type=text/html"
+hideCommandHeader=settings.get('hide_command',False)                       # -c
+outputEncoding=settings.get('encoding',"utf-8") # -p
+nextcloudUrl=settings.get('nextcloud_url')      # -n
+nextcloudCredentials=settings.get('nextcloud_auth')                        # -N
 
 
 ################################################################################
