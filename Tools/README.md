@@ -5,7 +5,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | Outil | Langage | Version | Description |
 |---|---|---|---|
 | `checkssl` | bash | 1.5 | État d'un certificat TLS (serveur ou fichier) et jours restants avant expiration |
-| `cronMutt` | Python 3 | 0.24.2 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
+| `cronMutt` | Python 3 | 0.24.3 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
@@ -97,6 +97,10 @@ Le corps contient stdout puis, s'il y en a, stderr après une ligne de `=`.
 - le corps commence par la raison de l'échec ;
 - l'output (ce qui aurait été déposé : stdout, puis stderr s'il y en a) est joint sous le nom du fichier de l'URL `-n`
   (`…/rapport%20du%20jour.txt` ⇒ `rapport du jour.txt` ; `cronMutt-output.txt` sans `-n`).
+- si la pièce jointe ne peut pas être créée (`/tmp` plein ou en lecture seule), le mail part sans elle ; le corps le
+  signale avec la raison. Un nom d'URL valant `.` ou `..` est remplacé par `cronMutt-output.txt`.
+
+Si `mutt` est introuvable, cronMutt le dit sur stderr ; son code retour reste celui de la commande.
 
 ### En-têtes ajoutés
 
@@ -117,7 +121,8 @@ Le corps contient stdout puis, s'il y en a, stderr après une ligne de `=`.
 df -h | cronMutt -s "disques" -d admin@example.com
 ```
 
-Dépendances : Python ≥ 3.6, `requests`, `mutt` configuré pour envoyer.
+Dépendances : Python ≥ 3.6, `mutt` configuré pour envoyer, et `requests` seulement avec `-n`/`-N` (absent, le dépôt
+Nextcloud est en échec et le mail de secours part).
 
 ## ovpnMgmt
 

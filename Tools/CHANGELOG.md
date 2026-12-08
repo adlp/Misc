@@ -1,5 +1,20 @@
 # Changelog — Tools
 
+## cronMutt 0.24.3 — tube de sortie fermé, pièce jointe ou mutt en échec, requests optionnel — 2026-12-08
+
+- **Mode tee, stdout fermé** (`cronMutt -T -e '…' | head -1`) : le `BrokenPipeError` tuait le thread de lecture, plus
+  personne ne vidait le tube de la commande, qui bloquait pour toujours. L'affichage est désormais coupé au premier
+  échec (stdout redirigé vers `/dev/null`, pas de « Exception ignored » à la sortie) ; les deux flux continuent d'être
+  capturés jusqu'à la fin de la commande.
+- **Pièce jointe impossible à créer** (`/tmp` plein ou en lecture seule, nom d'URL valant `.` ou `..`) : le mail part
+  quand même, sans `-a` ; le corps dit que la pièce jointe n'a pas pu être créée et pourquoi (aussi sur stderr).
+  `nextcloudFileName` rejette `.` et `..` (nom par défaut `cronMutt-output.txt`). Répertoire temporaire `cronMutt.*`
+  supprimé dans tous les cas (`try/finally`).
+- **mutt absent ou non lançable** : message `cronMutt: mutt introuvable/non lancé : …` sur stderr au lieu d'un
+  traceback ; le code retour de cronMutt reste celui de la commande.
+- **`requests` importé seulement pour `-n`/`-N`** : son absence ne fait plus planter les tâches cron qui n'utilisent
+  pas Nextcloud. Avec `-n`/`-N`, c'est un dépôt en échec (« module python requests absent ») et le mail de secours part.
+
 ## ovpnMgmt 1.4 — un seul tableau, certificats, clusters, --full — 2026-10-08
 
 - **`list -o`** : les non connectés entrent dans le même tableau que les connexions, avec `___` pour adresse,
