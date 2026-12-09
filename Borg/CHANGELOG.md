@@ -1,5 +1,93 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.227, borgHelperWWW 1.38.0 — Nick inconnu du rc : une seule règle pour toutes les commandes — 2026-12-08
+
+Story 97 (report 68, mesuré le 2026-10-22 sur 1.0.209, remesuré sur 1.0.219 ; décisions de l'utilisateur Q97-1 texte A, Q97-2 code 2,
+Q97-3 refus entier d'une liste). Un nick absent du fichier de conf (faute de frappe d'un cron, nick retiré) donnait selon la commande :
+« Ce serveur est inconnu » en code 3 (Bkp, Index, Prune — après « Prunning nzz... » —, DiffBkp, Key, Report, Init, Mount, UMount, DelBkp,
+Restore), comme un nick sans base en code 0 (Status, Search, FileHist, TreeHist, TreeFind, DuIdx, IdxTop, DiffTop, RepoHistory,
+ArchiveHistory, DbStatus, DbEncrypt, DbDecrypt, CacheInfo, IdxPurge — « lancez Index » conseillait une commande qui échouerait), une
+fausse cause en code 1 (« Aucune archive indexée en base » : LstBkp, LstBkpFls ; « diff.db absent » : DbRekey), ou la bonne cause (Stats
+« pas trouvé dans <rc> », Storage et BkpReconcile « nick inconnu du rc ») ; `Index -n nzz` écrivait en plus `<cache>/<rc>-nzz-index-last.json`.
+
+- **borgHelper — contrôle unique `_unknown_nick_lines`**, dans `_cli_main` après `_rc_check` et avant `BorgHelper()` (dossier de cache), la
+  porte d'autorité et toute écriture : chaque nick de `-n` (liste `a,b` comprise ; sans `-n`, le nom de la machine) contre les sections du rc ;
+  inconnu -> `[ERREUR] nzz : nick inconnu du rc (nicks : n1, n2)` (une ligne par nick inconnu), **code 2**, stdout vide (même avec `-j`),
+  rien écrit. Liste avec un inconnu (`-n n1,nzz`) : refus entier, `n1` non traité. Mesuré sur un bac neuf (rc à deux nicks, 32 commandes
+  avec `-n nzz`) : les 32 sortent en 2 avec la même ligne, aucun fichier créé dans le cache (avant : `rc-nzz-index-last.json` après
+  `Index -n nzz`).
+- **Jamais refusés** : `-n ALL` ; `Stats` et `Storage` sans `-n` (tous les nicks) ; `Login` (`-n` nomme le nick qu'il crée) ; `CacheClean`
+  (documenté : supprime les entrées de cache d'un nick retiré du fichier de conf) ; fichier de conf absent (comme avant) ; une section à clé
+  `ALL` (écartée de `-n ALL`) reste un nick par son nom (`cfgreadnicks(named=True)`). `DEFAULT` et les sections `_…` sont inconnus.
+  `Storage` et `BkpReconcile`, qui nettoient déjà « a, b », gardent cette tolérance. Une erreur d'arguments passe avant le nick.
+- **Sortie d'un nick connu inchangée** : comparée commande par commande, 1.0.226 contre 1.0.227, sur un bac neuf (deux nicks `la`, `lb`,
+  dépôts neufs ; `-n la`, `-n la,lb`, `-n ALL`, Stats et Storage sans `-n`, Report `--summary`/`-o`/`-j`, fichier de conf en 0644 : avertissement
+  de droits à la même place ; seul le pied de version ignoré ; deux passes) : 111 puis 113 mesures sur 117 identiques à l'octet, codes de sortie
+  tous identiques ; les autres ne diffèrent que par
+  l'horloge ou l'état créé entre les deux passages (« depuis » de Report, place libre du disque, nouvelle archive d'un Bkp, chemin du script
+  cité par Restore, paire de DiffBkp calculée par le premier passage) — `work/s97/compare-226-227.md`.
+- **Changement visible** : le code de sortie d'un nick inconnu est 2 partout (avant 0, 1 ou 3) ; BkpReconcile passe de 1 à 2 (le watcher de
+  borgHelperWWW lui passe un nick lu du rc et ne lit que le JSON : inchangé, seule la ligne de journal change) ; les bases d'un nick retiré du
+  rc ne se lisent plus en CLI (`LstBkp`, `Status`… rendaient 0 avec leurs données). borgHelperWWW : un nick inconnu donne `400` et `exitcode` 2
+  (avant `200` pour les routes de lecture qui rendaient 0) — `_http_status` inchangé ; borgHelperWWW change aussi (revue 1 et 2 ci-dessous).
+- **Bibliothèque inchangée** : `cfgreaded` (« Ce serveur est inconnu »), `BorgHelper.storage` et `bkp_reconcile` gardent leur comportement.
+- **Fiche BkpReconcile** : code 2 aussi pour un nick inconnu.
+- **Revue 1 (décisions de l'utilisateur du 2026-11-18)** :
+  - **borgHelperWWW — nick mal formé** : avec des groupes actifs, `nick=%20n1`, `nick=n1,` ou `nick=DEFAULT` passaient le contrôle des groupes
+    (`_nick_list` nettoyait, `_cfgread('DEFAULT')` rendait la section) puis la CLI répondait 400 avec `(nicks : …)` = tous les nicks du rc ; `/index` et `/bkp`
+    répondaient « lancé » puis l'enfant détaché refusait en silence. Maintenant WWW ne passe à la CLI que les noms qu'il a contrôlés (`_nick_name_invalid` :
+    vide, espace de bord, `DEFAULT`, `_…` = inconnus : `403` avec groupes, `404` sans, avant tout lancement) et ne relaie jamais `(nicks : …)` (revue 2 : voir
+    plus bas) ; la CLI en terminal garde la liste. Réponses HTTP 200 -> 400 pour un nick inconnu, nick retiré du rc
+    illisible en CLI, CacheClean exempté : acceptés.
+  - **`-n ''` et éléments vides refusés** (avant : `-n ''` = tous les nicks pour Status, CacheInfo, DbStatus, DbEncrypt, DbDecrypt, DbRekey ; Status ignorait
+    une virgule finale) ; sauf Storage et BkpReconcile. Nom à espace de bord ou non imprimable affiché entre apostrophes ; `-n n1,ALL` : erreur d'arguments
+    (code 2, « -n : ALL ne se combine avec aucun autre élément ») ; nom de section à virgule : un nom (`cfgreadnicks(as_list=True)`, plus de join/split).
+  - **Textes** : fiche Storage (code 2 pour un nick de `-n` inconnu), pied de l'aide globale, TECHNICAL BkpReconcile ; exception documentée : section à clé
+    `ALL`, refusée par `Storage`/`BkpReconcile` en bibliothèque (comportement d'avant).
+- **Revue 2 (décisions de l'utilisateur du 2026-11-18)** :
+  - **`BORGHELPERC_NO_NICK_LIST=1`** posé par borgHelperWWW sur chaque appel de la CLI (sync, détaché, watcher) : la CLI écrit `[ERREUR] nzz : nick inconnu
+    du rc` sans liste (fail-closed, comme `BORGHELPERC_NO_CLEANUP_NOTICE`) ; le masque `_mask_nick_list` ne reste que seconde barrière, limité au stderr et aux
+    lignes `[ERREUR] … nick inconnu du rc` (plus le stdout : il altérait une ligne de données).
+  - **Téléchargements** (sécurité) : `nick=DEFAULT` ou `_…` ne contourne plus `EXTERNAL_OPS` sur `/download/file` et `/download/tar` (`_borg_cfg` refuse, 404 ;
+    `_check_external_ops` répond 404 au lieu de `continue` pour un nom mal formé). `/cacheclean` : un nom mal formé donne aussi 404 avant la CLI.
+  - **Listes explicites de WWW** (`ALL` en mode dossier, `/storage`) : énumérées avec `cfgreadnicks(as_list=True)` ; les sections inadressables (`[ web ]`,
+    `[a,b]`) sont écartées avec un `[WARN]`, jamais nettoyées (la CLI refusait toute la liste).
+  - **Affichage** : un nom à virgule (`[a,b]`) est entouré d'apostrophes dans la liste ; `-n 'ALL,'` : « ALL ne se combine avec aucun autre élément ».
+  - **Contrôles du push selftest adaptés** (403 décidé pour un nom mal formé) : `_unknown_ok` (liste présente côté CLI, absente côté HTTP, mode dossier
+    compris), `_scope_dir_ok`, `_dm_single_scope` ; ajoutés : `nick DEFAULT ou _… sur /download/…`, `sections de rc inadressables …` ; étendu : variables d'environnement
+    des enfants de WWW. Dicts d'échec de `_st_errors` et `_ix_cli_exit_codes` seuls sur leur ligne.
+  - **Contrôles** : exemptions prouvées par la CLI réelle (Stats et Storage sans `-n`, CacheInfo `-n ALL`, CacheClean inconnu, Login nouveau) ; décor avec
+    `BORG_EXE` inexistant ; échecs affichés en un dict `{clé: False}` ; oracle BkpReconcile tiré du décor ; `_ix_cli_exit_codes` exclut le refus ; push
+    selftest : `nick mal formé (revue 97)`.
+- **Revue 3 (portage sur 1.0.226 ; décision de l'utilisateur du 2026-12-08 : carte « nom de section inutilisable » de la page de garde gardée)** :
+  - **borgHelperWWW, sécurité (mode `-C` avec groupes)** : `nick=ALL` (ou la valeur par défaut `ALL` d'une route : `/report`, `/idxpurge`, `/cacheinfo`…)
+    passe `-n ALL` à la CLI, qui traite aussi une section `[ web ]` que la liste servie écarte — ses droits n'étaient plus contrôlés (lecture ET
+    mutation sans droit). Maintenant les droits sont contrôlés sur exactement les noms que la CLI développera (`_cli_nicks`, lus bruts par
+    `_cfgread_rc`) : section sans droit -> `403`, rien lancé ; périmètres calculés sur ces mêmes noms. `/stats` sans `nick` : `403` pour tous dès
+    qu'une telle section existait — droits réels de chaque section maintenant.
+  - **borgHelperWWW** : nick retiré du rc jamais resservi depuis le cache de réponses (présence dans le rc dans l'empreinte : `400` de la CLI) ;
+    `nick=` vide en mode `-C` : `404` sans groupes (avec groupes : contrôlé d'abord comme `ALL`) (avant : CLI lancée sans `-n`, donc sur le nom de la machine) ; section littérale `[ALL]` écartée des listes
+    explicites (`-n n1,ALL` faisait refuser toute la liste) ; page de garde : les sections écartées (virgule, espace de bord) gardent leur carte
+    « ⚠ nom de section inutilisable » (jamais lancées ; texte de la cause : « espace de bord » ajouté) ; les facettes attribuent la ligne
+    `[ERREUR] nzz : nick inconnu du rc` à son nick ; `/bkp/probe` : même règle de nom que `/bkp` (`[default]` est un nick, casse exacte).
+  - **borgHelper** : `Storage` et `BkpReconcile` refusent aussi `-n ''`, `-n ','`, `-n ' '` (code 2 ; avant : « Aucun dépôt. » code 0, ou tous les
+    nicks pour `BkpReconcile -n ''`) ; les éléments vides à côté d'un nom restent ignorés.
+  - **Revue 4 (décision de l'utilisateur du 2026-12-08 : 403 générique pour les noms tirés du rc)** : `[ web ]` aussi suivie par les empreintes
+    (`_cache_db_paths` sans rognage, `_capture_fingerprints`, `_external_fingerprint`), `/cacheinfo` et la purge de `/cacheclean` (avant : fragment
+    de scopecache.db rangé avec une empreinte vide, jamais périmé, jamais purgé) ; `403` d'un nom tiré du rc (`ALL`, vide, sections de `/stats`) :
+    « Groupe insuffisant pour au moins une section du rc », sans nom (avant : la première section sans droit nommée) ; `[a,b]` : `403` pour tous
+    sur `ALL` avec groupes, documenté et figé (développement de `-n ALL` section par section : reporté) ; course d'une section ajoutée entre le
+    contrôle et l'enfant documentée.
+  - **Docs** : fenêtre de la course « section retirée entre WWW et l'enfant » (jusqu'à 5 s, mémo du rc), consommateurs des sections écartées,
+    fichier de conf non régulier (aucun refus, comme absent).
+  - **Contrôles** : `_hl_unknown_nick` — BorgCleanup jamais refusé, `as_list` sans clé ALL, mémo `named` gardé (rc conservé), fichier de conf en
+    0644 (sortie identique avec et sans le contrôle, `[WARN]` en tête), `-n` réduit à rien, variable `BORGHELPERC_NO_NICK_LIST` héritée retirée ;
+    push selftest — `nick=ALL contrôlé sur les sections que la CLI développe`, `cache de réponses (revue 97)`, `sections de rc inadressables`
+    étendu (`[ALL]`, clé ALL, carte de la page de garde sur rc réel, mode dossier simulé), `nick mal formé` (donnée de stdout à la forme masquable,
+    `_rc_scrub`, `_facet_err_lines`, `nick=` vide), `/download` avec `[_borgHelperWWW]` présente, `/bkp/probe` `[default]`.
+- **Contrôles** : `nick inconnu du rc (story 97)` (32 commandes, listes, sans `-n`, `-j`, rien écrit, exceptions, structure) ; adaptés —
+  `Storage : erreurs par nick …` (« inconnu » et DEFAULT passent par la bibliothèque) et `BkpReconcile (story 97) : CLI sans -n …` (code 2).
+
 ## borgHelper 1.0.226 — Le Bkp rattrape l'arriéré des comptes par inode, dans son Index de fin — 2026-12-07
 
 Story 130 (décision de l'utilisateur du 2026-11-23 : découpage de l'étude 104 § 3, cause 3 ; `work/perf-rapport.md`, cause n° 1 ; amendée le 2026-12-07 après la revue 1). Avant : les paires

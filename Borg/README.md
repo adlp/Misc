@@ -1245,6 +1245,63 @@ Codes de sortie de l'aide et des arguments : `-h`, `-H <commande connue>` -> 0 ;
 absent (aide globale) -> 2. Avant 1.0.206, toute aide et toute erreur d'arguments sortaient en 1 (getopt invalide et
 argument parasite compris). CodecSelfTest et PerfBench refusent aussi les options qui ne sont pas les leurs.
 
+Nick inconnu du rc (1.0.227, story 97) : **une seule règle pour toutes les commandes** qui acceptent `-n` — le nick de `-n` (ou, sans
+`-n`, le nom de la machine) est comparé aux nicks du fichier de conf avant toute commande, tout dossier de cache et toute écriture :
+inconnu -> une ligne par nick inconnu sur stderr, **code 2** (la commande n'a rien fait), stdout vide (même avec `-j`) :
+
+```
+[ERREUR] nzz : nick inconnu du rc (nicks : n1, n2)  [borgHelper v1.0.227]
+```
+
+Liste `-n n1,nzz` : refus entier, `n1` n'est pas traité (faute de frappe = rien lancé). Un nick est « connu » s'il est une section du
+fichier de conf — ni `DEFAULT`, ni une section `_…` (réservées), ni `ALL` ; une section à clé `ALL` (écartée de `-n ALL`) reste un nick par son nom
+pour la CLI (en bibliothèque, `Storage` et `BkpReconcile` la disent encore « inconnue du rc », code 1 : comportement d'avant, inchangé). Un nom de
+section à virgule (`[web,old]`) est UN nom, jamais deux. `-n ALL` n'est jamais concerné (nicks lus dans le fichier), mais `ALL` ne se
+combine avec aucun autre élément (`-n n1,ALL`, `-n ALL,` : erreur d'arguments, code 2, « -n : ALL ne se combine avec aucun autre élément ») ;
+`Stats` et `Storage` sans `-n` traitent tous les nicks, sans refus. Fichier de conf sans aucun nick : `(nicks : aucun)` ; fichier de
+conf absent ou qui n'est pas un fichier ordinaire (tube, `-C <(…)`) : traité comme avant, sans refus (chaque commande le dit). Exceptions : `Login` (`-n` nomme le nick qu'il crée) et `CacheClean` (qui supprime
+les entrées de cache d'un nick retiré du fichier de conf) ; `BorgCleanup` n'a pas `-n`. Une erreur d'arguments (option refusée, `-f`
+manquant, `-j` avec plusieurs nicks) passe avant. **`-n ''` et éléments vides** (`-n n1,`, `-n ,n1`) : refusés (`[ERREUR] '' : nick inconnu du rc …`),
+sauf pour `Storage` et `BkpReconcile`, qui ignorent les éléments vides À CÔTÉ d'un nom (`-n n1,,n2`) et nettoient « a, b » — mais une valeur
+réduite à rien (`-n ''`, `-n ','`, `-n ' '`) y est refusée aussi (avant : `Storage` « Aucun dépôt. » en code 0, `BkpReconcile -n ''` traitait tous
+les nicks ; revue 3) ; avant, `-n ''` valait « tous les nicks » pour
+`Status`, `CacheInfo`, `DbStatus`, `DbEncrypt`, `DbDecrypt` et `DbRekey`, et `Status` ignorait une virgule finale (choix de l'utilisateur : refus, comme
+toute faute de frappe). Un nom vide, blanc, à espace de bord (`' n1'`, `'n1 '`) ou à caractère non imprimable (saut de ligne) est affiché entre
+apostrophes (`repr`) : l'espace fautif se voit et le nom ne forge jamais une ligne. Avec un fichier de conf en droits larges, le `[WARN] … accessible au
+groupe/autres` (une fois par processus) précède la ligne `[ERREUR]`. Avant 1.0.227, cinq comportements selon la commande : « Ce serveur est inconnu »
+(code 3 : Bkp, Index, Prune — après « Prunning nzz... » —, DiffBkp, Key, Report, Init, Mount, UMount, DelBkp, Restore), comme un nick sans
+base (code 0 : Status, Search, FileHist, TreeHist, TreeFind, DuIdx, IdxTop, DiffTop, RepoHistory, ArchiveHistory, DbStatus, DbEncrypt,
+DbDecrypt, CacheInfo, IdxPurge), « Aucune archive indexée en base » (code 1 : LstBkp, LstBkpFls), « diff.db absent » (code 1 : DbRekey), « pas trouvé dans <rc> » (Stats)
+ou « nick inconnu du rc » (code 1 : Storage, BkpReconcile) ; `Index -n nzz` écrivait en plus `<cache>/<rc>-nzz-index-last.json` pour un
+nick qui n'existe pas, et une faute de frappe dans un cron (`Status`, `Search`) sortait en code 0. Un nick retiré du fichier de conf ne
+se consulte donc plus (`Status`, `LstBkp`… sur ses bases restées dans le cache) : le remettre dans le fichier de conf, ou `BorgCleanup`
+pour retirer ses restes (choix de l'utilisateur). borgHelperWWW (1.38.0) : le code 2 donne `400` avec `exitcode` 2 et la ligne dans `stderr` — les
+routes de lecture qui répondaient `200` (code 0) pour un nick inconnu répondent maintenant `400` (accepté par l'utilisateur) ; **la liste
+`(nicks : …)` n'est jamais relayée** (jamais les nicks d'un autre groupe) : WWW pose `BORGHELPERC_NO_NICK_LIST=1` sur chaque borgHelper qu'il lance
+(la CLI écrit alors `[ERREUR] nzz : nick inconnu du rc` sans liste ; comme `BORGHELPERC_NO_CLEANUP_NOTICE`), et retire la liste du stderr relayé
+en seconde barrière (lignes `[ERREUR] … nick inconnu du rc` seulement, jamais le stdout) — la CLI en terminal la garde ; WWW ne passe à la CLI que les noms qu'elle a contrôlés : un nom vide, à espace de bord (`nick=%20n1`, `nick=n1,`), `DEFAULT` ou section `_…`
+est un nick inconnu (`403` avec groupes, `404 Nick inconnu` sans, avant tout lancement — `/index` et `/bkp` compris : plus de « lancé » suivi d'un refus
+muet de l'enfant détaché ; téléchargements compris : `nick=DEFAULT` ne contourne pas `EXTERNAL_OPS`) ; `CacheClean` exempté de la règle de la CLI (`/cacheclean` :
+un nom mal formé donne `404` avant la CLI ; `nick=` vide aussi en mode `-C` sans groupes — avec groupes, il est d'abord contrôlé comme `ALL`
+(`403` possible) ; avant, la CLI était lancée sans `-n`, donc sur le nom de la machine) ; un nick
+retiré du rc n'est jamais resservi depuis le cache de réponses de WWW (la CLI est relancée et refuse : `400`). Les sections de rc que l'API ne peut
+pas adresser (`[ web ]` : espace de bord ; `[a,b]` : virgule ; `[ALL]`) ne sont jamais mises dans une liste explicite de WWW (`ALL` en mode dossier,
+`/storage`, `/access`, recalcul de la page de garde, watcher) : écartées avec un `[WARN]` au journal (jamais nettoyées : la CLI refuserait toute la
+liste) ; la page de garde les montre en carte « ⚠ nom de section inutilisable » (jamais lancées). En mode `-C`, `nick=ALL` (ou la valeur par défaut
+`ALL` d'une route) passe `-n ALL` à la CLI, qui, elle, traite `[ web ]` : avec des groupes, ses droits sont contrôlés comme ceux des autres
+sections (`403` sans droit, rien lancé), son périmètre compte, et elle est suivie par les empreintes du cache, `/cacheinfo` et `/cacheclean` ;
+`/stats` sans `nick` applique les droits réels de chaque section affichée. Un refus sur un nom tiré du rc (`nick=ALL`, `ALL` par défaut,
+`nick=` vide, sections de `/stats` sans `nick`) répond `403 Groupe insuffisant pour au moins une section du rc — …`, sans nommer la section
+(décision de l'utilisateur, revue 4) ; un nick demandé explicitement reste nommé. Une section à virgule (`[a,b]`) : la CLI découpe `-n ALL`
+aux virgules (`a` et `b`, qui ne sont pas des sections) ; avec des groupes, `nick=ALL` (et `ALL` par défaut) répond donc `403` à tout le monde,
+admin compris, comme avant 1.38.0 — renommer la section ; `/stats` sans `nick` la lit entière. Le contrôle lit le rc tel que WWW le voit :
+une section AJOUTÉE entre ce contrôle et la lecture de l'enfant (fenêtre : jusqu'à 5 s par le mémo du rc, sinon le temps de démarrage de
+l'enfant) serait traitée par `-n ALL` sans contrôle de ses droits (section neuve : ni archive ni base). Le filtre `nick=` de `/frontpage`
+rogne les espaces : la carte d'une section `[ web ]` n'apparaît que dans la page entière. Une
+section retirée du rc entre la lecture de WWW et celle de l'enfant fait refuser la liste entière (course acceptée) : la fenêtre va jusqu'à 5 s
+quand le `stat` du rc ne change pas (mémo du rc, 1.0.224 : rc sur un système de fichiers réseau dont le client garde les attributs), quelques
+millisecondes sinon.
+
 Fichier de conf illisible (1.0.212) : lu une fois avant toute commande (après les arguments ; CodecSelfTest et PerfBench, qui
 ne le lisent pas, exceptés) — ligne sans `=`, clé avant la première section, section en double, clé en double dans une section
 (la CLI compare les clés sans tenir compte de la casse : `BORG_REPO` et `borg_repo` sont la même clé), encodage invalide, BOM,
@@ -1298,7 +1355,7 @@ Options communes :
 
 | Option | Description |
 |--------|-------------|
-| `-n <nickname>` | Dépôt cible (défaut : hostname) |
+| `-n <nickname>` | Dépôt cible (défaut : hostname) ; nick absent du fichier de conf, ou liste `a,b` qui en contient un : refus, code 2 (« Nick inconnu du rc », 1.0.227) |
 | `-n ALL` | Tous les dépôts du fichier de conf |
 | `-d` | Mode debug (cumulable : `-dd`) — trace sans secret (1.0.215) : `BORG_PASSPHRASE`, `BORG_NEW_PASSPHRASE`, `BORG_PASSCOMMAND` et `BORGHELPERC_RUNTIME_PASSPHRASE` affichées `***`, et leurs valeurs remplacées par `***` partout dans la trace ; une passphrase très courte masque aussi d'autres mots, et pas seulement dans la trace : sous `-d`, aussi dans le JSON de Report sur stdout, les messages de borg affichés et le message d'échec d'Index (`index-last.json`) ; restent visibles : les identifiants dans l'URL de `BORG_REPO` et les valeurs de `BORG_RSH` (ex. `sshpass -p …`) |
 | `-C <fichier>` | Fichier de conf alternatif |
@@ -2580,14 +2637,15 @@ vivant ; « `aucun Bkp interrompu` » sinon). Nick non vérifié : avec des lign
 ou dépôt) — réessayer` » en plus (1.0.199, passphrase absente : « `vérification impossible (passphrase borg absente)` », les
 sources d'une passphrase étant dites par le `[WARN]`) ; sans ligne ouverte, « `<nick> : vérification impossible` » seule.
 Nick inconnu du rc (faute
-de frappe, ou nom de la machine sans `-n`) : une seule ligne pour ce nick, « `<nick> : nick inconnu du rc` », à sa place dans
-l'ordre de la demande (aussi avec `-j`, sur stderr). Code 0 :
+de frappe, ou nom de la machine sans `-n`) : refusé avant la commande en CLI (1.0.227 : `[ERREUR] <nick> : nick inconnu du rc (nicks : …)`,
+code 2, voir « Nick inconnu du rc ») ; la bibliothèque garde sa ligne unique « `<nick> : nick inconnu du rc` », à sa place dans
+l'ordre de la demande (aussi avec `-j`, sur stderr, code 1). Code 0 :
 chaque nick vérifié ; 1 : vérification impossible (`borg list` en échec ou arrêté, dépôt local absent — `[WARN]` de borg dit ;
 base illisible — `[WARN] <nick> : base illisible (…)` ; passphrase absente — `[WARN] <nick> : rapprochement impossible —
 passphrase borg absente : la donner par …` qui cite `BORG_PASSPHRASE` dans le rc (ou `POST /login` de borgHelperWWW),
 `BORGHELPERC_RUNTIME_PASSPHRASE` dans l'environnement du serveur, `-P` en CLI, `X-Borg-Passphrase` en HTTP, sans « réessayé » ;
 à l'Index et au début d'un Bkp, même
-`[WARN]` suivi de « réessayé au prochain Index » : l'Index réessaie), nick inconnu du rc, rc sans nick. Passphrase fausse
+`[WARN]` suivi de « réessayé au prochain Index » : l'Index réessaie), rc sans nick (nick inconnu du rc : code 2 en CLI, 1 en bibliothèque). Passphrase fausse
 (`-P` erroné) : `non vérifié`, comme avant. `BkpReconcile -P` à la main n'avance la fin que si l'archive du run existe (ligne
 fermée en succès, notifiée au passage suivant) ; s'il conclut `absent`, l'avis d'échec n'arrive qu'au délai
 `BKP_STATUS_TIMEOUT` : le watcher a gardé ce run comme traité. Une ligne `absent` reste ouverte
@@ -2786,7 +2844,7 @@ ajoute « — ⚠ stockage presque plein » à la ligne du stockage et, sous cha
 
 `kind` : `ssh`, `tunnel` ou `local` (accès au dépôt) ; `named` : nom posé par `STORAGE` (du stockage, et de chaque dépôt) ;
 `repo` : une des écritures du dépôt (la plus petite) ; `kind` `autre` : forme borg 2 rangée par `STORAGE`. Code 1 dès qu'un
-nick est en erreur — inconnu du rc (`DEFAULT` et les sections `_…` compris), `BORG_REPO` absent ou de forme borg 2 sans
+nick est en erreur — inconnu du rc (`DEFAULT` et les sections `_…` compris ; bibliothèque : la CLI refuse d'abord tout nick de `-n` inconnu, code 2, 1.0.227), `BORG_REPO` absent ou de forme borg 2 sans
 `STORAGE` (nick non placé), rc illisible (`*` : « `Fichier <rc> absent` », ou le type de l'erreur de lecture — `ParsingError`,
 `DuplicateOptionError (clé X)`, `PermissionError (Permission denied)` —, jamais la ligne ni la valeur fautive ; aucun nick lu ;
 `-n ALL` de même : développé par Storage après ce contrôle ; en CLI, depuis 1.0.212, un rc illisible arrête la commande avant
@@ -3411,8 +3469,8 @@ clients/c1.rc = c1
   — maître ou rc listé illisible, watcher, démarrage). Les
   conseils de commande de `stderr` (« borgHelper -c Index -n db », « … DbEncrypt … ») deviennent
   « borgHelper -C <rc préfixe> -c … » ; badge « base non chiffrée » de l'UI (1.24.3) : même forme, nick nu.
-- **Nick inconnu** : `web:zzz` (préfixe servi) -> réponse de borgHelper pour un nick inconnu de ce rc, comme
-  avant ; nom sans préfixe, préfixe inconnu, `préfixe:ALL`, liste vide (`nick=,`) ou `nick=` vide (seul un `nick`
+- **Nick inconnu** : `web:zzz` (préfixe servi) -> réponse de borgHelper pour un nick inconnu de ce rc (depuis 1.0.227 : `400`, `exitcode` 2, ligne
+  `[ERREUR] zzz : nick inconnu du rc` — sans la liste des nicks, comme toute réponse HTTP) ; nom sans préfixe, préfixe inconnu, `préfixe:ALL`, liste vide (`nick=,`) ou `nick=` vide (seul un `nick`
   **absent** prend la valeur par défaut de la route — avant : `nick=` vide visait tous les nicks de tous les rc) -> `404 Nick inconnu`
   (`403` quand les groupes sont actifs, comme tout nick inconnu). `POST /login` : `nickname=préfixe:nick`
   obligatoire (préfixe servi), écrit dans le rc du préfixe ; droit admin lu dans le `[DEFAULT]` de ce rc.
@@ -3575,7 +3633,8 @@ comportement inchangé, seule `X-API-Key` fait foi. Une fois activée (nom du he
   `ALL` comprise, que `ALL` ne liste pas).
 - **Route à un nick, appelant à périmètre restreint** (≥ 1.32.0, **correctif de sécurité**, mode `-C` compris)
   : LstBkpFls, DiffBkp, Restore, Restore -L, téléchargements — `nick` doit nommer **exactement un** nick :
-  `ALL`, vide, espaces autour, liste ou doublon -> `400`, rien lancé. Avant : périmètre lu sur la chaîne brute
+  `ALL`, vide, liste ou doublon -> `400`, rien lancé ; espaces autour, élément vide (`n1,`), `DEFAULT`, `_…` -> `403` (nom mal formé = nick inconnu, niveau 0
+  au contrôle des groupes, avant la route ; 1.38.0). Avant : périmètre lu sur la chaîne brute
   (vu comme « illimité ») ; en mode dossier, le nom nettoyé était ensuite lancé.
 - **Interface web — nicks sans aucun droit invisibles** : le comportement *fail-closed* ci-dessus
   refuserait en bloc `GET /report?nick=ALL` (utilisé par la liste des serveurs) dès qu'**un seul** nick
@@ -4105,8 +4164,8 @@ GET /api/frontpage[?nick=a,b]      (X-API-Key ; ETag / If-None-Match -> 304 ; Ca
   secret de requête ; sa page et ses routes gardent leur comportement. Sans clé d'API : 401, sans aucun nom de nick.
 - **Noms de nick** : tous les noms de section que `/access` expose sont servis (y compris ceux d'avant la règle de nom 1.0.175 : espace, accent, « @ »), sauf `ALL`, `DEFAULT` et « Totaux »
   EXACTS (le CLI ne réserve que ces écritures : `all`, `All`, `default` sont des nicks ; « Totaux » n'est jamais traité comme une ligne de nick) ; un nom qui casserait `-n a,b,c` (« : », tiret initial,
-  caractère de contrôle) n'est jamais lancé : sa carte porte une ligne d'erreur dite. Une virgule ou une espace de bord dans un nom de section n'est atteignable qu'en mode dossier (le mode `-C`
-  éclate la liste des sections sur les virgules et rogne les espaces, comme le CLI). `/storage` garde sa règle stricte.
+  caractère de contrôle ; depuis 1.38.0 aussi virgule et espace de bord, `[a,b]`, `[ web ]`, dans les deux modes — la liste des sections est lue section par section,
+  jamais éclatée ni rognée) n'est jamais lancé : sa carte porte une ligne d'erreur dite (« nom de section du rc inutilisable … »). `/storage` garde sa règle stricte.
 - **Recalcul** : délai propre à chaque lancement — **300 s**, indépendant de `BORGHELPERWWW_TIMEOUT` (jamais infini), temps total d'un lot borné à 600 s, bail renouvelé avant chaque lancement. Un lot de plus d'un
   nick dont la sortie est inexploitable (rc invalide d'un nick) est **relancé par dichotomie** : les nicks sains sont rangés, seul le fautif reçoit une facette d'erreur (sa ligne, son `[ERREUR]`), refaite après
   5 min. Un **délai** ne bissecte pas : chaque nick local du lot est sondé, les nicks au dépôt figé sont écartés SANS sous-processus, les autres relancés une fois ; un nick dont le dernier essai a échoué

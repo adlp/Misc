@@ -88,7 +88,7 @@ from borgHelper import (Version as BORGHELPER_VERSION, BorgRunner, BorgHelper, _
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.37.0"
+WWW_VERSION="1.38.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -750,12 +750,29 @@ def _rc_startup():
 
 if DIR_MODE: _rc_startup()
 
+_NICK_SKIP_WARNED=set()
+
+def _servable_nicks(names):
+    """Revue 97 (row 17, R2-3) : noms de section d'un rc que l'API peut adresser — ÉCARTÉS, jamais nettoyés, ceux qu'elle ne peut pas
+    (`_nick_name_invalid` : `[ web ]`, … ; virgule : `[a,b]`, un nom pour la CLI, deux pour une liste) ; un `[WARN]` une fois par nom.
+    Une liste explicite (ALL en mode dossier, /storage) ne contient ainsi que des noms que la CLI connaît tels quels : Q97-3 (refus
+    entier d'une liste qui contient un inconnu) ne fait plus tomber tout le rc pour une section mal nommée."""
+    out=[]
+    for n in names:
+        if _unservable(n):
+            if n not in _NICK_SKIP_WARNED:
+                _NICK_SKIP_WARNED.add(n)
+                print(f"[WARN] section du rc non servie par l'API (nom inapte : {n!r}) — absente de ALL et de /storage",file=sys.stderr,flush=True)
+            continue
+        out.append(n)
+    return out
+
 def _rc_bare_nicks(e):
     """Nicks NUS du rc (cfgreadnicks : relu à chaque appel, comme en mode -C ; une fois par requête : instantané _RC_REQ).
     Revue 1 (row 11) : rc devenu illisible (liste ancienne gardée) -> aucun nick, jamais une erreur."""
     r=_RC_REQ.get()
     if r is not None and e.prefix in r['nicks']: return r['nicks'][e.prefix]
-    try: v=[n.strip() for n in (e.bh.borg.cfgreadnicks() or '').split(',') if n.strip()]
+    try: v=_servable_nicks(e.bh.borg.cfgreadnicks(as_list=True) or [])   # revue 97 (row 17) : liste, noms inaptes écartés
     except (OSError,UnicodeDecodeError,configparser.Error) as x:
         v=[]
         if r is not None: r.setdefault('nicks_err',{})[e.prefix]=x   # 1.33.0 (revue 87a row 49) : /storage le dit, une seule lecture
@@ -774,11 +791,52 @@ def _stats_sections():
     if not DIR_MODE: return _rc_sections(CFGFILE)
     return [f"{e.prefix}:{b}" for e in _rc_state().entries.values() for b in _rc_sections(e.path)]
 
+def _nick_name_invalid(n):
+    """Revue 97 (row 1, décision de l'utilisateur) : nom qui ne peut pas être un nick du rc — vide, espace de bord (« n1 », « %20n1 »),
+    `DEFAULT` ou section `_…` (réservées) : inconnu pour WWW, comme pour borgHelperWWW avant tout lancement. Jamais un nom que la CLI
+    pourrait lire autrement que WWW (le contrôle des groupes et le lancement voient les MÊMES noms). Casse exacte, comme la CLI."""
+    return (not isinstance(n,str)) or not n or n!=n.strip() or n=='DEFAULT' or n.startswith('_')
+
+def _unservable(n):
+    """Revue 97 (row 17 ; revue 3, row 24) : nom de section que l'API n'adresse pas — _nick_name_invalid, virgule (`[a,b]`), ou section
+    littérale `[ALL]` (`-n n1,ALL` : erreur d'arguments de la CLI, toute la liste refusée)."""
+    return _nick_name_invalid(n) or ',' in n or n=='ALL'
+
+def _rc_unservable():
+    """Revue 3 (row 25, décision de l'utilisateur : carte 104d gardée) : noms de section du rc ÉCARTÉS par _servable_nicks (espace de bord,
+    virgule, `[ALL]`), noms exposés — pour la carte « nom de section inutilisable » de /frontpage SEULEMENT : jamais passés à la CLI, jamais
+    contrôlés comme des nicks de requête. Rc illisible : aucun (l'erreur est dite par _storage_nicks)."""
+    out=[]
+    for p,e in ([('',None)] if not DIR_MODE else [(e.prefix,e) for e in _rc_state().entries.values()]):
+        try: raw=(_bh_paths.borg if e is None else e.bh.borg).cfgreadnicks(as_list=True) or []
+        except (OSError,UnicodeDecodeError,configparser.Error): raw=[]
+        out+=[(f"{p}:{n}" if e is not None else n) for n in raw if _unservable(n)]
+    return out
+
+def _cfgread_rc(nick):
+    """Revue 3 (row 20, E3-1/E3-2, sécurité) : section d'un nom TIRÉ DU RC (développement de `-n ALL` par la CLI, sections de /stats sans
+    nick, cartes de /frontpage) — lecture brute, SANS _nick_name_invalid : ces noms ne viennent pas de la requête et la CLI les traite tels
+    quels (`[ web ]`) ; _cfgread reste la porte des noms de la requête. Mode dossier : `préfixe:nom` du rc du préfixe."""
+    if not DIR_MODE: return _bh_paths.borg.cfgread(nick)
+    p,sep,b=str(nick or '').partition(':')
+    e=_rc_state().entries.get(p) if sep and b else None
+    return e.bh.borg.cfgread(b) if e is not None else None
+
+def _cli_nicks(nick_param):
+    """Revue 3 (row 20, E3-1, sécurité) : noms que la CLI TRAITERA pour `nick_param`. Mode -C, `ALL` (ou vide) : WWW passe `-n ALL` tel quel
+    et la CLI le développe par cfgreadnicks() (chaîne jointe coupée aux virgules, éléments TELS QUELS — `[ web ]` compris, que
+    _nick_list('ALL') écarte) ; ailleurs (mode dossier : liste explicite servie ; noms de la requête) : _nick_list. Lus par _cfgread_rc quand
+    _cli_from_rc(nick_param)."""
+    if _cli_from_rc(nick_param): return [n for n in (_bh_paths.borg.cfgreadnicks() or '').split(',') if n]
+    return _nick_list(nick_param)
+
+def _cli_from_rc(nick_param): return not DIR_MODE and (not nick_param or nick_param=='ALL')
+
 def _rc_entry_of(nick):
     """(_RcEntry, nick nu) d'un nick exposé `préfixe:nick` d'un rc disponible ; sinon (None, None). `préfixe:ALL` : inconnu
-    (revue 1, row 5 — jamais un 3e moyen de viser tout un rc)."""
+    (revue 1, row 5 — jamais un 3e moyen de viser tout un rc). Revue 97 : nom nu invalide (_nick_name_invalid) : inconnu."""
     p,sep,b=str(nick or '').partition(':')
-    e=_rc_state().entries.get(p) if sep and b and b!='ALL' else None
+    e=_rc_state().entries.get(p) if sep and b and b!='ALL' and not _nick_name_invalid(b) else None
     return (e,b) if e is not None else (None,None)
 
 def _bhn(nick):
@@ -794,7 +852,7 @@ def _cfgread(nick):
     """Section rc du nick exposé, ou None (inconnu ; mode dossier : préfixe inconnu ou rc indisponible compris). Mode -C :
     _bh_paths.borg.cfgread(nick), comme avant. Revue 2 (row 41) : rc servi devenu illisible -> l'erreur de configparser remonte,
     comme en mode -C (500 « configuration illisible » des actions)."""
-    if not DIR_MODE: return _bh_paths.borg.cfgread(nick)
+    if not DIR_MODE: return None if _nick_name_invalid(nick) else _bh_paths.borg.cfgread(nick)   # revue 97 : DEFAULT, `_…`, espaces de bord : inconnus
     e,b=_rc_entry_of(nick)
     return e.bh.borg.cfgread(b) if e is not None else None
 
@@ -1959,7 +2017,9 @@ def _resolve_scopes_for_request(request,nicks,for_restore=False):
     user_groups=_parse_groups(request.headers.get(GROUPS_HEADER))
     out={}
     for n in nicks:
-        cfg=_cfgread(n)   # 1.32.0 : rc du nick
+        # revue 3 (row 20) : lecture brute — `nicks` vient de _cli_nicks (ALL en mode -C : `[ web ]` compris, que la CLI traite) ; un nom de la
+        # requête mal formé a déjà reçu 403 au contrôle des groupes (niveau 0), donc tout nom qui arrive ici est valide ou tiré du rc
+        cfg=_cfgread_rc(n)   # 1.32.0 : rc du nick
         out[n]=_resolve_path_scope(user_groups,cfg,for_restore=for_restore) if cfg is not None else None
     return out
 
@@ -1971,11 +2031,12 @@ def _any_scoped(scopes):
 
 def _single_nick_scope(request,nick,for_restore=False):
     """Revue 3 (row 44) : routes à UN nick (LstBkpFls, DiffBkp, Restore, Restore -L, téléchargements) — périmètre calculé sur le
-    nick RÉELLEMENT lancé (développé par _nick_list : mode dossier, _rc_groups nettoie le nom avant le lancement), jamais sur la
-    chaîne brute (cfgread('ALL'), « ␣web:x » -> None = « illimité »). Appelant à périmètre restreint sur l'un des nicks visés :
-    ALL, vide, espaces, liste ou doublon -> 400. Sinon : périmètre du nick (None = illimité), comme avant."""
+    nick RÉELLEMENT lancé (_nick_list rend les éléments tels quels, revue 97 : la CLI reçoit les noms que les groupes ont contrôlés), jamais
+    sur la chaîne brute (cfgread('ALL'), « ␣web:x » -> None = « illimité »). Nom mal formé (espace de bord, élément vide, DEFAULT, `_…`) :
+    inconnu, 403 au contrôle des groupes (niveau 0) avant d'arriver ici. Appelant à périmètre restreint sur l'un des nicks visés :
+    ALL, vide, liste ou doublon -> 400. Sinon : périmètre du nick (None = illimité), comme avant."""
     if not GROUPS_HEADER: return None
-    nicks=list(dict.fromkeys(_nick_list(nick)))
+    nicks=list(dict.fromkeys(_cli_nicks(nick)))   # revue 3 (row 20) : noms que la CLI traitera (ALL en mode -C : `[ web ]` compris)
     scopes=_resolve_scopes_for_request(request,nicks,for_restore=for_restore)
     if not _any_scoped(scopes): return None
     if nick in (None,'','ALL') or nicks!=[nick]:
@@ -2032,8 +2093,10 @@ def _nick_list(nick_param):
     disponibles, dans l'ordre de la liste du maître."""
     if not nick_param or nick_param=='ALL':
         if DIR_MODE: return [f"{e.prefix}:{b}" for e in _rc_state().entries.values() for b in _rc_bare_nicks(e)]
-        return [n.strip() for n in (_bh_paths.borg.cfgreadnicks() or '').split(',') if n.strip()]
-    return [n.strip() for n in nick_param.split(',') if n.strip()]
+        return _servable_nicks(_bh_paths.borg.cfgreadnicks(as_list=True) or [])   # revue 97 (row 17) : liste, noms inaptes écartés (pas nettoyés)
+    # revue 97 (row 1) : éléments TELS QUELS (ni strip ni éléments vides retirés) — le contrôle des groupes et le lancement voient les
+    # mêmes noms que la CLI ; un nom mal formé (« n1 », « », DEFAULT) est inconnu (_cfgread -> None : 403 avec groupes, 404 sinon)
+    return nick_param.split(',')
 
 def _check_group_access(request: Request):
     if not GROUPS_HEADER: return  # fonctionnalité désactivée : X-API-Key seul fait foi
@@ -2067,11 +2130,18 @@ def _check_group_access(request: Request):
     if nick_param is None and path=='/stats': names=_stats_sections()   # revue 3 (row 47) : chaque section que stats(None) affiche
     if nick_param is None: nick_param=_ROUTE_NICK_DEFAULT.get(path)
     if nick_param is None: return  # route sans notion de nick (/push/*)
-    for n in (names if names is not None else _nick_list(nick_param)):
-        cfg=_cfgread(n)   # 1.32.0 : rc du nick (mode dossier : inconnu -> 0, comme un nick absent)
+    # revue 3 (row 20, E3-1/E3-2, sécurité) : noms tirés du rc (sections de /stats sans nick ; mode -C, ALL : ceux que la CLI développera,
+    # `[ web ]` compris) lus BRUTS (_cfgread_rc) — jamais écartés ni refusés comme un nom de requête : chacun contrôlé (403 sans lancement)
+    # revue 4 (row 38, décision de l'utilisateur) : refus sur un nom tiré du rc (ALL, `nick=` vide, sections de /stats sans nick) -> 403 GÉNÉRIQUE,
+    # sans nom (jamais une section d'un autre groupe dans la réponse) ; nick demandé explicitement : nommé comme avant.
+    # Revue 4 (row 36) : `[a,b]` -> `a`, `b` (découpage de la CLI) sans section : niveau 0, 403 pour tous — jamais sautés (la CLI les traite)
+    from_rc=names is not None or _cli_from_rc(nick_param)
+    for n in (names if names is not None else _cli_nicks(nick_param)):
+        cfg=_cfgread_rc(n) if from_rc else _cfgread(n)   # 1.32.0 : rc du nick (mode dossier : inconnu -> 0, comme un nick absent)
         eff=_effective_level(user_groups, cfg) if cfg is not None else 0
         if eff<required:
-            raise HTTPException(403,detail=f"Groupe insuffisant pour '{n}' — accès {_LEVEL_NAMES[required]} requis "
+            who="au moins une section du rc" if (names is not None or not nick_param or nick_param=='ALL') else f"'{n}'"   # modes -C et dossier
+            raise HTTPException(403,detail=f"Groupe insuffisant pour {who} — accès {_LEVEL_NAMES[required]} requis "
                 f"({GROUPS_HEADER}: {', '.join(sorted(user_groups)) or '(vide)'})")
 
 # ── Dépôts externes : opérations permises (1.28.0, story 7, AD-12) ──────────────────────────────────
@@ -2092,6 +2162,7 @@ def _check_external_ops(request: Request):
     # ALL : comme la CLI (-n ALL), les nicks refusés sont écartés par borgHelper lui-même, les autres traités.
     if not target or target=='ALL': return
     for n in _nick_list(target):
+        if _nick_name_invalid(n): raise HTTPException(404,detail=f"Nick inconnu : {n!r}")   # revue 97 (row 16) : jamais « continue » (EXTERNAL_OPS de [DEFAULT] contourné) ; bien formé absent : Login d'un nouveau nick
         try: cfg=_cfgread(n)
         except (Exception,SystemExit) as e:
             # 1.34.1 (story 96) : erreur de lecture du rc -> « ligne N : nature » (_rc_err_text) ; avant : texte de configparser, qui
@@ -2208,8 +2279,9 @@ def _never_cache(result: CommandResult) -> bool:
 def _cache_db_paths(nick: Optional[str]):
     if DIR_MODE: nicks=_nick_list(nick)   # 1.32.0 (story 86) : nicks exposés, bases du rc de chacun
     else:
-        nicks=[n.strip() for n in nick.split(',')] if (nick and nick!='ALL') else \
-            [n.strip() for n in _bh_paths.borg.cfgreadnicks().split(',')]
+        # revue 4 (row 35, R4-1) : noms TELS QUELS — ALL : ceux que la CLI développe (_cli_nicks, `[ web ]` compris) ; liste de la requête : telle
+        # quelle (un nom mal formé est refusé au lancement) ; avant : rognés (`[ web ]` -> bases de `web`, un autre nick)
+        nicks=nick.split(',') if (nick and nick!='ALL') else _cli_nicks(nick)
     paths=[]
     for n in nicks:
         if not n: continue
@@ -2375,9 +2447,9 @@ def _external_fingerprint(cmd: str, nick: Optional[str]) -> str:
     1.31.3 (story 56, A113) : Report -o y ajoute les marqueurs de Bkp et le lock.roster de chaque dépôt local — un Bkp qui démarre,
     un borgHelper tué, un borg orphelin qui finit renouvellent la réponse (avant : jusqu'à 5 min de « Bkp en cours » de trop)."""
     if cmd not in _CACHE_TTL: return ''
-    fp='|repos:'+','.join(f"{n}:{_repo_presence(n)}" for n in _nick_list(nick))
+    fp='|repos:'+','.join(f"{n}:{_repo_presence(n)}" for n in _cli_nicks(nick))   # revue 4 (row 35) : noms que la CLI traite
     if cmd=='report':
-        fp+='|bkp:'+_bkp_markers_state()+'|roster:'+','.join(f"{n}:{_repo_roster_state(n)}" for n in _nick_list(nick))
+        fp+='|bkp:'+_bkp_markers_state()+'|roster:'+','.join(f"{n}:{_repo_roster_state(n)}" for n in _cli_nicks(nick))
         fp+='|storage:'+_storage_state_mtimes()   # 1.34.0 (revue 87b row 25) : ⚠ stockage changé par le Bkp d'un autre nick
     return fp
 
@@ -2395,8 +2467,9 @@ def _storage_state_mtimes() -> str:
 def _response_fingerprint(cmd: str, nick: Optional[str]) -> str:
     """Empreinte d'une entrée de _RESPONSE_CACHE — MÊME fonction à la lecture et à l'écriture : mtimes des bases
     (_cache_fingerprint) + état extérieur (_external_fingerprint) ; disque démonté -> recalcul, « ⚠ dépôt absent » jamais
-    masqué (remonté : l'entrée d'avant le démontage, même état, resservie)."""
-    return _cache_fingerprint(nick)+_external_fingerprint(cmd,nick)
+    masqué (remonté : l'entrée d'avant le démontage, même état, resservie). Revue 3 (row 21) : + présence de chaque nick nommé dans le rc
+    (_nicks_in_rc) — une réponse rangée pendant que le nick était une section n'est plus servie après son retrait (la CLI refuse : 400)."""
+    return _cache_fingerprint(nick)+_external_fingerprint(cmd,nick)+('' if _nicks_in_rc(nick) else '|hors-rc')
 
 # ── Cache SQLite par périmètre (Story 1.5) ──────────────────────────────────
 # Depuis Stories 1.3/1.4, tout appelant scopé (au moins un nick à périmètre restreint) rate
@@ -3249,10 +3322,10 @@ def _capture_fingerprints(nick,cmd=None):
             e,_b=_rc_entry_of(n)
             try: return os.path.getmtime(e.path) if e is not None else 'absent'
             except OSError: return 'absent'
-        return {n:f"{_cache_fingerprint(n)}{_external_fingerprint(cmd,n)}|cfgfile:{rc_mtime(n)}" for n in _nick_list(nick)}
+        return {n:f"{_cache_fingerprint(n)}{_external_fingerprint(cmd,n)}|cfgfile:{rc_mtime(n)}" for n in _cli_nicks(nick)}
     try: cfg_mtime=os.path.getmtime(CFGFILE)
     except OSError: cfg_mtime='absent'
-    return {n:f"{_cache_fingerprint(n)}{_external_fingerprint(cmd,n)}|cfgfile:{cfg_mtime}" for n in _nick_list(nick)}   # cmd : 1.29.0
+    return {n:f"{_cache_fingerprint(n)}{_external_fingerprint(cmd,n)}|cfgfile:{cfg_mtime}" for n in _cli_nicks(nick)}   # cmd : 1.29.0 ; revue 4 (row 35) : chaque nom que la CLI traite (`[ web ]` : empreinte réelle, jamais '')
 
 # 1.36.0 (story 121) : lanceur de borgHelper. `python3 borgHelper` COMPILE les 2,8 Mo du script à chaque lancement (le script
 # principal n'a jamais de .pyc : ~0,6-0,8 s sur CHAQUE clic de l'explorateur que le cache de réponses ne sert pas). L'enfant est donc
@@ -3420,6 +3493,9 @@ def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passph
     if cfgfile is None:
         if DIR_MODE: raise RuntimeError(f"mode dossier : rc du nick non fourni pour borgHelper -c {cmd}")
         cfgfile=CFGFILE
+    if nick is not None and nick!='ALL':   # revue 97 (row 1) : jamais un nom mal formé à la CLI (qui le lirait autrement que le contrôle des groupes) ; revue 3 (row 22) : `nick=` vide aussi (sinon : CLI sans -n = nom de la machine)
+        bad=[n for n in nick.split(',') if _nick_name_invalid(n)]
+        if bad: raise HTTPException(404,detail=f"Nick inconnu : {bad[0]!r}")
     lp=_launcher_path()   # 1.36.0 (story 121) : amorceur à bytecode en cache ; None (dossier inutilisable) : lancement normal du script
     argv=([sys.executable,lp,str(BORGHELPER_BIN)] if lp else [sys.executable,str(BORGHELPER_BIN)])+['-C',cfgfile,'-c',cmd]
     if _NICE_CALL.get(): argv=_nice_prefix()+argv   # 1.37.0 (story 104d) : recalcul des facettes en fond, jamais au détriment d'un Bkp
@@ -3430,6 +3506,7 @@ def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passph
     # 1.28.5 (story 23) : jamais la notice de nettoyage dans /report ou /status texte (état de la machine) — elle ne
     # passe que par /access borg_cleanup, réservé aux admins quand les groupes sont actifs
     env['BORGHELPERC_NO_CLEANUP_NOTICE']='1'
+    env['BORGHELPERC_NO_NICK_LIST']='1'   # revue 97 (row 18) : la CLI n'écrit jamais « (nicks : …) » pour un enfant de WWW (fail-closed ; masque = 2e barrière)
     # story 126 (P3) : WWW relit la sortie -j avec json.loads — TreeHist l'émet sans indentation (environ -30 % d'octets sur un gros dossier) ;
     # sur un terminal la sortie reste indentée (variable absente)
     env['BORGHELPERC_JSON_COMPACT']='1'
@@ -3531,11 +3608,21 @@ def _signal_groups(sig):
 _NICK_KEYED_CMDS=('search','filehist','treehist','treefind')   # JSON {nick: …} des lecteurs multi-nicks
 _SIZE_UNITS=('B','KB','MB','GB','TB','PB','EB','ZB','YB')       # convert_octets_readable de borgHelper (base 1000)
 
+_NICK_LIST_RE=re.compile(r'(?m)^(\[ERREUR\] .*: nick inconnu du rc) \(nicks : .*\)( {2}\[borgHelper v[^\]\n]*\])?$')
+
+def _mask_nick_list(text):
+    """Revue 97 (row 1, décision de l'utilisateur) : « (nicks : n1, n2) » de la ligne `[ERREUR] <nick> : nick inconnu du rc` de la CLI
+    retiré du STDERR relayé — la liste est utile en terminal, jamais dans une réponse HTTP (nicks d'autres groupes). Revue 2 (row 18) :
+    seconde barrière seulement (la première : BORGHELPERC_NO_NICK_LIST=1 posé sur chaque enfant) ; jamais appliquée au stdout (données) ni
+    à une autre ligne que `[ERREUR] … nick inconnu du rc`."""
+    return _NICK_LIST_RE.sub(lambda m: m.group(1)+(m.group(2) or ''),text) if text else text
+
 def _rc_scrub(text,e):
     """stderr d'un borgHelper du rc `e` : chemin du rc (lien et réel, forme JSON échappée comprise — droits du rc, « pas trouvé
     dans … ») remplacé par « <rc préfixe> » : l'API n'expose jamais un chemin de rc au-delà du préfixe ; conseils de commande
     « borgHelper -c … » complétés en « borgHelper -C <rc préfixe> -c … » (revue 1, row 22 : la commande vise le bon rc)."""
     if not text: return text
+    text=_mask_nick_list(text)   # revue 97 (row 1)
     for pth in sorted({e.path,e.real},key=len,reverse=True):
         for q in (pth,json.dumps(pth)[1:-1]): text=text.replace(q,f"<rc {e.prefix}>")
     return text.replace('borgHelper -c ',f"borgHelper -C <rc {e.prefix}> -c ")
@@ -3778,7 +3865,7 @@ def _exec_borghelper(cmd: str, nick: Optional[str], extra_args, passphrase: Opti
     except subprocess.TimeoutExpired:
         raise HTTPException(504,detail=f"Commande {cmd} : timeout après {tmo}s")
     _log_child_rc(proc.stderr,argv[argv.index('-C')+1] if '-C' in argv else None)   # revue 96, 3 (row 34) : rc de l'argv (garde AST : jamais CFGFILE ici)
-    return CommandResult(exitcode=proc.returncode,stdout=proc.stdout,stderr=proc.stderr)
+    return CommandResult(exitcode=proc.returncode,stdout=proc.stdout,stderr=_mask_nick_list(proc.stderr))   # revue 97 (rows 1 et 18) : stderr seul
 
 class _PartialLaunch(Exception):
     """Mode dossier (revue 1, row 9) : lancement détaché fait pour certains rc, refusé pour d'autres — `done` « préfixe pid, … »,
@@ -3876,6 +3963,14 @@ def _response_cache_hit(key,fp,cmd):
             and (ttl is None or time.monotonic()-cached[2]<ttl)):
         return cached[1]
     return None
+
+def _nicks_in_rc(nick):
+    """Revue 3 (row 21, A3-1/E3-5) : chaque nick NOMMÉ par la requête est-il (encore) une section du rc ? ALL ou absent : oui. Non, ou rc
+    illisible : non. Entre dans _response_fingerprint — décision de la row 1 : nick retiré du rc = 400 (la CLI le refuse), jamais l'ancienne
+    réponse (le reste de l'empreinte ne lit que les bases du nick, qui ne changent plus)."""
+    if not nick or nick=='ALL': return True
+    try: return all(_cfgread(n) is not None for n in _nick_list(nick))
+    except (Exception,SystemExit): return False
 
 def run_borghelper(cmd: str, nick: Optional[str]=None, extra_args=(), passphrase: Optional[str]=None,
                     cacheable: bool=False) -> JSONResponse:
@@ -4215,7 +4310,8 @@ def _facet_bad(n):
     """Nom qu'on ne peut pas mettre dans `-n a,b,c` (virgule, « : », tiret initial, caractère de contrôle) : jamais lancé — la page de garde
     en dit la cause (ligne d'erreur), au lieu de laisser disparaître la carte."""
     bare=_bare(n)
-    return (',' in bare) or (':' in bare) or bare.startswith('-') or any(ord(c)<32 or ord(c)==127 for c in bare)
+    return ((',' in bare) or (':' in bare) or bare.startswith('-') or any(ord(c)<32 or ord(c)==127 for c in bare)
+            or bare!=bare.strip())   # revue 3 (row 25) : espace de bord (`[ web ]`, écartée par _servable_nicks) : carte d'erreur aussi
 
 def _front_name_ok(n):
     """Nom de section proposé à la page de garde (lenient) : tout sauf ALL/DEFAULT/Totaux/vide ; les noms inutilisables en `-n` y sont (_facet_bad)."""
@@ -4353,7 +4449,7 @@ def _facet_err_lines(stderr,names):
     """Lignes `[ERREUR] <nick nu>: …` de stderr, par nick EXPOSÉ — nom exposé, chemins expurgés, suffixe « [borgHelper v…] » retiré, 5 au plus."""
     out={}
     for l in (stderr or '').splitlines():
-        m=re.match(r'\[ERREUR\] (.+?): (.*?)(?:  \[borgHelper v[^\]]*\])?$',l.rstrip())
+        m=re.match(r'\[ERREUR\] (.+?) ?: (.*?)(?:  \[borgHelper v[^\]]*\])?$',l.rstrip())   # revue 3 (row 26) : « [ERREUR] nzz : nick inconnu du rc » (espace avant « : ») reconnu
         if not m or m.group(1) not in names: continue
         e=names[m.group(1)]; lst=out.setdefault(e,[])
         if len(lst)<5: lst.append(f"[ERREUR] {e}: {_facet_scrub(m.group(2),_facet_known(e))}")
@@ -4785,7 +4881,7 @@ def _storage_serve(nicks,errs):
     return JSONResponse(status_code=_http_status(content['exitcode']),content=content)
 
 # ── Route de la page de garde ───────────────────────────────────────────────────────────────────────────────────────────
-_BAD_NAME_MSG="nom de section du rc inutilisable (virgule, « : », tiret initial ou caractère de contrôle) — renommer la section dans le fichier de conf"
+_BAD_NAME_MSG="nom de section du rc inutilisable (virgule, « : », tiret initial, espace de bord ou caractère de contrôle) — renommer la section dans le fichier de conf"
 
 def _frontpage_build(nicks):
     """{borghelper_version, nicks: {nick: {state, computed_at, row, live}}, errors} pour les nicks donnés (déjà filtrés par les droits de
@@ -5040,7 +5136,7 @@ def _resolve_single_scope(request,nick):
     `nick=ALL`/multi-nick tel quel). Retourne (nick_unique, scope) si l'appelant est scopé et que la
     requête ne porte que sur un seul nick réel. Lève HTTPException(400) si scopé + plusieurs nicks —
     fail-closed, jamais de filtrage multi-nick approximatif ici."""
-    nicks=list(dict.fromkeys(_nick_list(nick)))
+    nicks=list(dict.fromkeys(_cli_nicks(nick)))   # revue 3 (row 20) : noms que la CLI traitera (ALL en mode -C : `[ web ]` compris ; périmètre unique)
     scopes=_resolve_scopes_for_request(request,nicks)
     if not _any_scoped(scopes):
         return None,None
@@ -5274,7 +5370,7 @@ def _borg_cfg(nick: str, passphrase: Optional[str]):
     if DIR_MODE:   # 1.32.0 (story 86) : rc du nick, nick nu ; non résolu : même 404 qu'un nick inconnu
         e,b=_rc_entry_of(nick)
         cfg=BorgRunner(cfgfile=e.path,passphrase=passphrase).cfgread(b) if e is not None else None
-    else: cfg=BorgRunner(cfgfile=CFGFILE,passphrase=passphrase).cfgread(nick)
+    else: cfg=None if _nick_name_invalid(nick) else BorgRunner(cfgfile=CFGFILE,passphrase=passphrase).cfgread(nick)   # revue 97 (row 16) : DEFAULT, `_…` : inconnus (la section hérite de [DEFAULT])
     if cfg is None:
         raise HTTPException(404,detail=f"Nick inconnu : {nick}")
     return cfg
@@ -6183,7 +6279,7 @@ def bkp_probe(nick: str, x_api_key: Optional[str]=Header(default=None)):
     require_api_key(x_api_key)
     bare=str(nick).rpartition(':')[2]
     # revue 1 row 6, revue 2 row 31 : [DEFAULT] et toute section `_…` (règle de cfgreadnicks) ne sont pas des nicks (cfgread les rend)
-    cfg=None if bare.upper()=='DEFAULT' or bare.startswith('_') else _cfgread(nick)
+    cfg=None if _nick_name_invalid(bare) else _cfgread(nick)   # revue 3 (row 27) : règle de nom de /bkp (casse exacte : `[default]` est un nick)
     if cfg is None: raise HTTPException(404,detail=f"Nick inconnu : {nick}")
     try: pull=_is_pull(cfg)
     except configparser.Error as e:
@@ -6244,7 +6340,7 @@ def search(nick: str, pattern: str, request: Request, archive_from: Optional[str
     extra=['-f',pattern]
     if archive_from: extra+=['-b',archive_from]
     if archive_to: extra+=['-B',archive_to]
-    nicks=_nick_list(nick)
+    nicks=_cli_nicks(nick)   # revue 3 (row 20) : périmètre de chaque nom que la CLI traitera
     scopes=_resolve_scopes_for_request(request,nicks)
     if _any_scoped(scopes):
         params={'pattern':pattern,'archive_from':archive_from,'archive_to':archive_to}
@@ -6264,7 +6360,7 @@ def filehist(nick: str, path: str, request: Request, archive_from: Optional[str]
     extra=['-f',path]
     if archive_from: extra+=['-b',archive_from]
     if archive_to: extra+=['-B',archive_to]
-    nicks=_nick_list(nick)
+    nicks=_cli_nicks(nick)   # revue 3 (row 20) : périmètre de chaque nom que la CLI traitera
     scopes=_resolve_scopes_for_request(request,nicks)
     if _any_scoped(scopes):
         params={'path':path,'archive_from':archive_from,'archive_to':archive_to}
@@ -6287,7 +6383,7 @@ def treehist(nick: str, request: Request, prefix: Optional[str]=None, archive_fr
     if archive_from: extra+=['-b',archive_from]
     if archive_to: extra+=['-B',archive_to]
     if changes: extra.append('-X')  # 1.27.0 : seulement ce qui a changé entre archive_from (exclue) et archive_to
-    nicks=_nick_list(nick)
+    nicks=_cli_nicks(nick)   # revue 3 (row 20) : périmètre de chaque nom que la CLI traitera
     scopes=_resolve_scopes_for_request(request,nicks)
     if _any_scoped(scopes):
         # 'ancestors' : fait partie de la clé du cache par périmètre — invalide les réponses mises en
@@ -6310,7 +6406,7 @@ def treefind(nick: str, request: Request, prefix: Optional[str]=None, pattern: O
     extra=[]
     if prefix: extra+=['-f',prefix]
     if pattern: extra+=['-m',pattern]
-    nicks=_nick_list(nick)
+    nicks=_cli_nicks(nick)   # revue 3 (row 20) : périmètre de chaque nom que la CLI traitera
     scopes=_resolve_scopes_for_request(request,nicks)
     if _any_scoped(scopes):
         params={'prefix':prefix,'pattern':pattern}
@@ -6376,7 +6472,7 @@ def cacheinfo(nick: str="ALL", x_api_key: Optional[str]=Header(default=None)):
     lignes et plus ancienne ligne par nick, taille du fichier. Partie scopecache calculée à chaque appel."""
     require_api_key(x_api_key)
     resp=run_borghelper('cacheinfo',nick=nick,cacheable=True)
-    nicks=_nick_list(nick); st=_scope_cache_stats(nicks)
+    nicks=_cli_nicks(nick); st=_scope_cache_stats(nicks)   # revue 4 (row 35) : lignes de chaque nom que la CLI traite
     try: size=convert_octets_readable(os.path.getsize(SCOPE_CACHE_DB))
     except OSError: size='absent'
     lines=[f"\nscopecache.db (borgHelperWWW, réponses filtrées par périmètre) — {SCOPE_CACHE_DB} ({size}) :"]
@@ -6422,7 +6518,11 @@ def _storage_nicks(request,route='/storage'):
         try:
             with open(CFGFILE,'rb'): pass
         except (OSError,TypeError) as x: log("rc illisible",x); return [],{'*':_STORAGE_RC_MSG}
-    try: nicks=_nick_list('ALL')
+    try:
+        nicks=_nick_list('ALL')
+        # revue 3 (row 25, décision de l'utilisateur) : /frontpage reçoit AUSSI les sections que _servable_nicks écarte (espace de bord, virgule) —
+        # carte « nom de section inutilisable » (_facet_bad), jamais lancées ; droits lus bruts (_cfgread_rc) comme pour tout nom tiré du rc
+        if route=='/frontpage': nicks=list(dict.fromkeys(nicks+_rc_unservable()))
     except Exception as x: log("rc illisible",x); return [],{'*':_STORAGE_RC_MSG}
     # row 63 : nom hors règle de nick (section [ALL] comprise) écarté avant tout filtrage — jamais un `-n ALL` lancé. /frontpage (1.37.0) :
     # les noms que /access expose (sections d'avant la règle 1.0.175) restent servis ; seuls ALL, DEFAULT, Totaux et le vide sont écartés
@@ -6440,7 +6540,7 @@ def _storage_nicks(request,route='/storage'):
     ug=_parse_groups(request.headers.get(GROUPS_HEADER)); keep=[]
     for n in nicks:
         try:
-            cfg=_cfgread(n)
+            cfg=_cfgread_rc(n)   # revue 3 (row 25) : noms tirés du rc (cartes de /frontpage comprises) : lecture brute
             if cfg is not None and _effective_level(ug,cfg)>=1: keep.append(n)
         except Exception as x: log(f"droits illisibles pour {n}, nick omis",x); errs['*']=_STORAGE_RIGHTS_MSG
     return keep,errs
@@ -6496,7 +6596,7 @@ def cacheclean(nick: str="ALL", x_api_key: Optional[str]=Header(default=None)):
     try:
         conn=_open_db(SCOPE_CACHE_DB,nick=None,role='write')
         try:
-            for n in _nick_list(nick):
+            for n in _cli_nicks(nick):   # revue 4 (row 35) : comme la CLI CacheClean -n ALL (`[ web ]` compris)
                 pfx=_scope_cache_nick_prefix(n)
                 removed+=conn.execute("DELETE FROM scope_cache WHERE substr(cache_key,1,?)=?",(len(pfx),pfx)).rowcount
             conn.commit()
@@ -6888,7 +6988,7 @@ def push_selftest():
                     f"out={d!r}\n"
                     "cmd=sys.argv[sys.argv.index('-c')+1]\n"
                     "tmp=os.path.join(out,cmd+'.tmp')\n"
-                    "with open(tmp,'w') as f: json.dump(os.environ.get('BORGHELPERC_NO_CLEANUP_NOTICE'),f)\n"
+                    "with open(tmp,'w') as f: json.dump([os.environ.get('BORGHELPERC_NO_CLEANUP_NOTICE'),os.environ.get('BORGHELPERC_NO_NICK_LIST')],f)\n"
                     "os.replace(tmp,os.path.join(out,cmd+'.json'))\n"
                     "print('[]')\n")
         def got(cmd,wait=0.0):
@@ -6898,6 +6998,7 @@ def push_selftest():
                 with open(p) as f: return json.load(f)
             except (OSError,ValueError): return 'aucun lancement'
         saved=os.environ.pop('BORGHELPERC_NO_CLEANUP_NOTICE',None); kids=[]; reaped=set()
+        saved2=os.environ.pop('BORGHELPERC_NO_NICK_LIST',None)   # revue 2 (row 18) : [NO_CLEANUP_NOTICE, NO_NICK_LIST] attendus ['1','1'] — jamais hérités de l'environnement du selftest
         def reap(pid,wait):
             """Enfant détaché (session propre : groupe = pid) attendu `wait` s, puis son groupe tué (SIGKILL) et récolté. Un PID déjà
             récolté n'est plus jamais signalé (revue : PID réattribuable)."""
@@ -6916,15 +7017,16 @@ def push_selftest():
         try:
             with mock.patch(f"{__name__}.BORGHELPER_BIN",Path(fake)),contextlib.redirect_stderr(io.StringIO()):
                 r=_exec_borghelper('s83-exec',None,[])
-                res['_exec_borghelper']=(got('s83-exec')=='1' and r.exitcode==0,got('s83-exec'),r.exitcode)
+                res['_exec_borghelper']=(got('s83-exec')==['1','1'] and r.exitcode==0,got('s83-exec'),r.exitcode)
                 for cmd in ('s83-bkp','index'):
                     pid=_launch_bkp_detached('s83-nick',[],cmd=cmd); kids.append(pid)
                     v=got(cmd,20); ended=reap(pid,20)
-                    res[f'_launch_bkp_detached {cmd}']=(v=='1' and ended,v,'fini seul' if ended else 'tué au délai')
+                    res[f'_launch_bkp_detached {cmd}']=(v==['1','1'] and ended,v,'fini seul' if ended else 'tué au délai')
                 _reconcile_run('s83-nick',rid)
-                res['_reconcile_run (BkpReconcile)']=(got('BkpReconcile')=='1',got('BkpReconcile'))
+                res['_reconcile_run (BkpReconcile)']=(got('BkpReconcile')==['1','1'],got('BkpReconcile'))
         finally:
             if saved is not None: os.environ['BORGHELPERC_NO_CLEANUP_NOTICE']=saved
+            if saved2 is not None: os.environ['BORGHELPERC_NO_NICK_LIST']=saved2
             with _RECONCILE_LOCK: _RECONCILE.pop(('s83-nick',rid),None)
             for pid in kids:   # interrompu avant l'attente : groupe tué, enfant récolté avant de retirer son dossier
                 if pid not in reaped: reap(pid,0)
@@ -6932,7 +7034,7 @@ def push_selftest():
         bad={k:v for k,v in res.items() if not v[0]}
         if bad: print(f"  {bad}")
         return not bad and len(res)==4
-    check("borgHelper lancé par WWW (_exec_borghelper, _launch_bkp_detached Bkp et index, _reconcile_run) : BORGHELPERC_NO_CLEANUP_NOTICE=1 dans son environnement (vrai sous-processus, 1.31.18)",_child_no_cleanup_notice)
+    check("borgHelper lancé par WWW (_exec_borghelper, _launch_bkp_detached Bkp et index, _reconcile_run) : BORGHELPERC_NO_CLEANUP_NOTICE=1 et BORGHELPERC_NO_NICK_LIST=1 (revue 97) dans son environnement (vrai sous-processus, 1.31.18)",_child_no_cleanup_notice)
     def _child_json_compact():
         """story 126 (P3) : tout borgHelper lancé par WWW reçoit BORGHELPERC_JSON_COMPACT=1 (TreeHist -j sans indentation ; WWW relit la sortie avec json.loads),
         quelle que soit la valeur héritée de l'environnement du serveur ; _build_borghelper_argv_env est le point commun des lancements (lecture, Bkp, index, périmètres)."""
@@ -10613,7 +10715,8 @@ def push_selftest():
                                   'pr':{'BKP_PULL':'direct','SSH_REMFO':'8022:localhost:22','SSH_REPO':'ssh://borg@depot.invalid:22/srv/x','SER_LOGIN':'root','SER_NAME':'c.invalid'},
                                   'pb':{'BKP_PULL':'bidon','SSH_REMFO':'8022:localhost:22','SER_LOGIN':'root','SER_NAME':'c.invalid'},
                                   '_borgHelperWWW':{'SSH_REMFO':'8022:localhost:22','SER_LOGIN':'root','SER_NAME':'c.invalid'},
-                                  '_autre':{'SSH_REMFO':'8022:localhost:22','SER_LOGIN':'root','SER_NAME':'c.invalid'}})
+                                  '_autre':{'SSH_REMFO':'8022:localhost:22','SER_LOGIN':'root','SER_NAME':'c.invalid'},
+                                  'default':{'SSH_REMFO':'8022:localhost:22','SER_LOGIN':'root','SER_NAME':'c.invalid'}})   # revue 3 (row 27) : `[default]` est un nick (casse exacte)
                     calls=[]; slow=[0]
                     def fake(cfg,wait=None):
                         calls.append(cfg.name); time.sleep(slow[0])
@@ -10659,7 +10762,9 @@ def push_selftest():
                         n0=len(calls)
                         for nn in ('ALL','pt,pn','DEFAULT','_borgHelperWWW','_autre'):   # _autre : revue 2 row 31
                             r=client.get(f"{P}/bkp/probe",params={'nick':nn},headers=H)
-                            res[f'{nn} : 404']=(r.status_code==404 and r.json().get('detail')==f'Nick inconnu : {nn}',r.status_code,r.text[:200])
+                            # portage story 97 : DEFAULT et `_…` sont refusés par _check_external_ops (404, nom cité en repr, revue 97 row 16) AVANT la route ; ALL et liste : par la route
+                            want_d=f'Nick inconnu : {nn!r}' if nn in ('DEFAULT','_borgHelperWWW','_autre') else f'Nick inconnu : {nn}'
+                            res[f'{nn} : 404']=(r.status_code==404 and r.json().get('detail')==want_d,r.status_code,r.text[:200])
                         r=client.get(f"{P}/bkp/probe",params={'nick':'pe'},headers=H)
                         res['externe : 403']=(r.status_code==403 and 'dépôt externe' in str(r.json().get('detail')),r.status_code,r.text[:200])
                         with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'):
@@ -10668,6 +10773,11 @@ def push_selftest():
                         res['groupes : lecture 403, écriture 200']=(rl.status_code==403 and 'Groupe insuffisant' in str(rl.json().get('detail'))
                                                                     and rw_.status_code==200,rl.status_code,rl.text[:200],rw_.status_code)
                         res['refus : aucune sonde']=(len(calls)==n0,calls[n0:])
+                        # revue 3 (row 27) : `default` (section valide, casse exacte comme /bkp et la CLI) : sondé, jamais « Nick inconnu »
+                        _PULL_PROBES.clear(); rdf=client.get(f"{P}/bkp/probe",params={'nick':'default'},headers=H)
+                        res['[default] (casse exacte) : nick tiré, sondé (règle de /bkp)']=(rdf.status_code==200 and rdf.json().get('pull') is True
+                            and calls[n0:]==['default'],rdf.status_code,rdf.text[:200],calls[n0:])
+                        _PULL_PROBES.clear(); del calls[:]; n0=0
                         # revue 1 rows 3, 13 : « inconnu » sur 255 gardé 10 min, sans message ; au-delà : nouvelle sonde
                         _PULL_PROBES.clear(); del calls[:]
                         a1=client.get(f"{P}/bkp/probe",params={'nick':'pa'},headers=H).json()
@@ -11395,7 +11505,7 @@ def push_selftest():
             qu'AUCUN rc ne reconnaît (intersection par id), dans le scan du 1er rc ; rc sans nick ignoré ; rc listé indisponible ou
             dernière relecture en échec : aucune entrée borg (doute, row 17). Rc simulés (scans en dur)."""
             class _B:
-                def __init__(s_,nicks,scan): s_.borg=type('b',(),{'cfgreadnicks':lambda _s,*a: nicks})(); s_._scan=scan
+                def __init__(s_,nicks,scan): s_.borg=type('b',(),{'cfgreadnicks':lambda _s,*a,**k: ([n for n in nicks.split(',') if n] if k.get('as_list') else nicks)})(); s_._scan=scan
                 def cleanup_scan(s_,home=None): return s_._scan
             e1=_RcEntry('a','/r/a.rc','a.rc','/c/a',_B('x',{'borg':[{'id':'1'},{'id':'2'},{'id':'3'}],'bh':[{'path':'/c/a/f1'}]}))
             e2=_RcEntry('b','/r/b.rc','b.rc','/c/b',_B('y',{'borg':[{'id':'2'},{'id':'3'},{'id':'4'}],'bh':[{'path':'/c/b/f2'}]}))
@@ -11432,6 +11542,185 @@ def push_selftest():
             return not bad and set(got)==set(_ROUTE_NICK_DEFAULT)
         check("correctif de sécurité (modes -C et dossier) : route à nick par défaut sans `nick`, groupe sans droit -> 403 sans rien lancer ; "
               "avec droit : inchangé (1.32.0)",_dm_nick_default)
+        def _nick_malformed():
+            """Revue 97 (row 1, décision de l'utilisateur) : nick mal formé (espace de bord « n1 » / « %20n1 », élément vide « n1, » / « ,n1 »,
+            `DEFAULT`, section `_…`, `ALL` dans une liste) — avant, `_nick_list` le nettoyait pour le contrôle des groupes mais la CLI le
+            recevait brut (400 « (nicks : …) » = tous les nicks du rc ; `_cfgread('DEFAULT')` rendait la section, `GROUPS_*` du [DEFAULT]
+            ouvrant la route). Maintenant : (1) groupes actifs (DEFAULT portant lui-même le droit de lecture) -> 403, rien lancé, aucune
+            réponse ne contient un nick du rc qui n'est pas dans la requête ; nick bien formé du groupe -> 200 (témoin) ; (2) groupes
+            inactifs : refus 404 par `_build_borghelper_argv_env` AVANT le sous-processus (`_run_group` jamais appelé) ; (3) routes
+            détachées (/index, /bkp) : 404 immédiat, rien « lancé » (`_launch_bkp_detached` jamais appelé ; direct : 404 sans Popen) ;
+            (4) « (nicks : …) » retiré des lignes `[ERREUR] … nick inconnu du rc` du STDERR relayé (2e barrière, revue 2 row 18 : la 1re est BORGHELPERC_NO_NICK_LIST=1), stdout (données) intact, route HTTP comprise.
+            borgHelper jamais lancé (doublures)."""
+            from fastapi.testclient import TestClient as _T
+            import types
+            c=_T(app,raise_server_exceptions=False); ns=_nick_list('ALL')
+            if len(ns)<2: print(f"  {CFGFILE} : deux nicks au moins attendus (bac à sable lk)"); return False
+            n1,n2=ns[0],ns[1]; b1=n1.rpartition(':')[2]; pf=(n1.partition(':')[0]+':') if DIR_MODE else ''
+            bad_names=[f" {n1}",f"{n1} ",f"{n1},",f",{n1}",f"{n1}, {n2}",f"{n1},{n2} ",pf+'DEFAULT',pf+'_borgHelperWWW',f"{n1},{pf}DEFAULT",f"{n1},ALL"]
+            okr=CommandResult(exitcode=0,stdout='ok',stderr=''); res={}
+            def leaks(name,text):   # nick du rc absent de la requête mais présent dans la réponse
+                return [x for x in ns if x not in name and re.search(rf"(?<![\w.:-]){re.escape(x)}(?![\w.:-])",text)]
+            lvl=lambda g,cf: 1 if 'lit-'+b1 in g and cf.name in (b1,'DEFAULT') else 0   # le [DEFAULT] porte lui-même le droit de lecture
+            _RESPONSE_CACHE.clear()
+            with mock.patch(f"{__name__}._exec_borghelper",return_value=okr) as ex, contextlib.redirect_stderr(io.StringIO()):
+                with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}._effective_level",lvl):
+                    H={'X-API-Key':API_KEY,'X-Groups':'lit-'+b1}
+                    for nm in bad_names:
+                        n0=ex.call_count; r=c.get(API_PREFIX+'/stats',params={'nick':nm},headers=H)
+                        res[f"groupes, nick {nm!r} : 403, rien lancé, aucun autre nick nommé"]=(r.status_code==403 and ex.call_count==n0 and not leaks(nm,r.text))
+                    n0=ex.call_count; r=c.get(API_PREFIX+'/stats',params={'nick':n1},headers=H)
+                    res["groupes, témoin : nick bien formé du groupe -> 200, lancé une fois"]=r.status_code==200 and ex.call_count==n0+1
+            if not DIR_MODE:
+                def boom(*a,**k): raise AssertionError("sous-processus lancé pour un nick mal formé")
+                with mock.patch(f"{__name__}.GROUPS_HEADER",None), mock.patch(f"{__name__}._run_group",boom), contextlib.redirect_stderr(io.StringIO()):
+                    for nm in [x for x in bad_names if not x.endswith(',ALL')]+['']:   # « n1,ALL » : bien formé pour WWW, erreur d'arguments (code 2) de la CLI ; revue 3 (row 22) : `nick=` vide (avant : CLI sans -n = nom de la machine)
+                        r=c.get(API_PREFIX+'/stats',params={'nick':nm},headers={'X-API-Key':API_KEY})
+                        res[f"sans groupes, nick {nm!r} : 404 avant la CLI"]=r.status_code==404
+            launched=[]
+            with mock.patch(f"{__name__}.GROUPS_HEADER",None), mock.patch(f"{__name__}._launch_bkp_detached",lambda *a,**k: launched.append(a) or 4242), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                for nm in bad_names:
+                    for m_,r_ in (('POST','/index'),('POST','/bkp')):
+                        r=c.request(m_,API_PREFIX+r_,params={'nick':nm},headers={'X-API-Key':API_KEY})
+                        res[f"{r_} nick {nm!r} : 404 immédiat, rien lancé"]=r.status_code==404 and 'lancé' not in r.text and 'démarrée' not in r.text
+                res["détachées : aucun lancement pour les noms mal formés"]=launched==[]
+                r=c.request('POST',API_PREFIX+'/index',params={'nick':n1},headers={'X-API-Key':API_KEY})
+                res["/index témoin : nick bien formé -> 200, lancé une fois"]=r.status_code==200 and len(launched)==1 and launched[0][0]==n1
+            with mock.patch('subprocess.Popen') as pp:
+                try: _launch_bkp_detached(f" {n1}",[]); code=None
+                except HTTPException as x: code=x.status_code
+                except Exception as x: code=repr(x)
+            res["_launch_bkp_detached direct : 404, aucun Popen"]=code==404 and pp.call_count==0
+            line="[ERREUR] zz : nick inconnu du rc (nicks : n1, paie, a)b)  [borgHelper v1.0.219]"
+            res["_mask_nick_list : « (nicks : …) » retiré, ligne et version gardées, autres lignes intactes"]=(
+                _mask_nick_list(f"x (nicks : y)\n{line}\n[WARN] ok (nicks : q)")=="x (nicks : y)\n[ERREUR] zz : nick inconnu du rc  [borgHelper v1.0.219]\n[WARN] ok (nicks : q)"
+                and _mask_nick_list("[ERREUR] '' : nick inconnu du rc (nicks : aucun)")=="[ERREUR] '' : nick inconnu du rc" and _mask_nick_list('')==''
+                and _mask_nick_list("/data/x: nick inconnu du rc (nicks : y)")=="/data/x: nick inconnu du rc (nicks : y)")   # revue 2 (row 18) : seulement `[ERREUR] …`
+            # revue 3 (row 31, G3-10) : 2e barrière du mode dossier — _rc_scrub retire aussi « (nicks : …) » de la ligne `[ERREUR] … nick inconnu du rc`
+            eS=_RcEntry('pf','/srv/rc/pf.rc','pf.rc','/c/pf',None)
+            sc=_rc_scrub("[ERREUR] zz : nick inconnu du rc (nicks : a, b)  [borgHelper v1.0.227]\n[WARN] /srv/rc/pf.rc droits",eS)
+            res["_rc_scrub (mode dossier) : « (nicks : …) » retiré, chemin du rc remplacé"]=(sc=="[ERREUR] zz : nick inconnu du rc  [borgHelper v1.0.227]\n[WARN] <rc pf> droits")
+            # revue 3 (row 26) : facettes — la ligne « [ERREUR] nzz : nick inconnu du rc » (espace avant « : ») est attribuée à son nick
+            fe=_facet_err_lines("[ERREUR] nzz : nick inconnu du rc  [borgHelper v1.0.227]\n[ERREUR] n1: autre cause  [borgHelper v1.0.227]\n[ERREUR] hors : x\n",{'nzz':'nzz','n1':'n1'})
+            res["_facet_err_lines : « [ERREUR] nzz : nick inconnu du rc » attribuée à nzz, forme « n1: » gardée"]=(fe=={'nzz':['[ERREUR] nzz: nick inconnu du rc'],'n1':['[ERREUR] n1: autre cause']})
+            if not DIR_MODE:
+                # revue 3 (row 30, G3-1) : donnée de stdout à la forme EXACTE d'une ligne masquable (sinon un masque appliqué au stdout ne se verrait pas)
+                dline="[ERREUR] zz : nick inconnu du rc (nicks : y)  [borgHelper v1.0.219]"
+                proc=types.SimpleNamespace(returncode=2,stdout=dline+"\n",stderr=line+"\n")
+                with mock.patch(f"{__name__}._run_group",lambda *a,**k: proc), mock.patch(f"{__name__}.GROUPS_HEADER",None), contextlib.redirect_stderr(io.StringIO()):
+                    r=c.get(API_PREFIX+'/stats',params={'nick':n1},headers={'X-API-Key':API_KEY}); j=r.json() if r.status_code in (200,400) else {}
+                res["relais HTTP : 400, exitcode 2, stderr sans « (nicks : », stdout (données) intact"]=(r.status_code==400 and j.get('exitcode')==2
+                    and '(nicks' not in j.get('stderr','') and '[ERREUR] zz : nick inconnu du rc  [borgHelper v1.0.219]' in j.get('stderr','')
+                    and j.get('stdout')==dline+"\n")
+            bad={k:False for k,v in res.items() if not v}   # UN dict {clé: False}, clés de synthèse comprises
+            if bad: print(f"  {bad}")
+            return not bad
+        check("nick mal formé (revue 97) : groupes actifs -> 403 sans nick d'un autre groupe ; sans groupes -> 404 avant la CLI ; /index et /bkp -> 404 "
+              "immédiat, rien lancé ; « (nicks : …) » retiré des erreurs relayées",_nick_malformed)
+        def _download_default_refused():
+            """Revue 2 (row 16, R2-2, sécurité) : `nick=DEFAULT` (ou une section `_…`, qui hérite de [DEFAULT]) sur /download/file et /download/tar
+            — [DEFAULT] portant BORG_REPO, EXTERNAL et EXTERNAL_OPS=read (dépôt commun à plusieurs clients), sans groupes : refusé 404, jamais
+            streamé. Avant la story : `_cfgread('DEFAULT')` rendait la section, op_allowed(restore) faux -> 403 ; le correctif de la row 1 rendait
+            `_cfgread` None -> `continue` dans _check_external_ops, et `_borg_cfg` (BorgRunner direct) résolvait encore DEFAULT. Deux barrières, chacune
+            prouvée seule : `_borg_cfg` appelé directement (404) ; la route avec `_borg_cfg` doublé (404 de _check_external_ops avant le corps) ;
+            témoin : nick bien formé du même rc -> 403 EXTERNAL_OPS. Mode dossier : préfixe:DEFAULT -> 404 (rc du préfixe)."""
+            from fastapi.testclient import TestClient as _T
+            import tempfile
+            c=_T(app,raise_server_exceptions=False); res={}; d=tempfile.mkdtemp(prefix='bh97-dl-'); streamed=[]
+            try:
+                pf=(next(iter(_rc_state().entries))+':') if DIR_MODE else ''
+                rcp=os.path.join(d,'rc')
+                # revue 3 (row 31, G3-11) : [_borgHelperWWW] présente (hérite d'EXTERNAL_OPS=read) — cfgread la rend : seule la règle `_…` de _nick_name_invalid la refuse
+                with open(rcp,'w') as f: f.write(f"[DEFAULT]\nBORG_REPO={d}/r\nBORG_PASSPHRASE=pw\nEXTERNAL=true\nEXTERNAL_OPS=read\n\n[ext]\nGLOB_ARCH=*\n\n[_borgHelperWWW]\nx=1\n")
+                os.chmod(rcp,0o600)
+                def boom(*a,**k): streamed.append(a); raise AssertionError("flux borg lancé")
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch(f"{__name__}.GROUPS_HEADER",None)); st.enter_context(mock.patch(f"{__name__}.ALLOW_DOWNLOADS",True))
+                    st.enter_context(mock.patch(f"{__name__}._borg_stream",boom)); st.enter_context(mock.patch(f"{__name__}._latest_archive",boom))
+                    st.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    if not DIR_MODE:
+                        st.enter_context(mock.patch(f"{__name__}.CFGFILE",rcp)); st.enter_context(mock.patch.object(_bh_paths.borg,'cfgfile',rcp))
+                    H={'X-API-Key':API_KEY}
+                    for nm in (pf+'DEFAULT',pf+'_borgHelperWWW'):
+                        for r_,q in (('/download/tar',{}),('/download/file',{'path':'etc/x'})):
+                            s=c.get(API_PREFIX+r_,params={'nick':nm,**q},headers=H).status_code
+                            res[f"{r_} nick {nm!r} : 404, rien streamé"]=s==404 and not streamed
+                            with mock.patch(f"{__name__}._borg_cfg",lambda n,p: {'BORG_REPO':rcp,'BORG_PASSPHRASE':'x'}):
+                                s=c.get(API_PREFIX+r_,params={'nick':nm,**q},headers=H).status_code
+                            res[f"{r_} nick {nm!r} : 404 de _check_external_ops seul (sans _borg_cfg)"]=s==404 and not streamed
+                        try: _borg_cfg(nm,None); code=None
+                        except HTTPException as x: code=x.status_code
+                        res[f"_borg_cfg({nm!r}) direct : 404"]=code==404
+                    if not DIR_MODE:
+                        res["témoin : nick bien formé du même rc, EXTERNAL_OPS=read -> 403 (restore non permis)"]=c.get(API_PREFIX+'/download/tar',params={'nick':'ext'},headers=H).status_code==403
+            finally: shutil.rmtree(d,ignore_errors=True)
+            bad={k:False for k,v in res.items() if not v}   # UN dict {clé: False}, seul sur sa ligne
+            if bad: print(f"  {bad}")
+            return not bad and len(res)>=9
+        check("nick DEFAULT ou `_…` sur /download/file et /download/tar, EXTERNAL_OPS=read dans [DEFAULT] : 404 par `_borg_cfg` et par `_check_external_ops`, "
+              "chacun seul ; jamais streamé (revue 97)",_download_default_refused)
+        def _servable_sections():
+            """Revue 2 (row 17, R2-3) : sections de rc que l'API ne peut pas adresser (`[ web ]` : espaces ; `[a,b]` : virgule ; `_…`, DEFAULT)
+            ÉCARTÉES des listes explicites de WWW (ALL en mode dossier, /storage, `_nick_list('ALL')`), avec un [WARN] une fois par nom — jamais
+            nettoyées (`web`, `a`, `b` : inconnus de la CLI, qui refuserait toute la liste, Q97-3). La CLI, elle, connaît `' web '` et `'a,b'` (row 4).
+            Mode -C : rc temporaire (cfgfile du BorgRunner de WWW et CFGFILE remplacés), /storage lance borgHelper sur `ok1,ok2` seulement (doublure)."""
+            from fastapi.testclient import TestClient as _T
+            import tempfile
+            res={}; d=tempfile.mkdtemp(prefix='bh97-sv-'); log=io.StringIO()
+            try:
+                _NICK_SKIP_WARNED.clear()
+                with contextlib.redirect_stderr(log):
+                    res["_servable_nicks : seuls les noms adressables sont gardés, dans l'ordre"]=_servable_nicks(['ok1',' web ','a,b','','DEFAULT','_w','ok2','x ','ALL'])==['ok1','ok2']
+                    _servable_nicks([' web ','a,b','ALL'])
+                lg=log.getvalue()
+                res["[WARN] une fois par nom écarté"]=lg.count("section du rc non servie")==7 and lg.count("' web '")==1 and lg.count("'a,b'")==1 and lg.count("'ALL'")==1
+                if not DIR_MODE:
+                    rcp=os.path.join(d,'rc')
+                    # revue 3 : [ALL] (row 24) et [hlC] à clé ALL (G3-13 : écartée de ALL par cfgreadnicks, comme par la CLI) ajoutées
+                    with open(rcp,'w') as f: f.write("[DEFAULT]\nCACHE_DIR="+os.path.join(d,'c')+"\n\n[ok1]\nBORG_REPO=/x\n\n[ web ]\nBORG_REPO=/y\n\n[a,b]\nBORG_REPO=/z\n\n"
+                                                      "[ALL]\nBORG_REPO=/v\n\n[hlC]\nBORG_REPO=/u\nALL=no\n\n[ok2]\nBORG_REPO=/w\n\n[_w]\nx=1\n")
+                    os.chmod(rcp,0o600); _NICK_SKIP_WARNED.clear(); seen=[]; seen_f=[]
+                    ok_r=CommandResult(exitcode=0,stdout=json.dumps({'borghelper_version':BORGHELPER_VERSION,'storages':[],'errors':{}}),stderr='')
+                    with mock.patch.object(_bh_paths.borg,'cfgfile',rcp), mock.patch(f"{__name__}.CFGFILE",rcp), mock.patch(f"{__name__}.GROUPS_HEADER",None), \
+                         mock.patch(f"{__name__}._exec_borghelper",lambda cmd,nick,*a,**k: seen.append(nick) or ok_r), contextlib.redirect_stderr(io.StringIO()):
+                        res["_nick_list('ALL') : ok1, ok2 seulement (ni [ALL] ni la section à clé ALL)"]=_nick_list('ALL')==['ok1','ok2']
+                        res["_cli_nicks('ALL') : ce que la CLI développe (` web `, `a` et `b` de `[a,b]`, [ALL] ; sans clé ALL)"]=_cli_nicks('ALL')==['ok1',' web ','a','b','ALL','ok2']
+                        r=_T(app,raise_server_exceptions=False).get(API_PREFIX+'/storage',headers={'X-API-Key':API_KEY})
+                        # revue 3 (row 25, décision de l'utilisateur : carte 104d gardée) : rc RÉEL (_nick_list non doublé) — /frontpage reçoit les sections
+                        # écartées pour la carte « nom de section inutilisable » ; jamais lancées
+                        with mock.patch(f"{__name__}._frontpage_build",lambda ns: seen_f.append(list(ns)) or {'borghelper_version':'x','nicks':{},'errors':[]}):
+                            rf=_T(app,raise_server_exceptions=False).get(API_PREFIX+'/frontpage',headers={'X-API-Key':API_KEY})
+                        fb=_frontpage_build([' web ','a,b'])
+                    res["/storage : borgHelper lancé sur « ok1,ok2 » seulement, 200"]=r.status_code==200 and seen==['ok1,ok2']
+                    res["/frontpage (rc réel) : sections écartées reçues pour la carte (` web `, `a,b`), [ALL] jamais"]=rf.status_code==200 and seen_f==[['ok1','ok2',' web ','a,b']]
+                    res["/frontpage : carte « nom de section inutilisable » pour ` web ` et `a,b`, rien lancé"]=(
+                        all(((fb['nicks'].get(n) or {}).get('row') or {}).get('reste')=='⚠ nom de section inutilisable' for n in (' web ','a,b'))
+                        and fb['errors']==[f"[ERREUR]  web : {_BAD_NAME_MSG}",f"[ERREUR] a,b: {_BAD_NAME_MSG}"] and seen==['ok1,ok2'])
+                    cli=BorgRunner(cfgfile=rcp).cfgreadnicks(named=True,as_list=True)
+                    res["la CLI connaît bien ' web ' et 'a,b' (c'est pourquoi WWW ne peut pas les adresser)"]=cli==['ok1',' web ','a,b','ALL','hlC','ok2']
+                    res["as_list sans named (liste de WWW) : sans la section à clé ALL"]=BorgRunner(cfgfile=rcp).cfgreadnicks(as_list=True)==['ok1',' web ','a,b','ALL','ok2']
+                # revue 3 (row 31, W18/W19) : mode dossier simulé (rc factice, _rc_state doublé) — liste écartée (jamais nettoyée), `préfixe:DEFAULT` /
+                # `préfixe: web ` inconnus pour la requête, lus bruts pour un nom tiré du rc, sections écartées listées pour la carte
+                class _FB:
+                    def cfgreadnicks(self_,*a,**k): return [' web ','ok','a,b','ALL'] if k.get('as_list') else ' web ,ok,a,b,ALL'
+                    def cfgread(self_,b,*a,**k): return {'BORG_REPO':'/r-'+b} if b in (' web ','ok','a,b','ALL','DEFAULT') else None
+                eF=_RcEntry('pf','/srv/rc/pf.rc','pf.rc','/c/pf',type('bh',(),{'borg':_FB()})())
+                stF=type('st',(),{'entries':{'pf':eF},'unavailable':{}})()
+                _NICK_SKIP_WARNED.clear()
+                with mock.patch(f"{__name__}.DIR_MODE",True), mock.patch(f"{__name__}._rc_state",lambda: stF), contextlib.redirect_stderr(io.StringIO()):
+                    res["mode dossier : _rc_bare_nicks écarte (jamais nettoie) ; ALL = pf:ok"]=_rc_bare_nicks(eF)==['ok'] and _nick_list('ALL')==['pf:ok']
+                    res["mode dossier : pf:DEFAULT, pf: web , pf:_x inconnus pour la requête (_rc_entry_of, _cfgread)"]=(
+                        _rc_entry_of('pf:DEFAULT')==(None,None) and _rc_entry_of('pf: web ')==(None,None) and _rc_entry_of('pf:ok')==(eF,'ok')
+                        and _cfgread('pf:DEFAULT') is None and _cfgread('pf: web ') is None and _cfgread('pf:ok')=={'BORG_REPO':'/r-ok'})
+                    res["mode dossier : nom tiré du rc lu brut (_cfgread_rc) ; sections écartées listées pour la carte"]=(
+                        _cfgread_rc('pf: web ')=={'BORG_REPO':'/r- web '} and _rc_unservable()==['pf: web ','pf:a,b','pf:ALL'] and _cli_nicks('ALL')==['pf:ok'])
+            finally: shutil.rmtree(d,ignore_errors=True)
+            bad={k:False for k,v in res.items() if not v}   # UN dict {clé: False}, seul sur sa ligne
+            if bad: print(f"  {bad}")
+            return not bad
+        check("sections de rc inadressables (` web `, `a,b`, `[ALL]`) : écartées des listes explicites (ALL, /storage) avec [WARN], jamais nettoyées ; "
+              "carte « nom de section inutilisable » de /frontpage ; mode dossier (revue 97)",_servable_sections)
         def _storage_route():
             """1.33.0 (story 87a, mode -C) : GET /storage — borgHelper réel (lecture seule) lancé sur les nicks que l'appelant peut LIRE
             seulement : un autre nick ni compté ni nommé (ni son dépôt) ; aucun nick lisible : vue vide, rien lancé ; groupes inactifs :
@@ -11554,7 +11843,8 @@ def push_selftest():
               "journal ; borgHelper en échec, illisible ou non lancé, rc illisible : erreur dite, jamais une 500 ; noms exposés (1.33.0)",_storage_route)
         def _dm_single_scope():
             """Correctif de sécurité (revue 3, row 44, mode -C) : routes à un nick (LstBkpFls, DiffBkp, Restore -L, Restore) — appelant
-            à périmètre restreint : ALL, vide, espaces, liste, doublon -> 400, borgHelper jamais lancé (avant : périmètre lu sur la
+            à périmètre restreint : ALL, vide, liste, doublon -> 400 ; espaces, élément vide -> 403 (revue 97 : nom mal formé = inconnu,
+            niveau 0 au contrôle des groupes, avant la route) ; borgHelper jamais lancé (avant : périmètre lu sur la
             chaîne brute, cfgread -> None = illimité, lancé) ; témoin : nick exact, chemin dans le périmètre -> lancé. Doublures."""
             from fastapi.testclient import TestClient as _T
             c=_T(app,raise_server_exceptions=False); n1=_nick_list('ALL')[0]
@@ -11571,11 +11861,14 @@ def push_selftest():
                         got[(r,nv)]=(st,ex.call_count-n0)
                 n0=ex.call_count
                 wit=(c.request('GET',API_PREFIX+'/restore/perms',headers=hd,params={'nick':n1,'ftor':'x/a'}).status_code,ex.call_count-n0)
-            bad={k:v for k,v in got.items() if v!=(400,0)}
+            # revue 97 (row 15) : nom mal formé (espace de bord, élément vide) : 403 — le contrôle des groupes (nom inconnu = niveau 0) passe avant
+            # la route ; ALL, vide, doublon : 400 (route)
+            want={k:((403,0) if k[1] in (' '+n1,f"{n1},") else (400,0)) for k in got}
+            bad={k:v for k,v in got.items() if v!=want[k]}
             if bad or wit!=(200,1): print(f"  {bad} ; témoin {wit}")
             return not bad and len(got)==20 and wit==(200,1)
-        check("correctif de sécurité (mode -C) : route à un nick, appelant à périmètre — ALL, vide, espaces, liste, doublon : 400 sans rien "
-              "lancer ; nick exact : lancé (1.32.0)",_dm_single_scope)
+        check("correctif de sécurité (mode -C) : route à un nick, appelant à périmètre — ALL, vide, liste, doublon : 400 ; espaces, élément vide : 403 "
+              "(nom mal formé, revue 97) ; sans rien lancer ; nick exact : lancé (1.32.0)",_dm_single_scope)
         def _dm_stats_sections():
             """Revue 3 (row 47, mode -C) : /stats sans nick lance stats(None), qui affiche TOUTE section sauf DEFAULT et `_*` — une
             section à clé ALL comprise (cfgreadnicks l'écarte) : chacune contrôlée. Groupe qui lit `a` mais pas `b` (clé ALL) : 403,
@@ -11593,6 +11886,142 @@ def push_selftest():
             return got==[403,0,200,['a','b']]
         check("correctif de sécurité (mode -C) : /stats sans nick — chaque section que Stats affiche contrôlée (clé ALL comprise) (1.32.0)",
               _dm_stats_sections)
+        def _dm_all_rc_names():
+            """Revue 3 (row 20, E3-1/E3-2, sécurité, mode -C) : `nick=ALL` (ou la valeur par défaut ALL d'une route) — WWW passe `-n ALL` et la CLI le
+            développe par cfgreadnicks() : `[ web ]` (que _nick_list('ALL') écarte) est TRAITÉE ; ses droits sont donc contrôlés (lecture brute,
+            _cfgread_rc). Groupe `lit` (admin de n1, n2, rien sur ` web `) : /report?nick=ALL, /report sans nick, POST /idxpurge sans nick, /stats
+            sans nick -> 403, rien lancé ; groupe `adm` en plus : 200, lancé ; /stats sans nick pour qui a tous les droits : 200 (avant : 403 pour
+            tous) ; témoin : même rc sans ` web ` -> 200 pour `lit`. Périmètre (route à un nick, ALL) : celui de ` web ` compté (accès direct par
+            GROUPS_PATHS) -> 400. /frontpage : la carte de ` web ` seulement pour qui la lit. Doublures (_exec_borghelper, _frontpage_build)."""
+            from fastapi.testclient import TestClient as _T
+            import types
+            rc=_dm_write(os.path.join(dm_root,'allrc','rc'),"[DEFAULT]\n[n1]\nGROUPS_ADMIN = lit\nGROUPS_READ = sc\n[n2]\nGROUPS_ADMIN = lit\nGROUPS_READ = sc\n"
+                         "[ web ]\nGROUPS_ADMIN = adm\nGROUPS_PATHS = sc:/etc\n[_borgHelperWWW]\nx = 1\n")
+            rc0=_dm_write(os.path.join(dm_root,'allrc0','rc'),"[DEFAULT]\n[n1]\nGROUPS_ADMIN = lit\n[n2]\nGROUPS_ADMIN = lit\n")
+            c=_T(app,raise_server_exceptions=False); okr=CommandResult(exitcode=0,stdout='ok',stderr=''); res={}; fp_seen=[]
+            def calls(rcf,grp):
+                class _B: borg=BorgRunner(cfgfile=rcf)
+                H={'X-API-Key':API_KEY,'X-Groups':grp}; out=[]
+                with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}.CFGFILE",rcf), mock.patch(f"{__name__}._bh_paths",_B), \
+                     mock.patch(f"{__name__}._exec_borghelper",return_value=okr) as ex, \
+                     mock.patch(f"{__name__}._frontpage_build",lambda ns: fp_seen.append((grp,list(ns))) or {'borghelper_version':'x','nicks':{},'errors':[]}), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    for m_,r_,q in (('GET','/report',{'nick':'ALL'}),('GET','/report',{}),('POST','/idxpurge',{}),('GET','/stats',{}),('GET','/stats',{'nick':'ALL'})):
+                        n0=ex.call_count; st=c.request(m_,API_PREFIX+r_,params=q,headers=H).status_code
+                        out.append((st,ex.call_count-n0))
+                    out.append(c.get(API_PREFIX+'/frontpage',headers=H).status_code)
+                    if rcf==rc:
+                        rq=types.SimpleNamespace(headers={'X-Groups':grp})
+                        sc=_resolve_scopes_for_request(rq,_cli_nicks('ALL'))
+                        try: _single_nick_scope(rq,'ALL'); ss=None
+                        except HTTPException as x: ss=x.status_code
+                        out.append((sorted(sc),sc.get(' web ') is not None,ss))
+                return out
+            deny=[(403,0)]*5; allow=[(200,1)]*5
+            res["groupe sans droit sur ` web ` : ALL (donné ou par défaut), /idxpurge, /stats -> 403, rien lancé"]=calls(rc,'lit')[:5]==deny
+            res["groupe avec droit sur ` web ` : 200, lancé une fois"]=calls(rc,'lit,adm')[:5]==allow
+            res["témoin : rc sans ` web ` -> 200 pour le même groupe"]=calls(rc0,'lit')[:5]==allow
+            res["_cli_nicks('ALL') : ` web ` compris ; _nick_list('ALL') : écartée"]=True
+            with mock.patch(f"{__name__}.CFGFILE",rc), mock.patch(f"{__name__}._bh_paths",type('B',(),{'borg':BorgRunner(cfgfile=rc)})), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                res["_cli_nicks('ALL') : ` web ` compris ; _nick_list('ALL') : écartée"]=_cli_nicks('ALL')==['n1','n2',' web '] and _nick_list('ALL')==['n1','n2']
+            sc_=calls(rc,'sc')
+            res["périmètre : celui de ` web ` (accès direct GROUPS_PATHS) calculé pour ALL -> route à un nick 400"]=sc_[6]==([' web ','n1','n2'],True,400)
+            res["/frontpage : carte de ` web ` pour qui la lit seulement"]=(('lit',['n1','n2']) in fp_seen and ('lit,adm',['n1','n2',' web ']) in fp_seen)
+            # revue 4 (row 38, décision de l'utilisateur) : 403 sur un nom tiré du rc (ALL donné, ALL par défaut, sections de /stats) -> texte générique,
+            # aucun nom de section ; nick demandé explicitement : nommé comme avant
+            class _B4: borg=BorgRunner(cfgfile=rc)
+            with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}.CFGFILE",rc), mock.patch(f"{__name__}._bh_paths",_B4), \
+                 mock.patch(f"{__name__}._exec_borghelper",return_value=okr), contextlib.redirect_stderr(io.StringIO()):
+                H4={'X-API-Key':API_KEY,'X-Groups':'lit'}
+                gen=[c.request(m_,API_PREFIX+r_,params=q,headers=H4) for m_,r_,q in (('GET','/report',{'nick':'ALL'}),('GET','/report',{}),('POST','/idxpurge',{}),('GET','/stats',{}))]
+                exp=c.get(API_PREFIX+'/report',params={'nick':'n1'},headers={'X-API-Key':API_KEY,'X-Groups':'adm'})
+            res["403 d'un nom tiré du rc : « au moins une section du rc », aucun nom de section"]=all(
+                r.status_code==403 and str(r.json().get('detail','')).startswith('Groupe insuffisant pour au moins une section du rc — ')
+                and not any(x in r.text for x in ("' web '",'web','n1','n2')) for r in gen)
+            res["403 d'un nick demandé : nommé comme avant"]=exp.status_code==403 and str(exp.json().get('detail','')).startswith("Groupe insuffisant pour 'n1' — ")
+            # revue 4 (row 36) : `[a,b]` en mode -C — la CLI découpe ALL aux virgules (`a`, `b`, sans section) : niveau 0, 403 pour TOUS sur ALL (admin
+            # compris, comme 1.37.0 ; jamais sautés) ; /stats sans nick (section `a,b` entière, lue brute) : 200 pour qui la lit
+            rcab=_dm_write(os.path.join(dm_root,'allrcab','rc'),"[DEFAULT]\n[n1]\nGROUPS_ADMIN = adm\n[a,b]\nGROUPS_ADMIN = adm\n")
+            class _B5: borg=BorgRunner(cfgfile=rcab)
+            with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}.CFGFILE",rcab), mock.patch(f"{__name__}._bh_paths",_B5), \
+                 mock.patch(f"{__name__}._exec_borghelper",return_value=okr) as ex5, contextlib.redirect_stderr(io.StringIO()):
+                H5={'X-API-Key':API_KEY,'X-Groups':'adm'}
+                ab=[c.request(m_,API_PREFIX+r_,params=q,headers=H5).status_code for m_,r_,q in (('GET','/report',{'nick':'ALL'}),('GET','/report',{}),('POST','/idxpurge',{}),('GET','/stats',{'nick':'ALL'}))]
+                n5=ex5.call_count; st5=c.get(API_PREFIX+'/stats',headers=H5).status_code; n5b=ex5.call_count
+                cn=_cli_nicks('ALL')
+            res["[a,b] (mode -C) : ALL -> 403 pour tous, admin compris, rien lancé ; /stats sans nick -> 200 (figé, revue 4 row 36)"]=(ab==[403]*4 and n5==0
+                and (st5,n5b)==(200,1) and cn==['n1','a','b'])
+            bad={k:False for k,v in res.items() if not v}   # UN dict {clé: False}, seul sur sa ligne
+            if bad: print(f"  {bad} ; lit {calls(rc,'lit')} ; lit,adm {calls(rc,'lit,adm')} ; témoin {calls(rc0,'lit')} ; sc {sc_} ; frontpage {fp_seen}")
+            return not bad
+        check("correctif de sécurité (mode -C, revue 97) : nick=ALL contrôlé sur les sections que la CLI développe (` web ` comprise, lue brute) ; "
+              "/stats sans nick : droits réels ; périmètre de ` web ` compté",_dm_all_rc_names)
+        def _cache_removed_nick():
+            """Revue 3 (row 21, A3-1/E3-5, mode -C sans groupes) : réponse rangée dans le cache de réponses (/lstbkp, 200), puis le nick retiré du rc :
+            la même requête relance la CLI (qui refuse : 400), jamais l'ancienne réponse. Témoin : 2e appel avant le retrait servi du cache (rien
+            relancé). Doublure de _exec_borghelper (code 0, puis code 2 + ligne de la CLI si le nick n'est plus dans le rc)."""
+            from fastapi.testclient import TestClient as _T
+            rcp=_dm_write(os.path.join(dm_root,'cachegone','rc'),"[DEFAULT]\n[zk1]\nBORG_REPO = /inexistant-97/k1\n[zk2]\nBORG_REPO = /inexistant-97/k2\n")
+            n_=[0]
+            def fake(cmd,nick,*a,**k):
+                n_[0]+=1
+                if BorgRunner(cfgfile=rcp).cfgread(nick) is None: return CommandResult(exitcode=2,stdout='',stderr=f"[ERREUR] {nick} : nick inconnu du rc  [borgHelper v1]\n")
+                return CommandResult(exitcode=0,stdout='zk1-arch-1\n',stderr='')
+            c=_T(app,raise_server_exceptions=False); _RESPONSE_CACHE.clear(); res={}
+            try:
+                with mock.patch(f"{__name__}.GROUPS_HEADER",None), mock.patch(f"{__name__}.CFGFILE",rcp), mock.patch.object(_bh_paths.borg,'cfgfile',rcp), \
+                     mock.patch(f"{__name__}._exec_borghelper",fake), contextlib.redirect_stderr(io.StringIO()):
+                    a=c.get(API_PREFIX+'/lstbkp',params={'nick':'zk1'},headers={'X-API-Key':API_KEY}); na=n_[0]
+                    b=c.get(API_PREFIX+'/lstbkp',params={'nick':'zk1'},headers={'X-API-Key':API_KEY}); nb=n_[0]
+                    _dm_write(rcp,"[DEFAULT]\n[zk2]\nBORG_REPO = /inexistant-97/k2\n")
+                    r=c.get(API_PREFIX+'/lstbkp',params={'nick':'zk1'},headers={'X-API-Key':API_KEY}); nr=n_[0]
+                res['témoin : 1er appel lancé, 2e servi du cache']=(a.status_code,na,b.status_code,nb)==(200,1,200,1)
+                res['nick retiré du rc : relancé, 400 (jamais la réponse rangée)']=(r.status_code,nr)==(400,2) and 'zk1-arch' not in r.text
+            finally: _RESPONSE_CACHE.clear()
+            bad={k:False for k,v in res.items() if not v}
+            if bad: print(f"  {bad} ; {a.status_code},{na} {b.status_code},{nb} {r.status_code},{nr} {r.text[:200]}")
+            return not bad
+        check("cache de réponses (revue 97) : nick retiré du rc -> la réponse rangée n'est plus servie (400 de la CLI)",_cache_removed_nick)
+        def _dm_rc_names_caches():
+            """Revue 4 (row 35, R4-1, mode -C) : `[ web ]` (traitée par `-n ALL`) suivie comme les autres noms — bases de ` web ` (jamais `web`) dans
+            l'empreinte de ALL (_cache_db_paths), empreinte du cache par périmètre (_capture_fingerprints) présente et périmée quand SA base change
+            (avant : '' -> fragment jamais périmé), lignes de scopecache.db de ` web ` comptées par /cacheinfo et purgées par /cacheclean (avant :
+            laissées). BorgHelper réel sur un rc temporaire (aucun borg lancé : _exec_borghelper doublé), scopecache.db temporaire."""
+            from fastapi.testclient import TestClient as _T
+            import sqlite3 as _sq
+            d=os.path.join(dm_root,'cachenames'); ca=os.path.join(d,'cache'); os.makedirs(ca,exist_ok=True); res={}
+            rc=_dm_write(os.path.join(d,'rc'),f"[DEFAULT]\nCACHE_DIR = {ca}\nDB_ENCRYPT = false\n[n1]\nBORG_REPO = /inexistant-97/1\nGROUPS_READ = sc\n"
+                         "[ web ]\nBORG_REPO = /inexistant-97/w\nGROUPS_READ = sc\n")
+            okr=CommandResult(exitcode=0,stdout='ok',stderr=''); sdb=os.path.join(d,'scope.db')
+            with contextlib.redirect_stderr(io.StringIO()): bhp=BorgHelper(cfgfile=rc)
+            with mock.patch(f"{__name__}._bh_paths",bhp), mock.patch(f"{__name__}.CFGFILE",rc), mock.patch(f"{__name__}.SCOPE_CACHE_DB",sdb), \
+                 mock.patch(f"{__name__}._exec_borghelper",return_value=okr), contextlib.redirect_stderr(io.StringIO()):
+                wdb=bhp.db.get_diff_db(' web '); paths=_cache_db_paths('ALL')
+                res["_cache_db_paths('ALL') : bases de ` web ` (nom tel quel), jamais celles de `web`"]=wdb in paths and bhp.db.get_diff_db('web') not in paths
+                with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'):
+                    f0=_capture_fingerprints('ALL'); os.makedirs(os.path.dirname(wdb),exist_ok=True)
+                    with open(wdb,'w') as f: f.write('x')
+                    f1=_capture_fingerprints('ALL')
+                res["_capture_fingerprints('ALL') : ` web ` présente, périmée quand sa base change, n1 inchangée"]=(' web ' in f0 and bool(f0.get(' web '))
+                    and f0.get(' web ')!=f1.get(' web ') and f0.get('n1')==f1.get('n1'))
+                ensure_scope_cache_db(); cx=_sq.connect(sdb)
+                try:
+                    for n_ in (' web ','n1'): cx.execute("INSERT INTO scope_cache(cache_key,fingerprint,result_json) VALUES(?,?,?)",(_scope_cache_nick_prefix(n_)+'"x"]','f','{}'))
+                    cx.commit()
+                finally: cx.close()
+                c=_T(app,raise_server_exceptions=False)
+                with mock.patch(f"{__name__}.GROUPS_HEADER",None):
+                    ci=c.get(API_PREFIX+'/cacheinfo',headers={'X-API-Key':API_KEY}); cc=c.post(API_PREFIX+'/cacheclean',headers={'X-API-Key':API_KEY})
+                cx=_sq.connect(sdb)
+                try: left=cx.execute("SELECT COUNT(*) FROM scope_cache").fetchone()[0]
+                finally: cx.close()
+            res["/cacheinfo : lignes de ` web ` comptées"]=ci.status_code==200 and '   web : 1 ligne(s)' in (ci.json().get('stdout') or '')
+            res["/cacheclean (ALL) : lignes de ` web ` purgées"]=cc.status_code==200 and left==0 and '2 ligne(s) supprimée(s)' in (cc.json().get('stdout') or '')
+            bad={k:False for k,v in res.items() if not v}
+            if bad: print(f"  {bad}")
+            return not bad
+        check("cache par périmètre et empreintes (revue 97) : `[ web ]` suivie comme la CLI (empreinte réelle, /cacheinfo, /cacheclean)",_dm_rc_names_caches)
         def _dm_keep_c():
             """Mode -C (row 10) : le nettoyage horaire ne retire jamais un nom « préfixe:nick » (venu du mode dossier)."""
             k=_push_prune_keep({'la'})
@@ -11632,10 +12061,11 @@ def push_selftest():
                         if isinstance(nd,_ast.Name) and nd.id in seen and isinstance(nd.ctx,_ast.Load): seen[nd.id].add(name)
                 return seen
             got=uses(src)
-            want={'_bh_paths':{'_bhn','_cfgread','_nick_list','_cache_db_paths','_bkp_markers_state','ensure_scope_cache_db',
+            want={'_bh_paths':{'_bhn','_cfgread','_nick_list','_bkp_markers_state','ensure_scope_cache_db',   # revue 4 (row 35) : _cache_db_paths passe par _cli_nicks (plus de lecture directe)
                                'ensure_push_db','_borg_cleanup_summary','<module>',
                                'ensure_pagecache_db',   # 1.37.0 (story 104d) : base propre à WWW (maître en mode dossier), comme ensure_scope_cache_db
-                               '_storage_state_mtimes'},   # 1.34.0 (story 87b) : mode -C seulement, comme _bkp_markers_state
+                               '_storage_state_mtimes',   # 1.34.0 (story 87b) : mode -C seulement, comme _bkp_markers_state
+                               '_cfgread_rc','_cli_nicks','_rc_unservable'},   # 1.38.0 (revue 97, rows 20 et 25) : mode -C seulement (`if not DIR_MODE` / `e is None`)
                   'CFGFILE':{'_default_section_groups','_capture_fingerprints','_build_borghelper_argv_env','_borg_cfg','_stats_sections','<module>',
                              '_storage_nicks',   # revue 87a (row 55) : ouvert en mode -C seulement (`if not DIR_MODE`), jamais le maître
                              '_restore_cli_commands'}}   # 1.34.2 (story 114) : rc de la commande CLI équivalente, mode -C seulement (`if not DIR_MODE`)
@@ -11844,6 +12274,7 @@ def push_selftest():
         cw=os.path.join(dm_root,'caches','cw'); cm=os.path.join(dm_root,'caches','cm')
         arch={}; rawdu={}; ilast={}; RID=('9'*31)+'1'
         envc=dict(os.environ); envc['BORGHELPERC_NO_CLEANUP_NOTICE']='1'
+        envc.pop('BORGHELPERC_NO_NICK_LIST',None)   # revue 3 (row 31, G3-8) : _unknown_ok exige « (nicks : … » côté CLI — jamais masqué par une valeur héritée
         def cli(f,*a,timeout=600):
             return subprocess.run([sys.executable,str(BORGHELPER_BIN),'-C',os.path.join(rd,f),*a],env=envc,capture_output=True,text=True,
                                   timeout=timeout,stdin=subprocess.DEVNULL)
@@ -12264,13 +12695,19 @@ print('S86JSON:'+json.dumps(out,ensure_ascii=False))
                 p=subprocess.run([sys.executable,str(BORGHELPER_BIN),'-C',mr,'-c','lstbkp','-n','zzz'],env=envc,capture_output=True,
                                  text=True,timeout=120,stdin=subprocess.DEVNULL)
                 z=dm['zzz'][1] or {}
-                want=(p.returncode,p.stdout.replace(mr,'<rc mail>'),p.stderr.replace(mr,'<rc mail>'))
+                # revue 2 (rows 15 et 18) : la CLI lancée à la main garde « (nicks : …) » (terminal) ; l'enfant de WWW (BORGHELPERC_NO_NICK_LIST=1)
+                # ne l'écrit pas : la réponse HTTP = la sortie de la CLI SANS la liste (le reste inchangé), chemin du rc remplacé. La 2e barrière
+                # (_rc_scrub) n'est PAS prouvée ici (l'enfant n'écrit déjà pas la liste) : elle l'est par _nick_malformed (revue 3, row 31)
+                nolist=lambda s: re.sub(r' \(nicks : .*\)(  \[borgHelper v[^\]\n]*\])?$',lambda m: m.group(1) or '',s,flags=re.M)
+                want=(p.returncode,p.stdout.replace(mr,'<rc mail>'),nolist(p.stderr.replace(mr,'<rc mail>')))
                 ok=(dm['u404']==[404]*6 and dm['u403']==[403,403] and (z.get('exitcode'),z.get('stdout'),z.get('stderr'))==want
-                    and mr in p.stderr and '<rc mail>' in z.get('stderr','') and rd not in json.dumps(z))
-                if not ok: print(f"  404 {dm['u404']} ; 403 {dm['u403']} ; mail:zzz {z} ; CLI {want}")
+                    and mr in p.stderr and '<rc mail>' in z.get('stderr','') and rd not in json.dumps(z)
+                    and '(nicks :' in p.stderr and '(nicks' not in json.dumps(z)
+                    and re.search(r'^\[ERREUR\] zzz : nick inconnu du rc  \[borgHelper v',z.get('stderr',''),re.M) is not None)
+                if not ok: print(f"  404 {dm['u404']} ; 403 {dm['u403']} ; mail:zzz {z} ; CLI {want} ; liste côté CLI {'(nicks :' in p.stderr}")
                 return ok
-            check("mode dossier : préfixe:inconnu -> réponse de borgHelper pour un nick inconnu (chemin du rc remplacé par <rc préfixe>) ; "
-                  "nom sans préfixe, préfixe inconnu, préfixe:ALL, liste vide -> 404 (1.32.0)",_unknown_ok)
+            check("mode dossier : préfixe:inconnu -> réponse de borgHelper pour un nick inconnu (chemin du rc remplacé par <rc préfixe>, liste « (nicks : …) » "
+                  "présente côté CLI, absente côté HTTP) ; nom sans préfixe, préfixe inconnu, préfixe:ALL, liste vide -> 404 (1.32.0)",_unknown_ok)
             def _groups_ok():
                 n=(dm['g_mail'][1] or {}).get('nicks',{})
                 ok=(dm['g_mail'][0]==200 and n.get('mail:db',{}).get('level')=='read' and n['mail:db'].get('read_scope')==['/home']
@@ -12311,11 +12748,11 @@ print('S86JSON:'+json.dumps(out,ensure_ascii=False))
                   "réunie pour plusieurs rc, égale aux sorties CLI de chaque rc réunies ; rc en échec : errors['préfixe:*'], vue des autres "
                   "rc gardée ; aucun nick lisible : vue vide (1.33.0)",_storage_dir_ok)
             def _scope_dir_ok():
-                ok=dm['scope1']==[400,400,400,400,0] and dm['empty']==[404,404,0]
+                ok=dm['scope1']==[403,403,400,403,0] and dm['empty']==[404,404,0]   # revue 97 (row 15) : nom mal formé -> 403 (groupes avant la route)
                 if not ok: print(f"  route à un nick {dm['scope1']} ; nick vide {dm['empty']}")
                 return ok
-            check("correctif de sécurité (mode dossier) : route à un nick, appelant à périmètre — nom à espaces, liste, doublon : 400 sans "
-                  "rien lancer ; `nick=` vide : 404 sans rien lancer (jamais tous les nicks) (1.32.0)",_scope_dir_ok)
+            check("correctif de sécurité (mode dossier) : route à un nick, appelant à périmètre — nom à espaces, élément vide : 403 (nom mal formé, "
+                  "revue 97) ; liste, doublon : 400 ; sans rien lancer ; `nick=` vide : 404 sans rien lancer (jamais tous les nicks) (1.32.0)",_scope_dir_ok)
             def _push_mig_ok():
                 p=dm['prefs']; e1=p['ep1']; e2=p['ep2']
                 warn=[l for l in r.stderr.splitlines() if '[WARN] mode dossier : abonnement' in l]

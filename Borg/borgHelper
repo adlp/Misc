@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.226"
+Version="1.0.227"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -3990,9 +3990,9 @@ _HELP={
          ("tous les nicks, en JSON","borgHelper -c BkpReconcile -n ALL -j")),
         long=("Ligne bkp_status ouverte sans processus vivant : archive « borgHelper run <id> » écrite -> ligne fermée",
               "en succès ; même règle que l'Index, sans Index (un borg list par nick à candidat).",
-              "Code 1 : vérification impossible, nick inconnu du rc ou rc sans nick. Passphrase borg ni dans le rc",
+              "Code 1 : vérification impossible ou rc sans nick. Passphrase borg ni dans le rc",
               "ni donnée : état « passphrase absente », code 1 — la donner par BORGHELPERC_RUNTIME_PASSPHRASE ou -P.",
-              "Code 2 aussi : erreur d'arguments.")),
+              "Code 2 : erreur d'arguments, ou nick inconnu du rc (rien fait).")),
     # ── CONSULTATION ET RESTAURATION ──
     'stats':_H('Stats',1,"État de montage de chaque dépôt enregistré","-c Stats [-n nick]",
         (('-n <nick>',"un seul nick (défaut : tous les nicks du fichier de conf)"),),
@@ -4222,9 +4222,9 @@ _HELP={
               "(Sentry storage, push) au franchissement de STORAGE_ALERT (défaut 90 : % occupé ; ou une place libre avec",
               "unité : 50G) ou de STORAGE_ALERT_DAYS jours restants (défaut 30, croissance mesurée sur 7 jours au moins) :",
               "« ⚠ stockage presque plein » tant qu'un dépôt dépasse son seuil (Report : nick en alerte, code 1).",
-              "Code 1 : nick en erreur (inconnu du rc, BORG_REPO absent ou de forme inconnue, base illisible ou",
-              "d'avant 1.0.139 non migrée), les autres affichés.",
-              "Code 2 aussi : erreur d'arguments.")),
+              "Code 1 : nick en erreur (BORG_REPO absent ou de forme inconnue, base illisible ou d'avant 1.0.139",
+              "non migrée), les autres affichés.",
+              "Code 2 : erreur d'arguments, ou nick de -n inconnu du rc (rien fait).")),
     # ── BASES LOCALES ──
     'cacheinfo':_H('CacheInfo',4,"Affiche le contenu du cache SQLite (cache.db)","-c CacheInfo [-n nick|a,b|ALL]",(_HNALL,),
         (("cache d'un nick","borgHelper -c CacheInfo -n mon-serveur"),
@@ -4351,7 +4351,7 @@ def _help_global_lines():
           "                   BORGHELPERC_RUNTIME_PASSPHRASE (même rôle, invisible dans ps)",
           "  -d               debug (cumulable : -dd)    -v  version    -h  cette aide",
           "Sentry : BORGHELPERC_SENTRY_DSN, BORGHELPERC_SENTRY_FILE ou /usr/local/etc/borghelper-sentry",
-          "⚡ : supprime des données.  Erreur d'arguments ou commande inconnue : code 2.",
+          "⚡ : supprime des données.  Erreur d'arguments, commande ou nick inconnu : code 2.",
           "Fiche détaillée avec exemples : borgHelper -H <commande>"]
     return out
 
@@ -4479,12 +4479,50 @@ def _cli_required(cmd,options,fs=True):
             nat=[x.strip() for x in options['-T'].split(',') if x.strip()]
             if not nat or any(x not in ('stats','snap','diff') for x in nat):
                 return f"-T invalide : {options['-T']!r} (parmi stats,snap,diff)"
+    # 1.0.227 (story 97, revue 1 row 5) : ALL est un mot réservé, jamais un élément de liste (« n1,ALL » : erreur d'arguments, pas « nick inconnu »)
+    if ',' in options.get('-n','') and 'ALL' in [x.strip() for x in options['-n'].split(',')]: return "-n : ALL ne se combine avec aucun autre élément"
     if cmd in ('report','idxtop','difftop'):   # int() de main : jamais une trace sur une valeur non entière
         for o in ('-N','-p'):
             if o in options:
                 try: int(options[o])
                 except ValueError: return f"{o} {options[o]!r} : entier attendu"
     return None
+
+# 1.0.227 (story 97, décisions de l'utilisateur Q97-1/2/3) : UNE règle pour le nick de -n de toute commande — vérifié dans le rc
+# avant BorgHelper() (dossier de cache), la porte d'autorité et toute écriture. Avant : cinq comportements selon la commande
+# (« Ce serveur est inconnu » code 3, comme un nick sans base code 0, « aucune archive indexée » code 1, « pas trouvé dans » code 1,
+# « nick inconnu du rc » code 1) et `Index -n nzz` écrivait <cache>/<rc>-nzz-index-last.json. Exceptions : Login (-n nomme le nick
+# qu'il CRÉE) ; CacheClean (documenté : « supprime les entrées des nicks absents de la conf » — nick retiré du rc). BorgCleanup n'a pas -n.
+_NICK_UNKNOWN_OK=('login','cacheclean')
+# Sans -n : tous les nicks du rc (Stats, Storage), jamais le nom de la machine — rien à vérifier
+_NICK_NO_DEFAULT_HOST=('stats','storage')
+# Listes « a, b » nettoyées (espaces, éléments vides) par la commande elle-même (Storage, BkpReconcile) : même règle ici
+_NICK_LIST_STRIPPED=('storage','bkpreconcile')
+
+def _nick_shown(n):
+    """Nom de nick tel que tapé, ou sa forme `repr` (apostrophes) s'il est vide, blanc, à espace de bord ou à caractère non imprimable
+    (saut de ligne : jamais une fausse ligne dans stderr ni le journal), ou à virgule (`[a,b]` : UN nom, jamais lu comme deux dans la
+    liste) — l'espace fautif d'une faute de frappe se voit."""
+    return repr(n) if (not n.strip() or n!=n.strip() or ',' in n or not n.isprintable()) else n
+
+def _unknown_nick_lines(cmd,options,nick,cfgfile):
+    """1.0.227 (story 97) : lignes `[ERREUR] <nick> : nick inconnu du rc (nicks : n1, n2)` (une par nick inconnu, dans l'ordre de la
+    demande) ou [] si la commande n'a pas à refuser. `nick` : valeur de -n (liste a,b comprise), sinon le nom de la machine (défaut
+    de _cli_options) ; ALL n'est jamais concerné (nicks du rc) ; un nick connu = une section du rc (cfgreadnicks(named=True) : ni DEFAULT,
+    ni section `_…` ; une section à clé ALL, écartée de ALL, reste un nick par son nom). rc absent : rien (comme avant, chaque commande le dit — voir _rc_check). Liste avec un nick inconnu : refus entier
+    (Q97-3), jamais le nick connu traité seul. Code de sortie : 2 (main)."""
+    if 'n' not in _CLI_OPTAB[cmd] or cmd in _NICK_UNKNOWN_OK or nick=='ALL': return []
+    if cmd in _NICK_NO_DEFAULT_HOST and '-n' not in options: return []
+    known=BorgRunner(cfgfile=cfgfile).cfgreadnicks(named=True,as_list=True)
+    if known is None: return []
+    names=[x.strip() for x in nick.split(',') if x.strip()] if cmd in _NICK_LIST_STRIPPED else nick.split(',')
+    # revue 2 (row 18) : BORGHELPERC_NO_NICK_LIST=1, posé par borgHelperWWW sur CHAQUE enfant (comme BORGHELPERC_NO_CLEANUP_NOTICE) : la liste
+    # des nicks du rc n'est jamais écrite (jamais les nicks d'un autre groupe dans une réponse HTTP, journal du serveur compris)
+    shown='' if os.environ.get('BORGHELPERC_NO_NICK_LIST')=='1' else ' (nicks : '+(', '.join(_nick_shown(k) for k in known) if known else 'aucun')+')'
+    # revue 3 (row 23) : Storage/BkpReconcile ignorent les éléments vides À CÔTÉ d'un nom (« a,,b ») ; une valeur réduite à rien (-n '', ',', ' ')
+    # est refusée comme pour les autres commandes (décision row 2 : avant, Storage « Aucun dépôt. » code 0, BkpReconcile -n '' = tous les nicks)
+    if not names: return [f"[ERREUR] {_nick_shown(nick)} : nick inconnu du rc{shown}"]
+    return [f"[ERREUR] {_nick_shown(n)} : nick inconnu du rc{shown}" for n in dict.fromkeys(names) if n not in known]
 
 def _early_values_error(cmd,opts):
     """Refus de valeur de CodecSelfTest (-f) et PerfBench (-n), dans l'ordre des options (chaque -f est lu) : message ou None."""
@@ -5627,7 +5665,7 @@ def _warn_rc_perms(path):
 # de fork (mémo vidé).
 _RC_RACY_NS=2_500_000_000
 _RC_MEMO_TTL=5.0   # secondes (horloge monotone) de vie d'une entrée du mémo
-_RC_MEMO={}   # chemin absolu -> {'key':…, 'at': instant, 'P': analyseur (jamais rendu), 'nicks': str|None, 'sec': {nick: prototype}} ; LRU, borné
+_RC_MEMO={}   # chemin absolu -> {'key':…, 'at': instant, 'P': analyseur (jamais rendu), 'nicks': str|None, 'sec': {nick: prototype}, 'named': tuple (absente tant que _rc_named_of n'a pas servi ; story 97)} ; LRU, borné
 _RC_MEMO_MAX=32
 _RC_MEMO_GUARD=threading.RLock()   # le mémo et _RC_PATH_LOCKS seulement, jamais d'E/S
 _RC_PATH_LOCKS={}   # chemin absolu -> verrou de la lecture de CE rc
@@ -5743,6 +5781,14 @@ def _rc_nicks_of(m):
             if nick!="DEFAULT" and not nick.startswith('_') and 'ALL' not in config[nick].keys():
                 preret.append(nick)
         r=m['nicks']=','.join(preret)
+    return r
+
+def _rc_named_of(m):
+    """1.0.227 (story 97) : les noms de sections du rc qui sont des nicks par leur nom — ni DEFAULT, ni section `_…` ; une section à clé
+    `ALL` y reste (écartée de `-n ALL`, mais nick connu). Tuple immuable gardé dans l'entrée."""
+    r=m.get('named')
+    if r is None:
+        r=m['named']=tuple(n for n in m['P'].keys() if n!="DEFAULT" and not n.startswith('_'))
     return r
 
 _PLAIN_WARNED=set()
@@ -9041,11 +9087,22 @@ class BorgRunner:
         _rc_forget(self.cfgfile)   # 104b : rc absent -> son analyse (passphrases) ne reste pas en mémoire
         return None
 
-    def cfgreadnicks(self,debug=0):
+    def cfgreadnicks(self,debug=0,named=False,as_list=False):
+        """Nicks du rc, séparés par des virgules (None : rc absent) — ceux que `-n ALL` développe : ni DEFAULT, ni section `_…`, ni
+        section portant une clé `ALL` (écartée de ALL, 0.32). 1.0.227 (story 97) `named=True` : aussi les sections à clé `ALL`, qui
+        restent des nicks par leur nom (le contrôle du nick inconnu de la CLI : un nick connu n'est jamais refusé). `as_list=True` (revue 1) :
+        la LISTE des noms, sans join : un nom de section à virgule (`[web,old]`) n'en fait pas deux."""
         st,now=_rcm_stat(self.cfgfile)
         if st is not None:
             _warn_rc_perms(self.cfgfile)
-            return _rc_nicks_of(_rc_memo(self.cfgfile,st,now))   # 1.0.224 (story 104b) : même analyse gardée que cfgread
+            m=_rc_memo(self.cfgfile,st,now)   # 1.0.224 (story 104b) : même analyse gardée que cfgread
+            if named or as_list:
+                if named:
+                    l=list(_rc_named_of(m))
+                else:
+                    l=[n for n in _rc_named_of(m) if 'ALL' not in m['P'][n].keys()]
+                return l if as_list else ','.join(l)
+            return _rc_nicks_of(m)
         _rc_forget(self.cfgfile)
         return None
 
@@ -16807,6 +16864,172 @@ def codec_selftest(pattern=None,list_only=False):
             if not (all(res.values()) and same and nocache): print(f"  {[a for a,v in res.items() if not v]} rc identique {same} sans cache {nocache} {e[-200:]!r}")
             return all(res.values()) and same and nocache
         check("aide : erreurs d'arguments avant toute écriture (Login : rc identique ; cache jamais créé) ; DelBkp -b lastweek accepté",_hl_before_writes)
+        def _hl_unknown_nick():
+            """Revue 3 (row 31, G3-8) : BORGHELPERC_NO_NICK_LIST retirée de l'environnement pendant le contrôle (une valeur héritée du lanceur du
+            selftest masquerait « (nicks : …) » et ferait échouer les attentes) ; les cas qui la posent le font eux-mêmes (mock.patch.dict)."""
+            with mock.patch.dict(os.environ):
+                os.environ.pop('BORGHELPERC_NO_NICK_LIST',None)
+                return _hl_unknown_nick_body()
+        def _hl_unknown_nick_body():
+            """1.0.227 (story 97, Q97-1/Q97-2/Q97-3) : nick inconnu du rc = UNE règle pour les 32 commandes de _CLI_OPTAB qui acceptent
+            -n (Login, qui crée le nick, et CacheClean, qui nettoie un nick retiré du rc, exceptés — _NICK_UNKNOWN_OK ; BorgCleanup n'a
+            pas -n), contrôlée par _cli_main avant BorgHelper() : une ligne `[ERREUR] <nick> : nick inconnu du rc (nicks : hlA, hlB)` par
+            nick inconnu (dans l'ordre, sans doublon) sur stderr, stdout vide, code 2, rien écrit (rc identique à l'octet, dossier de
+            cache et destination de Restore jamais créés) ; liste avec un nick inconnu (dans les deux ordres) : refus entier ; sans -n :
+            le nom de la machine (Stats et Storage : tous les nicks, jamais refusés) ; -j : stdout vide ; ALL jamais refusé ; DEFAULT
+            et section `_…` : inconnus ; rc sans nick : « aucun » ; rc absent : pas de refus (comme avant) ; Storage et BkpReconcile
+            nettoient « a, b » (comme eux) ; erreur d'arguments avant le nick ; contrôle placé entre _rc_check et BorgHelper()."""
+            import inspect
+            rc6=os.path.join(tmp,'hl-rc6'); ca6=os.path.join(tmp,'hl-cache6'); rst6=os.path.join(tmp,'hl-rst6')
+            nob=os.path.join(tmp,'hl-pas-de-borg')   # revue 97 (row 7) : BORG_EXE inexistant — une fuite du contrôle n'atteindrait jamais le vrai borg
+            with open(rc6,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={ca6}\nBORG_EXE={nob}\n\n[hlA]\nBORG_REPO={os.path.join(tmp,'hl-repo')}\n\n[hlB]\nBORG_REPO={os.path.join(tmp,'hl-repo-b')}\n\n"
+                        "[_w]\nx=1\n\n[hlC]\nBORG_REPO=/x\nALL=no\n")
+            os.chmod(rc6,0o600)
+            rc7=os.path.join(tmp,'hl-rc7')
+            with open(rc7,'w') as f: f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(tmp,'hl-cache7')}\nBORG_EXE={nob}\n")
+            os.chmod(rc7,0o600)
+            host=socket.gethostname()
+            L=lambda n,k='hlA, hlB, hlC': f"[ERREUR] {n} : nick inconnu du rc (nicks : {k})  [borgHelper v{Version}]"
+            CM=(('Stats',[]),('Mount',[]),('UMount',[]),('LstBkp',[]),('LstBkpFls',[]),('Restore',['-f','x','-w',rst6]),('DiffBkp',[]),
+                ('DelBkp',['-b','x']),('Bkp',[]),('Prune',[]),('Report',[]),('Init',[]),('Key',[]),('Index',[]),('Search',['-f','x']),
+                ('FileHist',['-f','x']),('CacheInfo',[]),('DuIdx',[]),('IdxTop',[]),('DiffTop',[]),('IdxPurge',[]),('TreeHist',[]),
+                ('TreeFind',[]),('DbEncrypt',[]),('DbDecrypt',[]),('DbRekey',[]),('DbStatus',[]),('RepoHistory',[]),('ArchiveHistory',[]),
+                ('Status',[]),('BkpReconcile',[]),('Storage',[]))
+            res={}
+            res['32 commandes avec -n, hors Login et CacheClean']=sorted(c.lower() for c,_a in CM)==sorted(
+                k for k in _CLI_OPTAB if 'n' in _CLI_OPTAB[k] and k not in ('login','cacheclean')) and len(CM)==32
+            before=open(rc6,'rb').read(); tree=sorted(os.listdir(tmp))
+            def refused(args,want,what):
+                c,o,e=_hl_cli('-c',*args,rc=rc6)
+                res[what]=c==2 and o=='' and e.splitlines()==want
+                if not res[what]: print(f"  {what} : code {c} stdout {o[-100:]!r} stderr {e[-300:]!r}")
+            for c_,a_ in CM:
+                refused([c_,'-n','hlZ']+a_,[L('hlZ')],f"{c_} -n hlZ")
+                refused([c_,'-n','hlA,hlZ']+a_,[L('hlZ')],f"{c_} -n hlA,hlZ")
+                refused([c_,'-n','hlZ,hlA']+a_,[L('hlZ')],f"{c_} -n hlZ,hlA")
+                refused([c_,'-n','hlZ,hlY,hlZ']+a_,[L('hlZ'),L('hlY')],f"{c_} -n hlZ,hlY,hlZ")
+                if c_ not in ('Stats','Storage'): refused([c_]+a_,[L(host)],f"{c_} sans -n : nom de la machine")
+            for c_ in ('Status','Storage','Report','LstBkpFls','DiffBkp'): refused([c_,'-n','hlZ','-j'],[L('hlZ')],f"{c_} -j")
+            refused(['Status','-n','DEFAULT'],[L('DEFAULT')],"DEFAULT inconnu"); refused(['Status','-n','_w'],[L('_w')],"section _w inconnue")
+            refused(['Status','-n',''],[L("''")],"nick vide")
+            res['nick à clé ALL (écarté de -n ALL) : connu par son nom, cité dans la liste']=BorgRunner(cfgfile=rc6).cfgreadnicks()=='hlA,hlB' and BorgRunner(cfgfile=rc6).cfgreadnicks(named=True)=='hlA,hlB,hlC'
+            res['rien écrit : rc identique, cache et destination jamais créés, dossier du selftest inchangé']=(
+                open(rc6,'rb').read()==before and not os.path.exists(ca6) and not os.path.exists(rst6) and sorted(os.listdir(tmp))==tree)
+            # arguments avant le nick
+            for args,msg in ((['Search','-n','hlZ'],'-f <motif> obligatoire'),(['IdxTop','-n','hlZ,hlA','-j'],'-j : un seul nick à la fois')):
+                c,o,e=_hl_cli('-c',*args,rc=rc6); res[f"arguments avant le nick : {args}"]=c==2 and msg in e and 'nick inconnu' not in e
+            # contrôle direct (aucune commande lancée) : ce qui n'est jamais refusé, listes nettoyées, rc sans nick ou absent
+            # portage (story 97) : _unknown_nick_lines rend les lignes SANS le pied « [borgHelper vX] » (ajouté par printer) — L() le porte : U l'ajoute
+            U=lambda cmd,n,opts=None,rc=rc6: [f"{x}  [borgHelper v{Version}]" for x in _unknown_nick_lines(cmd.lower(),{'-n':n} if opts is None else opts,n,rc)]
+            res['ALL, Login, CacheClean : jamais refusés']=all(U(c_,'ALL')==[] for c_,_a in CM) and U('Login','hlZ')==[] and U('CacheClean','hlZ')==[] \
+                and U('CacheClean','hlZ,hlY')==[]
+            res['nick connu ou liste de connus : jamais refusé']=all(U(c_,n)==[] for c_,_a in CM for n in ('hlA','hlB','hlA,hlB','hlB,hlA','hlC','hlA,hlC'))   # hlC : clé ALL, écartée de ALL mais nick par son nom
+            res['Stats et Storage sans -n : tous les nicks, jamais refusés']=(U('Stats','x',{})==[] and U('Storage','x',{})==[]
+                and U('Stats','x')==[L('x')] and U('Storage','x')==[L('x')])
+            res['Storage, BkpReconcile : « a, b » et éléments vides nettoyés (comme eux) ; Report : refusé']=(
+                all(U(c_,n)==[] for c_ in ('Storage','BkpReconcile') for n in ('hlA, hlB',' hlA ,hlB','hlA,','hlA,,hlB'))
+                and U('Storage','hlA, hlZ')==[L('hlZ')] and U('BkpReconcile',' hlZ ')==[L('hlZ')]
+                and U('Report','hlA, hlB')==[L("' hlB'")] and U('Status','hlA,')==[L("''")])
+            res['rc sans nick : « aucun » ; rc absent : jamais refusé (comme avant)']=(
+                U('Status','hlZ',rc=rc7)==[L('hlZ','aucun')] and U('Status','hlZ',rc=os.path.join(tmp,'hl-absent-rc'))==[]
+                and U('Bkp','hlZ',rc=os.path.join(tmp,'hl-absent-rc'))==[])
+            # revue 97 (row 5) : ALL dans une liste = erreur d'arguments (code 2), jamais « nick inconnu » ; nom à espace de bord ou à saut de
+            # ligne affiché en repr (jamais une fausse ligne) ; section à virgule : un seul nom (row 4)
+            for n_ in ('hlA,ALL','ALL,hlA','hlZ,ALL',' ALL ,hlA','ALL,',',ALL'):
+                c,o,e=_hl_cli('-c','Status','-n',n_,rc=rc6)
+                res[f"ALL dans une liste {n_!r} : erreur d'arguments"]=c==2 and "ALL ne se combine avec aucun autre élément" in e and 'nick inconnu' not in e and 'détail : borgHelper -H Status' in e
+            refused(['Status','-n','hlA '],[L("'hlA '")],"espace de bord en repr"); refused(['Status','-n','x\n[OK] Bkp terminé'],[L(repr('x\n[OK] Bkp terminé'))],"saut de ligne en repr")
+            res['affichage : repr si vide, blanc, espace de bord ou non imprimable ; sinon tel quel']=(
+                [_nick_shown(x) for x in ('hlA','','  ',' hlA','hlA ','a\nb','a\tb','é-ü','a,b')]==['hlA',"''","'  '","' hlA'","'hlA '","'a\\nb'","'a\\tb'",'é-ü',"'a,b'"])
+            rc10=os.path.join(tmp,'hl-rc10')
+            with open(rc10,'w') as f: f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(tmp,'hl-cache10')}\nBORG_EXE={nob}\n\n[web,old]\nBORG_REPO=/x\n\n[hlA]\nBORG_REPO=/y\n")
+            os.chmod(rc10,0o600)
+            res['section à virgule [web,old] : un seul nom connu ; web et old inconnus']=(
+                U('Status','web,old',rc=rc10)==[L('web',"'web,old', hlA"),L('old',"'web,old', hlA")] and U('Status','hlA',rc=rc10)==[])
+            # revue 2 (row 18) : BORGHELPERC_NO_NICK_LIST=1 (posé par borgHelperWWW sur chaque enfant) : la même ligne SANS « (nicks : …) » ; autre valeur : liste
+            for v_,want_ in (('1',[f"[ERREUR] hlZ : nick inconnu du rc  [borgHelper v{Version}]"]),('0',[L('hlZ')]),('',[L('hlZ')])):
+                with mock.patch.dict(os.environ,{'BORGHELPERC_NO_NICK_LIST':v_}):
+                    c,o,e=_hl_cli('-c','Status','-n','hlZ,hlA',rc=rc6)
+                res[f"BORGHELPERC_NO_NICK_LIST={v_!r} : ligne {'sans' if v_=='1' else 'avec'} liste"]=c==2 and o=='' and e.splitlines()==want_
+            with mock.patch.dict(os.environ,{'BORGHELPERC_NO_NICK_LIST':'1'}):
+                c,o,e=_hl_cli('-c','Status','-n','hlZ,hlY',rc=rc6)
+            res["BORGHELPERC_NO_NICK_LIST=1 : deux inconnus, deux lignes sans liste ; aucun nom du rc nommé"]=(c==2 and e.splitlines()==[f"[ERREUR] hlZ : nick inconnu du rc  [borgHelper v{Version}]",
+                f"[ERREUR] hlY : nick inconnu du rc  [borgHelper v{Version}]"] and not any(x in e for x in ('hlA','hlB','hlC')))
+            # revue 97 (row 6) : exemptions prouvées par la CLI réelle (rc séparé, cache propre, BORG_EXE inexistant), pas par la fonction seule
+            rc8=os.path.join(tmp,'hl-rc8'); rc9=os.path.join(tmp,'hl-rc9')
+            for r_ in (rc8,rc9):
+                with open(r_,'w') as f:
+                    f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(tmp,'hl-cache8')}\nBORG_EXE={nob}\n\n[hlA]\nBORG_REPO={os.path.join(tmp,'hl-repo')}\n\n"
+                            f"[hlB]\nBORG_REPO={os.path.join(tmp,'hl-repo-b')}\n")
+                os.chmod(r_,0o600)
+            ok_c=('aucun sys.exit',0)
+            c,o,e=_hl_cli('-c','Stats',rc=rc8)
+            res['CLI Stats sans -n : tous les nicks, jamais refusé']=c in ok_c and 'hlA: pas de MOUNTPOINT' in o and 'hlB: pas de MOUNTPOINT' in o and 'nick inconnu' not in o+e
+            c,o,e=_hl_cli('-c','Storage','-j',rc=rc8)
+            res['CLI Storage -j sans -n : tous les nicks, jamais refusé']=c!=2 and '"hlA"' in o and '"hlB"' in o and 'nick inconnu du rc (nicks' not in o+e
+            c,o,e=_hl_cli('-c','CacheInfo','-n','ALL',rc=rc8)
+            res['CLI CacheInfo -n ALL : jamais refusé']=c in ok_c and 'Cache vide' in o and 'nick inconnu' not in o+e
+            c,o,e=_hl_cli('-c','CacheClean','-n','hlZ',rc=rc8)
+            res['CLI CacheClean -n inconnu : exempté (nick absent de la conf)']=c in ok_c and 'nick absent de la conf' in o and 'nick inconnu' not in o+e
+            c,o,e=_hl_cli('-c','Login','-n','hlN','-p','x','-r','/x',rc=rc9)
+            with open(rc9) as f: rc9t=f.read()
+            res['CLI Login -n nouveau nick : exempté, section créée']=c in ok_c and 'nick inconnu' not in o+e and '[hlN]' in rc9t
+            # revue 3 (row 23, E3-3) : Storage/BkpReconcile, -n réduit à rien ('', ',', ' ') : refusé (avant : « Aucun dépôt. » code 0, BkpReconcile -n '' = tous les nicks)
+            for c_ in ('Storage','BkpReconcile'):
+                for n_ in ('',',',' '):
+                    refused([c_,'-n',n_],[L(repr(n_))],f"{c_} -n {n_!r} : refusé")
+            # revue 3 (row 31, G3-2) : BorgCleanup n'a pas -n — jamais refusé, même si le nom de la machine (défaut) est absent du rc (fonction seule :
+            # BorgCleanup réel supprime, jamais lancé ici)
+            res['BorgCleanup (sans -n) : jamais refusé']=U('BorgCleanup',host,{})==[] and U('BorgCleanup','hlZ',{'-n':'hlZ'})==[]
+            # revue 3 (row 31, G3-13) : liste de cfgreadnicks(as_list=True) sans named = noms que -n ALL développe (section à clé ALL écartée, comme la chaîne)
+            res['as_list sans named : sans la section à clé ALL (comme -n ALL)']=BorgRunner(cfgfile=rc6).cfgreadnicks(as_list=True)==['hlA','hlB']
+            # revue 3 (row 31, G3-12) : mémo du rc GARDÉ (fenêtre « racy » à 0, durée de vie infinie) — `named` rangé dans l'entrée, servi sans nouvelle
+            # analyse, jamais confondu avec la chaîne `nicks` ; rc réécrit (nouvelle clé) : relu
+            rc11=os.path.join(tmp,'hl-rc11')
+            with open(rc11,'w') as f: f.write(f"[DEFAULT]\nBORG_EXE={nob}\n\n[hlA]\nBORG_REPO=/a\n\n[hlC]\nBORG_REPO=/c\nALL=no\n\n[_w]\nx=1\n")
+            os.chmod(rc11,0o600)
+            saved_m=(_RC_RACY_NS,_RC_MEMO_TTL); globals()['_RC_RACY_NS']=0; globals()['_RC_MEMO_TTL']=10**9; _RC_MEMO.clear(); _RC_PURGE[0]=0.0
+            try:
+                b11=BorgRunner(cfgfile=rc11); s1=b11.cfgreadnicks(); p0=_RC_STATS['parses']
+                got=(b11.cfgreadnicks(named=True,as_list=True),b11.cfgreadnicks(as_list=True),b11.cfgreadnicks(),b11.cfgreadnicks(named=True),b11.cfgreadnicks(named=True,as_list=True))
+                ent=_RC_MEMO.get(os.path.abspath(rc11)) or {}
+                res['mémo du rc gardé : named rangé dans l\'entrée, servi sans analyse, types gardés']=(s1=='hlA' and got==(['hlA','hlC'],['hlA'],'hlA','hlA,hlC',['hlA','hlC'])
+                    and _RC_STATS['parses']==p0 and ent.get('named')==('hlA','hlC') and ent.get('nicks')=='hlA')
+                with open(rc11,'a') as f: f.write("\n[hlD]\nBORG_REPO=/d\n")
+                res['mémo du rc : rc réécrit, named relu']=(b11.cfgreadnicks(named=True,as_list=True)==['hlA','hlC','hlD'] and b11.cfgreadnicks()=='hlA,hlD'
+                    and _RC_STATS['parses']==p0+1)
+            except Exception as x_:   # un mémo faux peut lever (nom de section inexistant) : clé en échec, jamais une exception du contrôle
+                print(f"  mémo du rc : {type(x_).__name__}: {x_}"); res['mémo du rc : aucune exception']=False
+            finally:
+                globals()['_RC_RACY_NS'],globals()['_RC_MEMO_TTL']=saved_m; _RC_MEMO.clear(); _RC_PURGE[0]=0.0
+            # revue 3 (row 31, G3-3) : rc en 0644 (avertissement de droits) — nick connu : sortie IDENTIQUE (stdout, stderr, code) à la même commande sans
+            # le contrôle de la story (_unknown_nick_lines doublé) ; une seule ligne [WARN], en tête ; nick inconnu : [WARN] puis la ligne [ERREUR]
+            rc12=os.path.join(tmp,'hl-rc12')
+            with open(rc12,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(tmp,'hl-cache12')}\nBORG_EXE={nob}\n\n[hlA]\nBORG_REPO={os.path.join(tmp,'hl-repo')}\n")
+            os.chmod(rc12,0o644)
+            def cli644(*a,double=False):
+                saved_w=_RC_PERM_WARNED; globals()['_RC_PERM_WARNED']=False
+                try:
+                    with contextlib.ExitStack() as st_:
+                        if double: st_.enter_context(mock.patch.object(sys.modules[__name__],'_unknown_nick_lines',lambda *x: []))
+                        return _hl_cli(*a,rc=rc12)
+                finally: globals()['_RC_PERM_WARNED']=saved_w
+            for args in (('-c','CacheInfo','-n','hlA'),('-c','Status','-n','hlA'),('-c','DbStatus','-n','hlA')):
+                got=cli644(*args); ref=cli644(*args,double=True); w_=[l for l in got[2].splitlines() if l.startswith('[WARN] ') and 'accessible au groupe' in l]
+                res[f"rc 0644, nick connu, {args[1]} : sortie identique sans le contrôle, [WARN] de droits seul et en tête"]=(got==ref and len(w_)==1
+                    and got[2].splitlines()[0]==w_[0])
+            c,o,e=cli644('-c','Status','-n','hlZ'); ls=e.splitlines()
+            res['rc 0644, nick inconnu : [WARN] de droits puis la ligne [ERREUR], code 2']=(c==2 and o=='' and len(ls)==2 and ls[0].startswith('[WARN] ')
+                and 'accessible au groupe' in ls[0] and ls[1]==L('hlZ','hlA'))
+            src=inspect.getsource(_cli_main); a_=src.find('_unknown_nick_lines('); b_=src.find('BorgHelper(cfgfile=cfgfile_arg'); r_=src.find('_rc_unreadable_exit(')
+            res['contrôle placé après _rc_check et avant BorgHelper() (structure)']=0<=r_<a_<b_
+            bad={k:False for k,v in res.items() if not v}   # revue 97 (row 8) : UN dict {clé: False}, clés de synthèse comprises, sans troncature
+            if bad: print(f"  {bad}")
+            return not bad
+        check("nick inconnu du rc (story 97) : 32 commandes avec -n -> [ERREUR] « nick inconnu du rc (nicks : …) », code 2, stdout vide, rien écrit ; "
+              "liste avec un inconnu : refus entier ; sans -n : nom de la machine ; ALL, Login, CacheClean, Stats et Storage sans -n : jamais refusés",_hl_unknown_nick)
         def _hl_delbkp_empty():
             """Revue 2-3 (mesuré : `borg delete ::` -> « completely DELETE the following repository », sur 1.0.205 avec -b '' et sur
             1.0.206 avec -b '{user:.0}' ou '{now:%n}', marqueurs remplacés par borg) : -b vide, blanc, non chaîne ou avec un
@@ -17878,25 +18101,32 @@ def codec_selftest(pattern=None,list_only=False):
             if not _st_seeded(): return False
             hk=bh_st.db.get_history_db('sK')
             with open(hk,'wb') as f: f.write(b'pas une base SQLite'*300)
-            c,o,e=_st_cli('-n','sX,sK,inconnu,sC,sU,DEFAULT,sQ,sR,sP,sV,sW,sI,sM','-j'); d=json.loads(o) if o.strip().startswith('{') else {}
+            c,o,e=_st_cli('-n','sX,sK,sC,sU,sQ,sR,sP,sV,sW,sI,sM','-j'); d=json.loads(o) if o.strip().startswith('{') else {}
+            # 1.0.227 (story 97) : « inconnu » et DEFAULT ne passent plus la CLI (refus entier avant Storage, code 2 : voir
+            # _hl_unknown_nick) — leur erreur par nick reste celle de la bibliothèque (_storage_collect, nick hors cfgreadnicks)
+            lib_err=bh_st._storage_collect('inconnu,DEFAULT')[0]['errors']
             ct,ot,et=_st_cli('-n','sQ,sR,sP,sV,sW,sI,sM')   # rows 41, 53, 54, 60 : secrets ni en -j ni en texte
             ers=d.get('errors',{}); S={s['storage']:s for s in d.get('storages',[])}
             kept=[r['nicks'] for r in (S.get('backup@nas') or {}).get('repos',[])]
-            ok=(c==1 and set(ers)=={'sX','sK','inconnu','sU','DEFAULT','sQ','sR','sP','sV','sW','sI','sM'} and ers['sX']=='BORG_REPO absent du rc'
-                and ers['sM']=='forme de BORG_REPO non reconnue (borg 2 ?) : …'
-                and ers['sV']=='forme de BORG_REPO non reconnue (borg 2 ?) : ssh://…' and ers['sW']=='forme de BORG_REPO non reconnue (borg 2 ?) : rclone:…'
-                and ers['sI']=='InterpolationSyntaxError (clé BORG_REPO)'
-                and ers['sR']=='forme de BORG_REPO non reconnue (borg 2 ?) : s3:…' and ers['sP']=='forme de BORG_REPO non reconnue (borg 2 ?) : ssh://…'
-                and ct==1 and not any(x in o+e+ot+et for x in ('secret','SECRETXYZ','KEYID','MOTDEPASSE','CLESECRETE','MOTPASSE3','MOTPASSE4'))
-                and ers['inconnu']==ers['DEFAULT']=='nick inconnu du rc' and ers['sQ']=='forme de BORG_REPO non reconnue (borg 2 ?) : sftp://…'
-                and ers['sK'].startswith(f"SQLite error ({hk}): ") and ers['sU'].startswith("mesures d'avant 1.0.139 pas encore migrées")
-                and kept==[['sC'],['sK'],['sU']] and S['backup@nas']['size']==1300 and 'secret' not in o)
+            RE="forme de BORG_REPO non reconnue (borg 2 ?) : "
             c2,o2,e2=_st_cli('-n','sX,sC'); L=e2.splitlines()
-            ok2=c2==1 and L[-1]==f"[ERREUR] sX : BORG_REPO absent du rc  [borgHelper v{Version}]" and L[0].startswith('backup@nas — 1 dépôt')
-            if not (ok and ok2): print(f"  {c} {ers} {kept} | {c2} {L}")
-            return ok and ok2
-        check("Storage : erreurs par nick (BORG_REPO absent ou borg 2 — schéma seul cité —, inconnu du rc, DEFAULT, history.db "
-              "corrompue : nick placé sans mesure ; diff.db d'avant 1.0.139 non migrée : dite), jamais bloquantes, code 1, texte et -j",_st_errors)
+            # revue 97 (row 8) : échecs affichés en UN dict {clé: valeur vue}, clés de synthèse comprises, sans troncature
+            res={'code 1':c==1,'nicks en erreur':set(ers)=={'sX','sK','sU','sQ','sR','sP','sV','sW','sI','sM'},
+                 'sX':ers.get('sX')=='BORG_REPO absent du rc','sM':ers.get('sM')==RE+'…','sV':ers.get('sV')==RE+'ssh://…',
+                 'sW':ers.get('sW')==RE+'rclone:…','sI':ers.get('sI')=='InterpolationSyntaxError (clé BORG_REPO)',
+                 'sR':ers.get('sR')==RE+'s3:…','sP':ers.get('sP')==RE+'ssh://…','sQ':ers.get('sQ')==RE+'sftp://…',
+                 'texte sans secret, code 1':ct==1 and not any(x in o+e+ot+et for x in ('secret','SECRETXYZ','KEYID','MOTDEPASSE','CLESECRETE','MOTPASSE3','MOTPASSE4')),
+                 'bibliothèque : inconnu et DEFAULT':lib_err=={'inconnu':'nick inconnu du rc','DEFAULT':'nick inconnu du rc'},
+                 'sK':str(ers.get('sK')).startswith(f"SQLite error ({hk}): "),'sU':str(ers.get('sU')).startswith("mesures d'avant 1.0.139 pas encore migrées"),
+                 'dépôts gardés, taille':kept==[['sC'],['sK'],['sU']] and S['backup@nas']['size']==1300 and 'secret' not in o,
+                 'sX,sC : code 1, ligne [ERREUR], 1re ligne du stockage':c2==1 and L[-1:]==[f"[ERREUR] sX : BORG_REPO absent du rc  [borgHelper v{Version}]"]
+                     and L[:1] and L[0].startswith('backup@nas — 1 dépôt')}
+            bad={k:False for k,v in res.items() if not v}
+            if bad: print(f"  {bad}"); print(f"  valeurs : code {c} {ers} {kept} lib {lib_err} | {c2} {L}")   # revue 2 (row 19) : le dict seul sur sa ligne (vise)
+            return not bad
+        check("Storage : erreurs par nick (BORG_REPO absent ou borg 2 — schéma seul cité —, history.db corrompue : nick placé sans "
+              "mesure ; diff.db d'avant 1.0.139 non migrée : dite), jamais bloquantes, code 1, texte et -j ; inconnu du rc et DEFAULT : "
+              "erreur par nick de la bibliothèque (la CLI les refuse avant, story 97)",_st_errors)
         def _st_shared_lock():
             """Rows 16, 34 : history.db (puis diff.db) partagée (DB_NAME) verrouillée : une seule attente pour l'appel, la MÊME erreur
             dite pour chaque nick (G5)."""
@@ -31877,8 +32107,12 @@ print(json.dumps(dict(pw=pw)))
                     and br_mj[0]==1 and br_mj[1]==[JU,J2] and br_mj[2].splitlines()==[U1] and br_mrj[0]==1 and br_mrj[1]==[J2,JU]
                     and br_mrj[2].splitlines()==[U1] and all([c[0] for c in x[3]]==['rk2'] for x in (br_m,br_mr,br_mj,br_mrj)),
                     br_m[:3],br_mr[:3],br_mj[:3],br_mrj[:3],[[c[0] for c in x[3]] for x in (br_m,br_mr,br_mj,br_mrj)])
-                res['BkpReconcile (1.0.190) : CLI sans -n, nom de la machine absent du rc -> UNE ligne, stdout vide, code 1']=(cn.returncode==1
-                    and cn.stdout=='' and cn.stderr.splitlines()==[f"{socket.gethostname()} : nick inconnu du rc"],cn.returncode,cn.stdout[-200:],cn.stderr[-300:])
+                # 1.0.227 (story 97, Q97-1/Q97-2) : la CLI refuse le nick inconnu avant BkpReconcile (une règle pour toutes les commandes,
+                # _unknown_nick_lines) — [ERREUR] avec la liste des nicks du rc, code 2 ; la ligne « <nick> : nick inconnu du rc » (1.0.190)
+                # reste celle de la bibliothèque (contrôles ci-dessus)
+                _kn=', '.join(nk)   # revue 97 (row 9) : tuple du décor (ordre du rc, aucune section à clé ALL), jamais calculé par le code testé
+                res['BkpReconcile (story 97) : CLI sans -n, nom de la machine absent du rc -> refus avant la commande : UNE ligne [ERREUR] avec les nicks du rc, stdout vide, code 2']=(cn.returncode==2
+                    and cn.stdout=='' and cn.stderr.splitlines()==[f"[ERREUR] {socket.gethostname()} : nick inconnu du rc (nicks : {_kn})  [borgHelper v{Version}]"],cn.returncode,cn.stdout[-200:],cn.stderr[-300:])
                 res['BkpReconcile (1.0.190) : nick connu non vérifié sans run, texte -> « vérification impossible » inchangé, [WARN] dit, code 1']=(br_bt[0]==1
                     and 'rk7 : vérification impossible' in br_bt[2].splitlines()
                     and '[WARN] rk7 : base illisible (disk I/O error (contrôle))' in br_bt[2],br_bt[:3])
@@ -36531,14 +36765,20 @@ print(json.dumps(dict(pw=pw)))
             with open(ctx['rc']) as f: rc0=f.read()
             try:
                 with open(ctx['rc'],'a') as f: f.write(rc0[rc0.index('[ixf]')+5:].split('\n[')[0].replace(f"BORG_EXE={ctx['w']}","BORG_EXE=/bin/false").join(('[ixbad]','\n')))
-                multi=[run('-n',n).returncode for n in ('ixbad,ixf','ixf,ixbad')]+[run('-n','ixbad','-S').returncode]
+                multi_r=[run('-n',n) for n in ('ixbad,ixf','ixf,ixbad')]+[run('-n','ixbad','-S')]
+                multi=[r.returncode for r in multi_r]
             finally:
                 with open(ctx['rc'],'w') as f: f.write(rc0)
-            ok=(r_err.returncode==1 and 'inconnue' in r_err.stdout+r_err.stderr and r_ok.returncode==0
-                and r_busy.returncode==0 and 'déjà' in r_busy.stdout+r_busy.stderr and multi==[2,2,2])
-            if not ok: print(f"  codes Index : erreur {r_err.returncode}, ok {r_ok.returncode}, occupé {r_busy.returncode}, "
-                             f"plusieurs nicks / -S {multi} {(r_err.stdout+r_err.stderr)[-200:]!r}")
-            return ok
+            # revue 97 (rows 8 et 10) : le code 2 est aussi celui du refus « nick inconnu » (story 97) — jamais pris pour le pire code
+            # d'un nick en erreur : le refus n'est pas dans stderr ; échecs affichés en UN dict {clé: valeur vue}
+            res={'erreur (-b inconnue) : code 1 et « inconnue »':r_err.returncode==1 and 'inconnue' in r_err.stdout+r_err.stderr,
+                 'ok : code 0':r_ok.returncode==0,'occupé : code 0 et « déjà »':r_busy.returncode==0 and 'déjà' in r_busy.stdout+r_busy.stderr,
+                 'plusieurs nicks et -S : [2,2,2]':multi==[2,2,2],
+                 'aucun refus « nick inconnu du rc »':not any('nick inconnu du rc' in r.stdout+r.stderr for r in multi_r)}
+            bad={k:False for k,v in res.items() if not v}
+            if bad: print(f"  {bad}"); print(f"  valeurs : codes Index : erreur {r_err.returncode}, ok {r_ok.returncode}, occupé {r_busy.returncode}, "
+                          f"plusieurs nicks / -S {multi} {(r_err.stdout+r_err.stderr)[-200:]!r} {[(r.stderr)[-150:] for r in multi_r]!r}")
+            return not bad
         def _ix_restore_during_bkp():
             """1.0.145 (story 8 R1/R2, critère d'acceptation) : Index (CLI, diffs ralentis) interrompu par un Bkp (autre
             processus) ; diffs arrêtés sans borg break-lock, un borg with-lock passe aussitôt ; un Restore (ce processus)
@@ -41175,6 +41415,11 @@ def _cli_main():
         _nl=nick if nick!='ALL' else (BorgRunner(cfgfile=cfgfile_arg).cfgreadnicks(debug) or '')
         if len(_nl.split(','))>1:
             _usage_error(cmd,"-j : un seul nick à la fois (pas de liste a,b, ni ALL avec plusieurs nicks configurés)")
+    # 1.0.227 (story 97, Q97-1/Q97-2/Q97-3) : nick de -n (ou nom de la machine) inconnu du rc -> UNE ligne par nick inconnu, code 2, rien fait
+    _unk=_unknown_nick_lines(cmd,options,nick,cfgfile_arg)
+    if _unk:
+        for _l in _unk: printer(_l)
+        sys.exit(2)
 
     bh=BorgHelper(cfgfile=cfgfile_arg,passphrase=passphrase_arg)
 
