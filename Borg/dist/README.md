@@ -29,7 +29,7 @@ transformation textuelle, voir plus bas), précédé d'une couche de compatibili
 Copier le fichier généré **à la place** de `borgHelperWWW`, dans le dossier qui contient déjà `borgHelper`,
 `borgHelper.py`, `borgHelperWWW_ui.html`, `borgHelperWWW_sw.js` et `vendor/chartjs/` :
 
-    cp Borg/dist/borgHelperWWW-1.36.0 /opt/borg/borgHelperWWW
+    cp Borg/dist/borgHelperWWW-1.39.0 /opt/borg/borgHelperWWW
 
 La version autonome n'embarque ni l'UI ni le service worker : les fichiers déposés à côté doivent être ceux de la même
 release. **Avec 1.35.0**, déposer aussi `borgHelperWWW_sw.js` 1.5.0 et `borgHelperWWW_ui.html` 1.28.0 (sinon l'ancien
@@ -45,6 +45,10 @@ inutilisable : `borgHelper` est lancé normalement, sans cache.
 
 **Versions mélangées** : WWW 1.36.0 / UI 1.28.1 fonctionnent avec un `borgHelper` plus ancien (rien de nouveau n'y est importé), mais la « vue épinglée juste »
 (contenu de l'archive, droits de l'archive, message sans snapshot) exige **borgHelper ≥ 1.0.219** ; avec 1.0.218 l'UI afficherait ces textes sur l'ancienne vue fausse.
+
+**Avec 1.39.0** : déposer aussi `borgHelperWWW_sw.js` 1.6.0 et `borgHelperWWW_ui.html` 1.31.1, et **borgHelper ≥ 1.0.228**. Avec un
+`borgHelper` plus ancien, le serveur démarre et sert comme avant, mais l'alerte « Bkp anormalement long » (push et Sentry) reste muette
+(`[watcher]` le dit au journal), et Report pendant un Bkp ou sur un dépôt occupé garde l'ancien comportement de ce `borgHelper`.
 
 Mêmes options CLI, mêmes variables `BORGHELPERWWW_*`, mêmes routes, mêmes codes HTTP, mêmes en-têtes, même journal
 `[req]` que l'original. Les fichiers sont cherchés relativement à l'emplacement du fichier (liens symboliques résolus),
