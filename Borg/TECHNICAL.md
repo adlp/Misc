@@ -525,6 +525,7 @@ erDiagram
         INTEGER compressed_size
         INTEGER deduplicated_size
         INTEGER nfiles
+        TEXT comment "1.0.229 : commentaire de l'archive (borgHelper run <id>), ajout pur"
     }
 
     diff_excluded_stats {
@@ -551,6 +552,26 @@ erDiagram
         INTEGER total_size
         INTEGER total_csize
         TEXT updated_at
+    }
+
+    repo_archive {
+        TEXT repo_key PK "history.db (1.0.229) : _repo_key(repo_id)"
+        TEXT archive PK
+        TEXT archive_time
+        TEXT comment
+        INTEGER original_size "NULL = non mesurée"
+        INTEGER compressed_size
+        INTEGER deduplicated_size
+        INTEGER nfiles
+        TEXT seen_at "première vue (remise à jour si l'archive est remplacée)"
+        TEXT archive_end "{end} du relevé"
+        TEXT measure_failed_at "dernier échec de borg info"
+        TEXT covered_at "trouvée couverte par un GLOB_ARCH du rc (24 h)"
+    }
+
+    repo_scan {
+        TEXT repo_key PK
+        TEXT scanned_at
     }
 
     snapshot_file ||--o{ archive_snapshot : "file_id → id"
@@ -587,6 +608,13 @@ avertissement « base non chiffrée »). `DbStatus` l'affiche `plain (aucun chem
 | `archive_measure` | par `(nick, archive, archive_date)` : taille dédupliquée à la création, C/E ; `borg_version`, `borg_server_version` (1.0.165 : colonnes ajoutées par introspection dans `ensure_history_db`, ajout pur ; un lecteur d'une base pas encore rouverte en écriture lit `NULL`) ; `reconciled` INTEGER (1.0.187, même ajout : 1 = archive d'un Bkp tué rapprochée, ligne SANS mesure — ni taille ni C/E —, `archive_date=''`) | Bkp ; `reconciled` : rapprochement d'un Bkp tué (`_reconcile_killed_bkp`, Index ou début du Bkp suivant) | tant que l'archive existe dans le dépôt (retirée par le rapprochement, après figeage ; jamais pour une archive seulement hors `GLOB_ARCH`, 1.0.146) |
 | `archive_chart` (1.0.140) | par `(nick, archive, archive_date)` : ligne de graphique figée (`_CHART_FIELDS` + `gone`) | rapprochement de la base servie, `DIFF_KEEP` | `STATS_RETENTION_MONTHS`, que l'archive existe ou non |
 | `storage_space` (1.0.209) | place du DÉPÔT du nick à la fin d'un Bkp : `storage_id` (sha256 de l'étiquette fusionnée, 24 car.), `label` (cette étiquette : `user@hôte`, nom `STORAGE`, `local <montage>` — jamais un chemin d'archive), `repo_key` (sha256 du repo_id : chemin résolu, sinon écrit), `repo_wkey` (sha256 du chemin ÉCRIT, `~` non développé : Storage et Report retrouvent la mesure sans résoudre), `source` (`df_local`, `df_ssh`, `declared`, `unknown`), `free`, `size`, `used` (système de fichiers ou `STORAGE_SIZE`, bornés par le quota), `used_repos` (taille des dépôts du stockage), `growth_per_month` (jamais exposée), `quota` (dépôt de cette machine), `reason` (sources écartées, sans chemin), `measured_at` UTC | Bkp (`_storage_measure`) | `STATS_RETENTION_MONTHS` (la plus récente gardée) |
+| `repo_archive` (1.0.229) | relevé du dépôt ENTIER par `(repo_key, archive)` : `archive_time`, `comment`, `covered_at` (trouvée couverte par un GLOB_ARCH du rc, 24 h), `archive_end` (`{end}`), `measure_failed_at` (dernier échec de `borg info` : jamais tentées d'abord, puis l'échec le plus ancien), `original_size`/`compressed_size`/`deduplicated_size`/`nfiles` (NULL = non mesurée ; mesurées seulement pour les archives hors de tout `GLOB_ARCH` du rc sur ce dépôt), `seen_at` (première vue de la ligne, remise à jour quand l'archive est remplacée) | Index (`_repo_survey`) | retirée quand elle quitte un relevé réussi |
+| `repo_scan` (1.0.229) | `repo_key`, `scanned_at` (UTC) du dernier relevé réussi | Index (`_repo_survey`) | — |
+
+Relevé du dépôt (1.0.229, story 123a) : `repo_archive` et `repo_scan` sont des ajouts purs (`CREATE TABLE IF NOT EXISTS` dans `_HISTORY_SCHEMA`, `HISTORY_DB_SCHEMA_VERSION` reste 1), rangés dans la `history.db` de CHAQUE nick indexé
+(pas de base par dépôt) : la page Dépôt (123b) fusionne par `repo_key` et prend le `repo_scan.scanned_at` le plus récent. `repo_key` = `_repo_key(repo_id)` avec `_storage_of(cfg, resolve=realpath)` : un dépôt local non résolu par `Storage` (délai, df bloqué) peut avoir une autre empreinte (rkey = wkey).
+`_repo_survey` (appelé par `index()` via `_index_survey_step`, APRÈS le travail propre du nick et jamais sur un fantôme ; sous `-t` sauté si l'échéance est atteinte, repris à l'appel suivant ; NOIDX compris : ces données sont celles de la page Dépôt, indépendantes de l'index de chemins) : UN `borg list --json --format '{comment}{end}'` sans motif par appel d'`index()` — un `borg list` de plus pour tout nick : la liste initiale d'un nick sans filtre et celle du nettoyage après Prune/DelBkp restent au manifeste seul, comme avant 1.0.229 ; la liste formatée du rapprochement d'un nick filtré (`_repo_archive_names(plan)`, seulement quand une archive a quitté la liste filtrée) est gardée dans `plan['repo_list']` et reprise par le relevé ; si elle échoue, le relevé ne la retente pas ; flags `survey_*` et liste remis à zéro à une pause (relevé relu à la reprise) -> `store_repo_survey` (une transaction : insère, met à jour en gardant les tailles tant que `archive_time` est identique, retire les absentes, pose `repo_scan`) ; `fill_archive_comments` (`archive_stats.comment IS NULL` du nick seulement) ; puis, si `measure` (jamais en Index ciblé/fin de Bkp : retour avant tout périmètre), `repo_unmeasured` -> périmètre (`_repo_survey_scope`) seulement s'il reste des archives candidates : nicks du MÊME rc sur ce dépôt énumérés comme `-n ALL`, motifs `GLOB_ARCH` lus par `_glob_matcher` (marqueurs `{hostname}`… via `_BorgMarks`, puis fnmatch sensible à la casse du motif TEL QUEL : mesuré sur borg 1.2.6, `sh:`/`fm:`/`re:` sont des motifs littéraux, `work/s123/glob_semantics.txt` ; borg 1.4 non mesuré) ; marqueur instable/inconnu, nick sans filtre, frère à `cfgread` None, dépôt du nick indexé à `{…}`, identité d'un autre nick illisible (résolveur chronométré de Storage : montage bloqué, tunnel non résolu) : couvre tout. Archives trouvées couvertes : `covered_at` (24 h : plus candidates ni périmètre recalculé). Tailles reprises de la `history.db` d'un autre nick du rc sur le même dépôt (`repo_sizes_of`) avant tout `borg info ::<_borg_literal(nom)>`, au plus `_REPO_MEASURE_MAX` (20) par appel ; jamais tentées d'abord, puis l'échec le plus ancien, un échec de moins de 24 h n'étant pas retenté (`measure_failed_at`) ; réponse sans `original_size` = échec noté (rien écrit), borg tué non compté, bilan imprimé dans tous les cas. Archive d'un nick d'un AUTRE rc sur le même dépôt : mesurée (accepté) ; deux Index parallèles peuvent mesurer deux fois les mêmes archives (« une fois par rc » vaut pour des Index successifs). Échec du relevé : avertissement, rien retiré (cas vide = tout garder), Index inchangé. Nettoyage après Prune/DelBkp : `drop_repo_archives`.
+`archive_stats.comment` (diff.db, 1.0.229) : colonne ajoutée sous verrou (`_add_columns_locked`, écrivain seulement) ; `store_archive_stats(..., comment=)` ne l'écrase jamais par NULL ; lecteurs : colonne absente tolérée.
 
 Schéma : `storage_space` (1.0.209) est un ajout pur (`CREATE TABLE IF NOT EXISTS`, créée sur une base existante à sa prochaine
 ouverture par `ensure_history_db`) — `HISTORY_DB_SCHEMA_VERSION` reste 1 (comme `archive_chart`) ; lecteurs : table absente =

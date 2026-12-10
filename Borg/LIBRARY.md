@@ -707,6 +707,13 @@ for a in rb['stdout'][0]['archives']:
     )
 ```
 
+`store_archive_stats(..., comment=None)` (1.0.229) : commentaire de l'archive (`a.get('comment')` de `borg info`, `borgHelper run <id>` au Bkp) ;
+`None` = inconnu, un commentaire déjà gardé n'est jamais écrasé par NULL. Autres méthodes de `bh.db` ajoutées en 1.0.229 (relevé du dépôt entier,
+`history.db`) : `store_repo_survey(nick, repo_key, rows)` (rows = `[(nom, date, commentaire)]` d'un `borg list` réussi), `repo_unmeasured(nick, repo_key)`,
+`repo_sizes_of(nick, repo_key)`, `store_repo_archive_sizes(nick, repo_key, archive, stats, archive_time=None)` (vrai si une ligne écrite),
+`drop_repo_archives(nick, repo_key, keep)`, `fill_archive_comments(nick, [(nom, commentaire)])` (lignes à commentaire NULL seulement) ; lecteurs : base
+ou table absente = résultat vide. `Storage -j` (`bh.storage(nick, as_json=True)`) : `repos[].repo_key` (empreinte du dépôt).
+
 ---
 
 ## Accès direct à la base SQLite en ligne de commande
@@ -941,7 +948,7 @@ sys.exit(0)
 
 | Fonction (module `borgHelper`) | Description |
 |---------|-------------|
-| `glob_args(cfg, form='list', archives=False)` | Arguments de filtre d'archives (`--glob-archives`) ; aucun si `GLOB_ARCH` absent (motif `*` avec `archives=True`, pour `borg info`) — seul lecteur de la clé |
+| `glob_args(cfg, form='list', archives=False, warn=True)` | Arguments de filtre d'archives (`--glob-archives`) ; aucun si `GLOB_ARCH` absent (motif `*` avec `archives=True`, pour `borg info`) — seul lecteur de la clé ; `warn=False` (1.0.229) : sans l'avertissement « GLOB_ARCH absent » (lecture du motif d'un autre nick) |
 | `is_external(cfg)` | Vrai si la section déclare `EXTERNAL = true` |
 | `external_ops(cfg, nick='')` | Opérations permises sur un externe (`read` toujours, défaut `read,restore`) |
 | `command_op(cmd)` | Nature d'une commande CLI : `bkp`, `restore`, `prune`, `delete` ou `read` |

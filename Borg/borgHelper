@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.228"
+Version="1.0.229"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -969,7 +969,7 @@ def _storage_aggregate(repos):
         sp=max(sps,key=lambda x:(x.get('free') is not None,x.get('pct') if x.get('pct') is not None else -1,x.get('measured_at') or '')) if sps else None
         out.append({'storage':label,'named':any(r.get('named') for r in rs),'nicks':sorted({n for r in rs for n in r['nicks']}),
                     'repos':[dict({k:r.get(k) for k in ('repo','repo_id','kind','named','nicks','size','measured_at','first_size','first_at',
-                                                        'space')},alert=bool(r.get('alert'))) for r in rs],
+                                                        'space')},alert=bool(r.get('alert')),repo_key=_repo_key(r['repo_id'])) for r in rs],
                     'measured_repos':len(m),'size':size,'first_size':first,'growth':growth,'first_at':fa,'last_at':la,'days':days,
                     'growth_per_month':gpm,
                     # 1.0.209 (story 87b) : dernière mesure de place des dépôts du stockage (quota : propre à un dépôt, jamais ici)
@@ -4661,7 +4661,36 @@ _HISTORY_SCHEMA="""
         measured_at      TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_sspace_nick ON storage_space(nick, measured_at);
+    CREATE TABLE IF NOT EXISTS repo_archive (
+        repo_key          TEXT NOT NULL,
+        archive           TEXT NOT NULL,
+        archive_time      TEXT,
+        comment           TEXT,
+        original_size     INTEGER,
+        compressed_size   INTEGER,
+        deduplicated_size INTEGER,
+        nfiles            INTEGER,
+        seen_at           TEXT NOT NULL DEFAULT (datetime('now')),
+        archive_end       TEXT,
+        measure_failed_at TEXT,
+        covered_at        TEXT,
+        PRIMARY KEY (repo_key, archive)
+    );
+    CREATE TABLE IF NOT EXISTS repo_scan (
+        repo_key   TEXT PRIMARY KEY,
+        scanned_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
 """
+# repo_archive / repo_scan (1.0.229, story 123a — ajout pur, CREATE TABLE IF NOT EXISTS : créées sur une base existante à sa prochaine
+# ouverture par un écrivain, HISTORY_DB_SCHEMA_VERSION inchangée ; un ancien binaire les ignore) : relevé du dépôt ENTIER (borg list sans
+# motif, à chaque Index d'un nick) rangé par dépôt (repo_key = _repo_key(repo_id)), dans la history.db de chaque nick indexé — la page
+# Dépôt (123b) fusionne par repo_key et prend le repo_scan le plus récent. Une ligne par archive vivante du dépôt : nom, date, commentaire ;
+# tailles (original/compressed/dédupliquée, nfiles) mesurées par `borg info ::<nom>` seulement pour les archives hors de tout GLOB_ARCH
+# du rc (celles du nick sont dans diff.db archive_stats), une seule fois (NULL = pas encore mesurée, réessayée à l'Index suivant).
+# seen_at = date de première vue de la ligne (remise à jour si l'archive est remplacée par une autre du même nom) ; archive_end = `{end}` du relevé ;
+# measure_failed_at = dernier échec d'un borg info (jamais tentées d'abord, puis l'échec le plus ancien ; un échec de moins de 24 h n'est pas retenté) ;
+# covered_at = dernière fois que le périmètre a trouvé l'archive couverte par un GLOB_ARCH d'un nick du rc (pas recalculé pendant 24 h).
+# Retirées quand elles quittent un relevé réussi (jamais sur un relevé en échec). Régénérable par le prochain Index.
 # storage_space (1.0.209, story 87b — ajout pur, CREATE TABLE IF NOT EXISTS : créée sur une base existante à sa prochaine ouverture
 # par un écrivain, HISTORY_DB_SCHEMA_VERSION inchangée) : place du DÉPÔT du nick mesurée à la fin de chaque Bkp (_storage_measure,
 # décision 8) — stockage (storage_id = empreinte de l'étiquette fusionnée, label = cette étiquette : « local <montage> » pour un
@@ -4686,17 +4715,20 @@ _CHART_FIELDS=('duration','original_size','compressed_size','deduplicated_size',
 # files_approx (1.0.211, revue 88 row 11) : comptes figés incertains (« ~ », _hl_uncertain) — colonne ajoutée sous verrou
 # (_CHART_ADDED_COLS) à une base d'avant ; ajout pur, HISTORY_DB_SCHEMA_VERSION inchangée
 _CHART_ADDED_COLS={'files_approx':'INTEGER'}
+_REPO_ARCHIVE_ADDED_COLS={'archive_end':'TEXT','measure_failed_at':'TEXT','covered_at':'TEXT'}   # 1.0.229 (revue 2) : ajoutées à un repo_archive d'une version de travail d'avant
+_REPO_MEASURE_MAX=20   # 1.0.229 (story 123a, revue 1) : `borg info` des archives étrangères au plus par appel d'index() (reprise à l'Index suivant)
 
 # ── Dépôts externes (1.0.142, story 5, spine AD-11/AD-12) ────────────────────────────────────────────────────────
 
-def glob_args(cfg,form='list',archives=False):
+def glob_args(cfg,form='list',archives=False,warn=True):
     """Arguments de filtre d'archives d'un nick — SEUL lecteur de GLOB_ARCH (AD-11). GLOB_ARCH absent ou vide : aucun
     argument (toutes les archives du dépôt), sauf archives=True -> motif '*' : `borg info` sans filtre ne décrit que le
-    dépôt, sans la liste 'archives'. form='list' -> ['--glob-archives', motif] ; 'eq' -> ['--glob-archives=motif']."""
+    dépôt, sans la liste 'archives'. form='list' -> ['--glob-archives', motif] ; 'eq' -> ['--glob-archives=motif'].
+    warn=False (1.0.229, story 123a) : sans l'avertissement « GLOB_ARCH absent » — lecture du motif d'un AUTRE nick (relevé du dépôt)."""
     g=(cfg.get('GLOB_ARCH') or '').strip() if cfg is not None else ''
     if not g:
         name=getattr(cfg,'name',None)
-        if name and not is_external(cfg) and name not in _GLOB_WARNED:
+        if warn and name and not is_external(cfg) and name not in _GLOB_WARNED:
             _GLOB_WARNED.add(name)
             printer(f"[WARN] {name}: GLOB_ARCH absent pour un nick interne — toutes les archives du dépôt, y compris celles "
                     "d'autres hôtes (Prune refusé)")
@@ -7085,6 +7117,7 @@ class BorgHelperDB:
                     compressed_size    INTEGER,
                     deduplicated_size  INTEGER,
                     nfiles             INTEGER,
+                    comment            TEXT,
                     PRIMARY KEY (nick, archive)
                 );
                 CREATE INDEX IF NOT EXISTS idx_astats_nick ON archive_stats(nick);
@@ -7109,6 +7142,11 @@ class BorgHelperDB:
             sf_cols=[r[1] for r in conn.execute("PRAGMA table_info(snapshot_file)").fetchall()]
             if not {'type','mode','owner'}<=set(sf_cols):   # paliers 2-4 ; 1.0.201 (story 79) : relus sous verrou
                 self._add_columns_locked(conn,'snapshot_file',(('type','TEXT'),('mode','TEXT'),('owner','TEXT')))
+            # 1.0.229 (story 123a) : archive_stats.comment (commentaire de l'archive : « borgHelper run <id> » au Bkp, sinon lu à
+            # l'Index) — ajout pur, DIFF_DB_SCHEMA_VERSION inchangée ; un ancien binaire l'ignore (INSERT par noms de colonnes) ;
+            # écrivain seulement, sous verrou (_add_columns_locked) ; lecteurs : colonne absente tolérée
+            if create and 'comment' not in {r[1] for r in conn.execute("PRAGMA table_info(archive_stats)")}:
+                self._add_columns_locked(conn,'archive_stats',(('comment','TEXT'),))
             if any(r[2] for r in conn.execute("PRAGMA index_list(snapshot_file)").fetchall()):
                 self._migrate_snapshot_versions(conn)   # palier 11 (1.0.164) : UNIQUE(nick,path) encore là (relu sous verrou)
             # 1.0.211 (story 88, décision 5, revue 88-2 row 18) : colonne snapshot_file.link (nom principal d'une version « h ») et
@@ -7257,6 +7295,20 @@ class BorgHelperDB:
                             cols=[r[1] for r in conn.execute("PRAGMA table_info(storage_space)").fetchall()]
                             for col,typ in _SPACE_ADDED_COLS.items():
                                 if col not in cols: conn.execute(f"ALTER TABLE storage_space ADD COLUMN {col} {typ}")
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction: conn.rollback()
+                        raise
+                # revue 87b (row 80) : repo_archive (1.0.229, revue 2) d'une version de travail d'avant -> colonnes ajoutées sous verrou (un seul les ajoute)
+                if not set(_REPO_ARCHIVE_ADDED_COLS)<={r[1] for r in conn.execute("PRAGMA table_info(repo_archive)")}:
+                    if conn.in_transaction: conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row=conn.execute("SELECT value FROM db_meta WHERE key='schema_version'").fetchone()
+                        if not (row and str(row[0]).isdigit() and int(row[0])>HISTORY_DB_SCHEMA_VERSION):
+                            cols=[r[1] for r in conn.execute("PRAGMA table_info(repo_archive)").fetchall()]
+                            for col,typ in _REPO_ARCHIVE_ADDED_COLS.items():
+                                if col not in cols: conn.execute(f"ALTER TABLE repo_archive ADD COLUMN {col} {typ}")
                         conn.commit()
                     except BaseException:
                         if conn.in_transaction: conn.rollback()
@@ -7549,19 +7601,24 @@ class BorgHelperDB:
         try: return self._with_lock_retry(_do)
         except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return False
 
-    def store_archive_stats(self,nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles,db_path=None):
+    def store_archive_stats(self,nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles,db_path=None,comment=None):
         """Upsert des statistiques RÉGÉNÉRABLES d'une archive (diff.db). Les mesures du Bkp (C/E, taille dédupliquée
         à la création) vont dans history.db (store_archive_measure, 1.0.139) : un rattrapage d'Index ne les touche
-        donc jamais. deduplicated_size : valeur du Bkp ou de borg info — l'affichage préfère la mesure."""
+        donc jamais. deduplicated_size : valeur du Bkp ou de borg info — l'affichage préfère la mesure.
+        comment (1.0.229, story 123a) : commentaire de l'archive (None = inconnu : un commentaire déjà gardé n'est jamais écrasé
+        par NULL) ; colonne absente (base d'avant, jamais passée par un écrivain) : ignoré, requête d'avant."""
         if db_path is None: db_path=self.get_diff_db(nick)
         def _do():
             conn=_open_db(db_path,nick=nick,role='write')
             try:
-                conn.execute("INSERT INTO archive_stats (nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles) "
-                             "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(nick,archive) DO UPDATE SET "
+                has=comment is not None and conn.execute("SELECT 1 FROM pragma_table_info('archive_stats') WHERE name='comment'").fetchone() is not None
+                conn.execute("INSERT INTO archive_stats (nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles"
+                             +(",comment" if has else "")+") "
+                             "VALUES (?,?,?,?,?,?,?,?"+(",?" if has else "")+") ON CONFLICT(nick,archive) DO UPDATE SET "
                              "archive_date=excluded.archive_date,duration=excluded.duration,original_size=excluded.original_size,"
-                             "compressed_size=excluded.compressed_size,deduplicated_size=excluded.deduplicated_size,nfiles=excluded.nfiles",
-                             (nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles))
+                             "compressed_size=excluded.compressed_size,deduplicated_size=excluded.deduplicated_size,nfiles=excluded.nfiles"
+                             +(",comment=excluded.comment" if has else ""),
+                             (nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles)+((comment,) if has else ()))
                 conn.commit(); return True
             finally: conn.close()
         try: return self._with_lock_retry(_do)
@@ -7610,6 +7667,158 @@ class BorgHelperDB:
             finally: conn.close()
         try: return self._with_lock_retry(_do)
         except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return False
+
+    def store_repo_survey(self,nick,repo_key,rows,db_path=None):
+        """1.0.229 (story 123a) : relevé du dépôt entier -> history.db du nick. rows = [(nom, date, commentaire ou None)], liste d'un
+        `borg list` RÉUSSI (jamais appelée sur un échec : cas vide = tout garder ; ici une liste vide efface vraiment le dépôt). Une
+        transaction, SEULES les lignes changées sont écrites (revue 1) : archive nouvelle insérée ; date changée (nom réutilisé par
+        une autre archive) : ligne remise sans tailles ; commentaire changé : mis à jour — un relevé sans champ `comment` (None) ne
+        remplace jamais un commentaire connu ; absente du relevé : retirée. Lignes d'un AUTRE repo_key de ce nick (BORG_REPO changé)
+        retirées ; repo_scan.scanned_at toujours posé. rows : (nom, date, commentaire[, fin `{end}`]). seen_at = première vue de la ligne
+        (remise à jour quand l'archive est remplacée). -> True si écrit."""
+        db_path=self._hist(nick,db_path,create=True)
+        rows=[(tuple(r)+(None,))[:4] for r in rows]   # (nom, date, commentaire[, fin])
+        names={r[0] for r in rows}
+        def _do():
+            conn=_open_db(db_path,nick=None,role='write')
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                old={a:(t,c,e) for a,t,c,e in conn.execute("SELECT archive,archive_time,comment,archive_end FROM repo_archive WHERE repo_key=?",(repo_key,))}
+                ins=[]; reset=[]; cmt=[]
+                for n,t,c,e in rows:
+                    o=old.get(n)
+                    if o is None: ins.append((repo_key,n,t,c,e)); continue
+                    c2=c if c is not None else o[1]; e2=e if e is not None else o[2]
+                    if o[0]!=t: reset.append((t,c2,e2,repo_key,n))
+                    elif c2!=o[1] or e2!=o[2]: cmt.append((c2,e2,repo_key,n))
+                conn.executemany("INSERT INTO repo_archive (repo_key,archive,archive_time,comment,archive_end) VALUES (?,?,?,?,?)",ins)
+                conn.executemany("UPDATE repo_archive SET archive_time=?,comment=?,archive_end=?,original_size=NULL,compressed_size=NULL,deduplicated_size=NULL,"
+                                 "nfiles=NULL,measure_failed_at=NULL,covered_at=NULL,seen_at=datetime('now') WHERE repo_key=? AND archive=?",reset)
+                conn.executemany("UPDATE repo_archive SET comment=?,archive_end=? WHERE repo_key=? AND archive=?",cmt)
+                conn.executemany("DELETE FROM repo_archive WHERE repo_key=? AND archive=?",[(repo_key,a) for a in old if a not in names])
+                conn.execute("DELETE FROM repo_archive WHERE repo_key<>?",(repo_key,))
+                conn.execute("DELETE FROM repo_scan WHERE repo_key<>?",(repo_key,))
+                conn.execute("INSERT OR REPLACE INTO repo_scan (repo_key,scanned_at) VALUES (?,datetime('now'))",(repo_key,))
+                conn.commit(); return True
+            except BaseException:
+                if conn.in_transaction: conn.rollback()
+                raise
+            finally: conn.close()
+        try: return self._with_lock_retry(_do)
+        except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return False
+
+    def repo_unmeasured(self,nick,repo_key,db_path=None):
+        """1.0.229 (story 123a) : [(nom, date)] des archives du relevé de ce dépôt sans tailles, les plus récentes d'abord ; [] si
+        history.db absente ou sans la table (lecteur : jamais de création). Ordre (revue 2) : jamais tentées d'abord (récentes d'abord), puis
+        les échecs, du plus ancien au plus récent. Exclues (revue 3) : un échec de moins de 24 h, une archive trouvée couverte par un GLOB_ARCH du rc
+        il y a moins de 24 h (mark_repo_covered)."""
+        db_path=self._hist(nick,db_path)
+        if db_path is None: return []
+        try:
+            conn=_open_db(db_path,nick=None,role='read')
+            try:
+                return [(r[0],r[1]) for r in conn.execute("SELECT archive,archive_time FROM repo_archive WHERE repo_key=? AND original_size IS NULL "
+                                                          "AND (measure_failed_at IS NULL OR measure_failed_at<datetime('now','-1 day')) "
+                                                          "AND (covered_at IS NULL OR covered_at<datetime('now','-1 day')) "
+                                                          "ORDER BY measure_failed_at IS NOT NULL,COALESCE(measure_failed_at,''),"
+                                                          "COALESCE(archive_time,'') DESC,archive DESC",(repo_key,))]
+            finally: conn.close()
+        except sqlite3.Error as e:
+            if not _sqlite_missing(e): _reader_sqlite_err(e,db_path)
+            return []
+
+    def repo_sizes_of(self,nick,repo_key,db_path=None):
+        """1.0.229 (story 123a, revue 1) : {nom: (date, original, compressed, dédupliquée, nfiles)} des archives MESURÉES du relevé de ce
+        dépôt dans la history.db d'un autre nick du rc (tailles reprises sans borg) ; {} si absente ou sans la table."""
+        db_path=self._hist(nick,db_path)
+        if db_path is None: return {}
+        try:
+            conn=_open_db(db_path,nick=None,role='read')
+            try:
+                return {r[0]:tuple(r[1:]) for r in conn.execute("SELECT archive,archive_time,original_size,compressed_size,deduplicated_size,nfiles "
+                                                              "FROM repo_archive WHERE repo_key=? AND original_size IS NOT NULL",(repo_key,))}
+            finally: conn.close()
+        except sqlite3.Error as e:
+            if not _sqlite_missing(e): _reader_sqlite_err(e,db_path)
+            return {}
+
+    def mark_repo_covered(self,nick,repo_key,names,db_path=None):
+        """1.0.229 (story 123a, revue 3) : marque `covered_at` les archives que le périmètre a trouvées couvertes par un GLOB_ARCH du rc (ou
+        par un nick à identité illisible) : plus candidates à une mesure, périmètre non recalculé pour elles pendant 24 h. -> nombre marqué."""
+        names=list(names)
+        if not names: return 0
+        db_path=self._hist(nick,db_path,create=True)
+        def _do():
+            conn=_open_db(db_path,nick=None,role='write')
+            try:
+                n=conn.executemany("UPDATE repo_archive SET covered_at=datetime('now') WHERE repo_key=? AND archive=?",[(repo_key,a) for a in names]).rowcount
+                conn.commit(); return n
+            finally: conn.close()
+        try: return self._with_lock_retry(_do)
+        except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return 0
+
+    def store_repo_archive_sizes(self,nick,repo_key,archive,st,db_path=None,archive_time=None):
+        """1.0.229 (story 123a) : tailles mesurées (`borg info ::<nom>`, st = son 'stats') d'une archive du relevé ; archive_time
+        (reprise des tailles d'un autre nick) : seulement si la date de la ligne est la même. st=None (revue 2) : ÉCHEC d'une mesure — seul
+        measure_failed_at est posé (les tailles restent NULL). Une mesure réussie efface l'échec. -> True si une ligne a été écrite."""
+        db_path=self._hist(nick,db_path,create=True)
+        def _do():
+            conn=_open_db(db_path,nick=None,role='write')
+            try:
+                if st is None:
+                    cur=conn.execute("UPDATE repo_archive SET measure_failed_at=datetime('now') WHERE repo_key=? AND archive=?",(repo_key,archive))
+                else:
+                    cur=conn.execute("UPDATE repo_archive SET original_size=?,compressed_size=?,deduplicated_size=?,nfiles=?,measure_failed_at=NULL "
+                                     "WHERE repo_key=? AND archive=? AND (? IS NULL OR archive_time IS ?)",
+                                     (st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),repo_key,archive,
+                                      archive_time,archive_time))
+                conn.commit(); return cur.rowcount>0
+            finally: conn.close()
+        try: return self._with_lock_retry(_do)
+        except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return False
+
+    def drop_repo_archives(self,nick,repo_key,keep,db_path=None):
+        """1.0.229 (story 123a, revue 1) : retire de repo_archive les archives de ce dépôt absentes de `keep` (liste COMPLÈTE du dépôt
+        après Prune/DelBkp ; vide ou None : rien). Jamais de création. -> nombre de lignes retirées."""
+        if not keep: return 0
+        db_path=self._hist(nick,db_path)
+        if db_path is None: return 0
+        keep=set(keep)
+        def _do():
+            conn=_open_db(db_path,nick=None,role='write')
+            try:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='repo_archive'").fetchone() is None: return 0
+                gone=[(repo_key,a) for (a,) in conn.execute("SELECT archive FROM repo_archive WHERE repo_key=?",(repo_key,)) if a not in keep]
+                if not gone: return 0
+                conn.executemany("DELETE FROM repo_archive WHERE repo_key=? AND archive=?",gone); conn.commit(); return len(gone)
+            except BaseException:
+                if conn.in_transaction: conn.rollback()
+                raise
+            finally: conn.close()
+        try: return self._with_lock_retry(_do)
+        except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return 0
+
+    def fill_archive_comments(self,nick,pairs,db_path=None):
+        """1.0.229 (story 123a) : archive_stats.comment des lignes du nick qui n'en ont pas (NULL) — pairs = [(nom, commentaire)] du
+        relevé ; une ligne déjà remplie n'est jamais réécrite, aucune écriture (ni verrou) sans NULL à remplir. Colonne absente (base
+        d'avant, jamais passée par un écrivain) : rien. Une transaction, annulée sur erreur. -> nombre de lignes remplies."""
+        if db_path is None: db_path=self.get_diff_db(nick)
+        def _do():
+            conn=_open_db(db_path,nick=nick,role='write')
+            try:
+                if conn.execute("SELECT 1 FROM pragma_table_info('archive_stats') WHERE name='comment'").fetchone() is None: return 0
+                nulls={a for (a,) in conn.execute("SELECT archive FROM archive_stats WHERE nick=? AND comment IS NULL",(nick,))}
+                todo=[(c,nick,a) for a,c in pairs if a in nulls]
+                if not todo: return 0
+                n=0
+                for t in todo: n+=conn.execute("UPDATE archive_stats SET comment=? WHERE nick=? AND archive=? AND comment IS NULL",t).rowcount
+                conn.commit(); return n
+            except BaseException:
+                if conn.in_transaction: conn.rollback()
+                raise
+            finally: conn.close()
+        try: return self._with_lock_retry(_do)
+        except sqlite3.Error as e: printer(f"SQLite error ({db_path}): {e}"); return 0
 
     def get_archive_measures(self,nick,db_path=None):
         """{(archive, archive_date ou ''): {'deduplicated_size','changed_during_backup','read_errors','borg_version',
@@ -10325,18 +10534,24 @@ class BorgHelper:
             print(f"{nick}: {r[0]} ligne(s) de diff orpheline(s) laissée(s) par une version antérieure retirée(s) (nettoyage unique)")
         return sum(r)
 
-    def _repo_archive_names(self,nick,cfg,debug=0):
+    def _repo_archive_names(self,nick,cfg,debug=0,plan=None):
         """repo= pour _reconcile_archives (1.0.146, R6) : None pour un nick sans filtre (glob_args vide : la liste filtrée
         EST le dépôt, aucun borg de plus) ; sinon callable -> noms de toutes les archives (borg list --json sans GLOB_ARCH,
-        borg reste seul juge du motif, AD-11), False si tué (échéance, opération prioritaire), None si en échec."""
+        borg reste seul juge du motif, AD-11), False si tué (échéance, opération prioritaire), None si en échec.
+        1.0.229 (revue 2, 3) : avec `plan` (Index), au format du relevé (`{comment}{end}`), gardée dans plan['repo_list'] — le relevé du dépôt
+        entier (story 123a) la reprend sans second `borg list` ; en échec : le relevé ne retente pas ; sans `plan` (nettoyage après
+        Prune/DelBkp) : manifeste seul, comme avant ; reprise après pause : liste relue (index() la retire de plan)."""
         if not glob_args(cfg): return None
         def _all():
             try:
-                rb=self.borg.boex(nick,['list','--json'],debug=debug)
+                if plan is not None and plan.get('repo_list') is not None: return {a['name'] for a in plan['repo_list']}
+                rb=self.borg.boex(nick,['list','--json']+(['--format','{comment}{end}'] if plan is not None else []),debug=debug)   # format seulement si le relevé le reprend
                 if rb.get('killed'): return False
                 self.borg._boex_check_stdout(rb,nick,'borg list (dépôt entier)')
+                if plan is not None: plan['repo_list']=rb['stdout'][0]['archives']
                 return {a['name'] for a in rb['stdout'][0]['archives']}
             except (RuntimeError,KeyError,IndexError,TypeError,ValueError) as e:
+                if plan is not None: plan['survey_listed']=True   # liste du dépôt entier en échec : le relevé ne la refait pas (revue 3)
                 printer(f"{nick}: {e}"); return None
         return _all
 
@@ -10354,8 +10569,20 @@ class BorgHelper:
             self.borg._boex_check_stdout(rb,nick,'borg list')
         except RuntimeError: return
         names=[a['name'] for a in rb['stdout'][0]['archives']]
-        if self._reconcile_archives(nick,db_path,names,repo=self._repo_archive_names(nick,cfg,debug)) and os.path.exists(db_path):
+        rp=self._repo_archive_names(nick,cfg,debug); memo=[]
+        def repo():
+            memo.append(rp()); return memo[-1]
+        if self._reconcile_archives(nick,db_path,names,repo=repo if rp is not None else None) and os.path.exists(db_path):
             self._vacuum_db(db_path,verbose=False,nick=nick)
+        # 1.0.229 (story 123a, revue 1) : archives disparues aussi retirées de repo_archive (liste COMPLÈTE du dépôt : le nick sans filtre, ou la
+        # liste sans motif du rapprochement, sinon un borg list de plus ; vide, tué ou en échec : rien)
+        full=set(names) if rp is None else (memo[0] if memo else rp())   # nick à filtre : liste du rapprochement, sinon un borg list sans motif (Prune/DelBkp : rare)
+        if not isinstance(full,set): full=None
+        if full and not _is_shadow(db_path):
+            try:
+                sc=_storage_of(cfg,nick=nick,resolve=lambda p:(os.path.realpath(p),None,None))
+                self.db.drop_repo_archives(nick,_repo_key(sc['repo_id']),full,_history_path_for(db_path))
+            except Exception as e: printer(f"[WARN] {nick}: repo_archive non nettoyée ({_etxt(e)[:120] or type(e).__name__})")
 
     def _find_last_archive_with_file(self,nick,path,debug=0):
         db_path=self.db.get_diff_db(nick)
@@ -11622,7 +11849,7 @@ class BorgHelper:
                     if archive_new:
                         st=arch_info.get('stats',{})
                         self.db.store_archive_stats(nick,archive_new,archive_new_date,arch_info.get('duration'),
-                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path)
+                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path,comment=cmt)
                         # Versions de borg (1.0.165, A44) : créateur (flux --show-version) et borg qui a reçu les données
                         bv=_show_version_of(anaRet.get('stderr'))
                         if bv is None: printer(f"[WARN] {nick}: version de borg de l'archive inconnue (pas de message --show-version)")
@@ -12077,7 +12304,8 @@ class BorgHelper:
                     if force or a['name'] in missing:
                         st=a.get('stats',{})
                         self.db.store_archive_stats(nick,a['name'],a.get('start'),a.get('duration'),
-                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path)
+                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path,
+                            comment=a.get('comment'))
                         n+=1
                 if n: print(f"{nick}: statistiques de {n} archive(s) enregistrées (graphiques)")
             except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError) as e:
@@ -12100,6 +12328,162 @@ class BorgHelper:
                     self.db.store_repo_stats(nick,'index',cur['unique_csize'],cur['total_size'],cur['total_csize'],hist)
         except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError) as e:
             printer(f"{nick}: taille du dépôt (graphiques) non récupérée : {e}")
+
+    # ── Relevé du dépôt entier (1.0.229, story 123a) ──────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _glob_matcher(g):
+        """GLOB_ARCH -> prédicat (nom -> bool) avec la sémantique MESURÉE de `borg list --glob-archives` sur borg 1.2.6
+        (work/s123/glob_semantics.txt) : marqueurs {hostname}, {fqdn}, {user}… développés (str.format_map sur _BorgMarks, comme
+        replace_placeholders), puis fnmatch sensible à la casse sur le motif TEL QUEL — `sh:x-*`, `fm:x-*`, `re:…` ne sont PAS des
+        styles de motif en 1.2.6 (le préfixe est cherché dans le nom : `sh:x-*` ne sélectionne que « sh:x-… »). Marqueur instable ou
+        inconnu : None — l'appelant le compte comme COUVRANT TOUT (côté sûr : aucun borg info). Borg 1.4 non mesuré : un préfixe de
+        style y serait pris pour un style, la différence ne fait que mesurer des archives en trop."""
+        import fnmatch
+        try: g=g.format_map(_BorgMarks())
+        except (KeyError,ValueError,IndexError,AttributeError,TypeError): return None
+        return lambda n: fnmatch.fnmatchcase(n,g)
+
+    def _own_repo_key(self,nick,cfg):
+        """(repo_key, entrée _storage_of) du dépôt du nick (realpath seul, jamais de df) ; None si l'identité est illisible."""
+        try: ent=_storage_of(cfg,nick=nick,resolve=lambda p:(os.path.realpath(p),None,None)); return _repo_key(ent['repo_id']),ent
+        except Exception: return None
+
+    def _repo_survey_scope(self,nick,cfg,debug=0,own=None):
+        """(repo_key, prédicats GLOB_ARCH des nicks du rc sur ce dépôt, couvre tout ?, nicks du rc sur ce dépôt) ; None si l'identité
+        du dépôt du nick est illisible. Nicks énumérés comme `-n ALL` (cfgreadnicks as_list sans named). Dépôt du nick : realpath seul
+        (jamais de df) ; `{…}` dans son chemin local : COUVRE TOUT. Dépôt d'un AUTRE nick : résolveur chronométré de Storage
+        (_LocalResolver, marque de df bloqué) — montage qui ne répond pas, `{…}` dans le chemin, tunnel non résolu, forme illisible, section
+        illisible ou disparue (cfgread None) : COUVRE TOUT (aucune mesure). Motif ininterprétable ou nick sans filtre : couvre tout.
+        Nick d'un autre dépôt : ignoré."""
+        own=own or self._own_repo_key(nick,cfg)
+        if own is None: return None
+        rk,ent=own
+        ms=[]; allc=ent['repo_id'].startswith('tunnel?|') or (ent['kind']=='local' and not ent.get('resolved')); sibs=[nick]
+        def add(c):
+            nonlocal allc
+            ga=glob_args(c,form='eq',warn=False)
+            m=self._glob_matcher(ga[0].split('=',1)[1]) if ga else None
+            if m is None: allc=True
+            else: ms.append(m)
+        add(cfg)
+        try: names=set(self.borg.cfgreadnicks(debug,as_list=True) or [])-{nick}
+        except Exception: names=set(); allc=True
+        res=None
+        for n in sorted(names):
+            try:
+                c=self.borg.cfgread(n,debug=debug)
+                if c is None: allc=True; continue
+                if res is None:
+                    res=_LocalResolver(budget=5.0,per_path=3.0,marker=os.path.join(self.db.cache_dir,f"{self.db.db_prefix}-{_DF_STUCK_FILE}"))
+                e=_storage_of(c,nick=n,resolve=res)
+            except Exception: allc=True; continue
+            if e['repo_id'].startswith('tunnel?|') or (e['kind']=='local' and not e.get('resolved')): allc=True; continue
+            if _repo_key(e['repo_id'])==rk: add(c); sibs.append(n)
+        return rk,ms,allc,sibs
+
+    def _repo_survey(self,nick,cfg,db_path,archives,debug,stop,plan=None,measure=True):
+        """Relevé du dépôt ENTIER (story 123a, décision 14), appelé APRÈS le travail propre du nick dans l'appel d'index() (revue 2 :
+        sous -t, sauté si l'échéance est atteinte). UN `borg list --json --format '{comment}{end}'` sans motif par appel (plan['repo_list'] :
+        déjà pris par le rapprochement, ou par le `borg list` d'un nick sans filtre) -> history.db du nick (repo_archive, repo_scan :
+        store_repo_survey), commentaire des archives du nick qui n'en ont pas (archive_stats.comment), puis tailles des archives du
+        relevé couvertes par aucun GLOB_ARCH du rc sur ce dépôt (_glob_matcher) et sans tailles — périmètre calculé seulement s'il en
+        reste : reprises de la history.db d'un autre nick du rc sur ce dépôt si elle les a (sans borg), sinon — seulement si `measure`
+        (jamais dans un Index `own`/ciblé : fin de Bkp) — `borg info ::<nom littéral>`, au plus _REPO_MEASURE_MAX par appel, jamais
+        tentées d'abord puis l'échec le plus ancien (measure_failed_at), `stop` entre deux. Réponse sans `original_size` = échec (rien
+        écrit de faux, échec noté) ; borg tué : non compté. NOIDX : fait comme pour tout nick. Jamais fatal pour l'Index : relevé en échec =
+        avertissement, rien retiré. 'killed' si un borg a été arrêté ou si `stop` est déjà vrai à l'entrée ; un `stop` vrai entre deux mesures rend None (bénin : le point d'arrêt suivant de l'appelant le voit). Jamais pour un fantôme
+        (AD-7 : il n'écrit pas history.db)."""
+        if _is_shadow(db_path): return None
+        plan=plan if plan is not None else {}
+        own=self._own_repo_key(nick,cfg)
+        if own is None:
+            if not plan.get('survey_warned'): printer(f"[WARN] {nick}: identité du dépôt illisible — relevé du dépôt entier non fait")
+            plan['survey_warned']=True; return None
+        rk=own[0]; hist=_history_path_for(db_path)
+        prev=self.borg._stop; self.borg._stop=stop
+        n_ok=0
+        try:
+            if not plan.get('survey_listed'):
+                if stop(): return 'killed'
+                arch=plan.get('repo_list')
+                if arch is None:
+                    rb=self.borg.boex(nick,['list','--json','--format','{comment}{end}'],debug=debug)
+                    if rb.get('killed'): return 'killed'
+                    plan['survey_listed']=True
+                    try:
+                        self.borg._boex_check_stdout(rb,nick,'borg list (dépôt entier)')
+                        arch=rb['stdout'][0]['archives']
+                    except (RuntimeError,KeyError,IndexError,TypeError,ValueError,AttributeError) as e:
+                        printer(f"[WARN] {nick}: relevé du dépôt entier non fait ({e}) — rien retiré"); return None
+                    plan['repo_list']=arch
+                plan['survey_listed']=True
+                try:
+                    rows=[(a['name'],a.get('start') or a.get('time'),a.get('comment'),a.get('end')) for a in arch]
+                    if not self.db.store_repo_survey(nick,rk,rows,hist): return None   # erreur SQLite dite par l'écrivain
+                    self.db.fill_archive_comments(nick,[(r[0],r[2]) for r in rows if r[2] is not None],db_path)
+                except (KeyError,TypeError,AttributeError) as e:
+                    printer(f"[WARN] {nick}: relevé du dépôt entier non rangé ({e})"); return None
+                except _RECONCILE_ERRORS as e:
+                    printer(f"[WARN] {nick}: relevé du dépôt entier non rangé ({_etxt(e)[:120] or type(e).__name__})"); return None
+                plan['survey_ok']=True
+            if not plan.get('survey_ok') or plan.get('survey_measured'): return None
+            if not measure: return None   # Index ciblé / fin de Bkp : aucune mesure, donc ni périmètre (rc relu, df) ni reprise
+            mine={a['name'] for a in archives}
+            try:
+                cand=[(n,t) for n,t in self.db.repo_unmeasured(nick,rk,hist) if n not in mine]
+                if not cand: plan['survey_measured']=True; return None   # rien à mesurer : ni rc relu, ni df
+                sc=self._repo_survey_scope(nick,cfg,debug,own)
+                rk,ms,allc,sibs=sc
+                todo=[(n,t) for n,t in cand if not (allc or any(m(n) for m in ms))]
+                if len(todo)<len(cand):
+                    tn={n for n,_t in todo}; self.db.mark_repo_covered(nick,rk,[n for n,_t in cand if n not in tn],hist)   # couvertes : plus recalculées 24 h
+                if todo:   # tailles déjà connues d'un autre nick du rc sur ce dépôt : reprises sans borg
+                    known={}
+                    for sn in sibs:
+                        if sn!=nick:
+                            for a,v in self.db.repo_sizes_of(sn,rk).items(): known.setdefault(a,v)
+                    left=[]
+                    for n,t in todo:
+                        v=known.get(n)
+                        if v and v[0]==t and self.db.store_repo_archive_sizes(nick,rk,n,{'original_size':v[1],'compressed_size':v[2],'deduplicated_size':v[3],'nfiles':v[4]},hist,archive_time=t): continue
+                        left.append((n,t))
+                    todo=left
+            except _RECONCILE_ERRORS as e:
+                printer(f"[WARN] {nick}: relevé du dépôt entier non rangé ({_etxt(e)[:120] or type(e).__name__})"); return None
+            stopped=False
+            for n,_t in todo:
+                if plan.get('survey_n',0)>=_REPO_MEASURE_MAX: stopped=True; break
+                if stop(): stopped=True; break
+                plan['survey_n']=plan.get('survey_n',0)+1
+                rbi=self.borg.boex(nick,['info','--json',f"::{_borg_literal(n)}"],debug=debug)
+                if rbi.get('killed'): plan['survey_n']-=1; return 'killed'   # tuée : non comptée (bilan imprimé par le finally)
+                try:
+                    self.borg._boex_check_stdout(rbi,nick,'borg info')
+                    st=rbi['stdout'][0]['archives'][0].get('stats')
+                    if not isinstance(st,dict) or st.get('original_size') is None: raise ValueError("réponse sans tailles")
+                    if self.db.store_repo_archive_sizes(nick,rk,n,st,hist): n_ok+=1
+                except (RuntimeError,KeyError,IndexError,TypeError,ValueError,AttributeError) as e:
+                    printer(f"[WARN] {nick}: tailles de l'archive {n} du dépôt non récupérées : {e}")
+                    self.db.store_repo_archive_sizes(nick,rk,n,None,hist)   # échec noté : les jamais tentées passent d'abord
+                except _RECONCILE_ERRORS as e:
+                    printer(f"[WARN] {nick}: tailles de l'archive {n} du dépôt non rangées ({_etxt(e)[:120] or type(e).__name__})"); stopped=True; break
+            if not stopped: plan['survey_measured']=True
+        finally:
+            self.borg._stop=prev
+            if n_ok: print(f"{nick}: tailles de {n_ok} archive(s) hors GLOB_ARCH enregistrées (page Dépôt)")
+        return None
+
+    def _index_survey_step(self,nick,db_path,debug,plan,target_archive):
+        """Relevé du dépôt entier après le travail de la passe (revue 2) : 0, ou 'interrupted' (borg tué par une opération prioritaire).
+        Échéance atteinte : sauté (repris à l'appel suivant) ; tué par l'échéance : 0."""
+        deadline=plan['deadline']
+        if deadline is not None and time.monotonic()>=deadline: return 0
+        cfg=self.borg.cfgreaded(nick,debug=debug)
+        stop=lambda: self._index_stop_reason(nick,deadline) is not None
+        if self._repo_survey(nick,cfg,db_path,plan['archives'],debug,stop,plan,measure=not plan.get('own') and target_archive is None)=='killed':
+            return 0 if self._kill_outcome(deadline)=='deadline' else 'interrupted'
+        return 0
 
     # ── Moteur d'Index (1.0.141, story 4 : tranches + surveillance croisée ; spine AD-1, AD-3, AD-4, AD-10) ──────
 
@@ -12206,12 +12590,16 @@ class BorgHelper:
             while True:
                 r=self._index_pass(nick,debug,db_path,force,target_archive,plan)
                 if r=='deadline': r=0
+                # 1.0.229 (story 123a, revue 2) : relevé du dépôt entier APRÈS le travail du nick (jamais pour -S, ni après un échec)
+                if r==0 and not snap_only and plan.get('archives') is not None: r=self._index_survey_step(nick,db_path,debug,plan,target_archive)
                 if r!='interrupted':
                     # 1.0.142 : un Index complet abouti solde un index-pending (sinon seul Bkp le consomme : jamais pour
                     # un dépôt externe). Jamais l'Index ciblé d'un Bkp : sa relance complète en dépend.
                     if r==0 and not tranche and target_archive is None and not snap_only:
                         self.db.clear_index_pending_lock(nick)
                     return r
+                # la liste du dépôt entier d'avant la pause peut être périmée (Prune, Bkp) : relevé relu à la reprise (drapeaux remis à zéro)
+                for k in ('repo_list','survey_listed','survey_ok','survey_measured'): plan.pop(k,None)
                 if not pause:
                     if set_pending: self.db.set_index_pending_lock(nick)
                     printer(f"{nick}: indexation interrompue — reprise automatique après le backup"); return 1
@@ -12391,7 +12779,8 @@ class BorgHelper:
             plan['rk']=True
         prev_stop=self.borg._stop; self.borg._stop=stop
         try:
-            rb=self.borg.boex(nick,['list','--json']+glob_args(cfg),debug=debug)
+            gl=glob_args(cfg)
+            rb=self.borg.boex(nick,['list','--json']+gl,debug=debug)   # 1.0.229 (revue 3) : manifeste seul, comme avant — le relevé formaté (commentaire, fin) vient APRÈS le travail du nick
         finally: self.borg._stop=prev_stop
         if rb.get('killed'):
             o=self._kill_outcome(deadline)
@@ -12405,11 +12794,12 @@ class BorgHelper:
             # « borg list a échoué : … », code 2 (avant : 1) ; [ERREUR] gardé (message d'index_last)
             printer(f"[ERREUR] {self._borg_fail_msg(nick,'borg list',e)}"); return 2
         archives=rb['stdout'][0]['archives']
+        plan['archives']=archives   # relevé du dépôt entier (_index_survey_step, appelé par index() après le travail du nick)
         # Rapprochement (1.0.140, AD-9) : archives supprimées hors borgHelper retirées, sur la liste déjà obtenue.
         names=[a['name'] for a in archives]
         prev_stop=self.borg._stop; self.borg._stop=stop   # borg list du dépôt entier (R6) : cède comme les autres borg
         deferred=[]
-        try: self._reconcile_archives(nick,db_path,names,repo=self._repo_archive_names(nick,cfg,debug),deferred=deferred)
+        try: self._reconcile_archives(nick,db_path,names,repo=self._repo_archive_names(nick,cfg,debug,plan),deferred=deferred)
         finally: self.borg._stop=prev_stop
         # 1.0.202 (story 80, D200) : rapprochement de la base servie reporté dans CETTE passe -> pas de bascule du fantôme
         # (il a purgé les disparues sans figeage, AD-7 : basculer perdrait leurs lignes de graphique). Remis à chaque passe.
@@ -12757,7 +13147,8 @@ class BorgHelper:
                         self.borg._boex_check_stdout(rbi,nick,'borg info')
                         info=rbi['stdout'][0]['archives'][0]; st=info.get('stats',{})
                         self.db.store_archive_stats(nick,info['name'],info.get('start'),info.get('duration'),
-                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path)
+                            st.get('original_size'),st.get('compressed_size'),st.get('deduplicated_size'),st.get('nfiles'),db_path,
+                            comment=info.get('comment'))
                         n+=1
                     except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError) as e:
                         printer(f"{nick}: statistiques de {a['name']} non récupérées : {e}")
@@ -16453,7 +16844,7 @@ def _sqlite_close_scan(src,extra=(),tests=('codec_selftest','perf_bench','push_s
 # Liste blanche et compte exact de borgHelper ; ceux de borgHelperWWW sont SES constantes (_SCG_WL_WWW, _SCG_SEEN_WWW, 1.0.204 :
 # un changement de WWW seul ne touche plus borgHelper), lues par la garde de borgHelper dans sa source (_src_literal).
 _SCG_WL={'borgHelper':{'_open_db':5,'ensure_cache_db':1,'ensure_diff_db':1,'ensure_history_db':1,'_audit_witness':1}}
-_SCG_SEEN={'borgHelper':124}   # nombre EXACT d'ouvertures analysées (1.0.228, story 122 : +1 — last_index_date, forme (a) ; 1.0.203 ; 1.0.207, story 85 : +3 — _index_old_snaps, _snap_meta_put, _direct_marker, forme (b) ; 1.0.208, story 87a : +2 — get_storage_measures, storage_unmigrated, forme (b) ; 1.0.209, story 87b : +2 — store_storage_space, get_storage_space, forme (b) ; 1.0.211, story 88 (revue 88-2 row 25) : −2 — idxtop et difftop, une seule connexion chacun ; décision 6 : +1 — _hl_store_pass, forme (b) ; revue 88-3 row 51 : +1 — _hl_write, connexion neuve par écriture, forme (b) ; 1.0.217, story 118 : +2 — last_bkp_absent, first_bkp_absent, forme (b) ; 1.0.221, story 113 : +1 — _restore_snap_names, forme (b))
+_SCG_SEEN={'borgHelper':131}   # nombre EXACT d'ouvertures analysées (1.0.229, story 123a : +7 — mark_repo_covered (revue 3), store_repo_survey, repo_unmeasured, store_repo_archive_sizes, fill_archive_comments, repo_sizes_of, drop_repo_archives, forme (b) ; 1.0.228, story 122 : +1 — last_index_date, forme (a) ; 1.0.203 ; 1.0.207, story 85 : +3 — _index_old_snaps, _snap_meta_put, _direct_marker, forme (b) ; 1.0.208, story 87a : +2 — get_storage_measures, storage_unmigrated, forme (b) ; 1.0.209, story 87b : +2 — store_storage_space, get_storage_space, forme (b) ; 1.0.211, story 88 (revue 88-2 row 25) : −2 — idxtop et difftop, une seule connexion chacun ; décision 6 : +1 — _hl_store_pass, forme (b) ; revue 88-3 row 51 : +1 — _hl_write, connexion neuve par écriture, forme (b) ; 1.0.217, story 118 : +2 — last_bkp_absent, first_bkp_absent, forme (b) ; 1.0.221, story 113 : +1 — _restore_snap_names, forme (b))
 def _sqlite_close_file(nm,src,extra,wl,seen_want):
     """Partie fichier de la garde : sites non prouvés hors liste blanche `wl` ({fonction: nombre}), liste blanche au nombre exact
     par fonction, nombre exact d'ouvertures analysées `seen_want` (ouverture ajoutée ou retirée, ouvreur devenu invisible : liste à
@@ -23217,7 +23608,7 @@ def codec_selftest(pattern=None,list_only=False):
                 p=paths[n]=b.db.get_diff_db(n)
                 with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()): b.db.ensure_diff_db(p)
                 c=sqlite3.connect(p,isolation_level=None)
-                c.execute("INSERT INTO archive_stats VALUES(?,?,?,?,?,?,?,?)",(n,f'{n}-a1','2026-10-01T10:00:00.000000',60,10,10,10,1))
+                c.execute("INSERT INTO archive_stats(nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles) VALUES(?,?,?,?,?,?,?,?)",(n,f'{n}-a1','2026-10-01T10:00:00.000000',60,10,10,10,1))
                 c.execute("UPDATE db_meta SET value='1.0.0' WHERE key='borghelper_version'")
                 if n=='bo1':
                     c.executescript("BEGIN; DROP VIEW IF EXISTS archive_snapshot_v; CREATE TABLE sf_old (id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -37790,7 +38181,7 @@ print(json.dumps(dict(pw=pw)))
             # S2 : sans filtre, b-02 supprimée -> disparue ; un seul borg list
             delete('b-2026-09-02'); logs()
             out=_q_run(b.index,'sc'); lg=logs(); h=hist(b)
-            res['sans_filtre']=(sum(l.startswith('list --json') for l in lg)==1 and 'disparue' in out
+            res['sans_filtre']=(sum(l.startswith('list --json') for l in lg)==2 and 'disparue' in out   # 1.0.229 (revue 3) : liste initiale (manifeste) + relevé formaté après le travail : deux borg list
                                 and any(r[1]=='b-2026-09-02' and r[13]==1 for r in h[0])
                                 and not any(r[1]=='b-2026-09-02' for r in h[1]))
             # S3 : GLOB_ARCH a-* -> b-04 hors motif ; history.db identique
@@ -37798,8 +38189,8 @@ print(json.dumps(dict(pw=pw)))
             out=_q_run(b.index,'sc'); lg=logs()
             out2=_q_run(b.index,'sc'); lg2=logs()   # rien ne manque : ni borg list complet, ni message
             res['motif']=('b-2026-09-04' not in stats(b) and hist(b)==h0 and 'hors GLOB_ARCH' in out
-                          and any(l=='list --json' for l in lg) and 'b-2026' not in _q_run(b.report_offline,'sc',as_json=True)
-                          and not any(l=='list --json' for l in lg2) and 'GLOB_ARCH' not in out2)
+                          and sum(l.startswith('list --json') and '--glob-archives' not in l for l in lg)==1 and 'b-2026' not in _q_run(b.report_offline,'sc',as_json=True)
+                          and sum(l.startswith('list --json') and '--glob-archives' not in l for l in lg2)==1 and 'GLOB_ARCH' not in out2)   # 1.0.229 (revue 2) : un seul borg list du dépôt entier, le relevé, partagé avec le rapprochement (avant : aucun quand rien ne manque)
             # S4 : liste complète en échec -> reporté, rien retiré
             b=cfg(None); _q_run(b.index,'sc'); back='b-2026-09-04' in stats(b)
             b=cfg('a-*'); h0=hist(b); open(fail,'w').close()
@@ -38152,7 +38543,7 @@ print(json.dumps(dict(pw=pw)))
                                env=env,capture_output=True,timeout=120,check=True)
             pidf=os.path.join(d,'lent.pid')   # revue : le borg list lent dit son PID et celui de son attente (preuve qu'ils ont été tués)
             _rb_wrapper(w,bb,f"echo \"$*\" >> {shlex.quote(log)}\n"
-                        f"if [ -f {shlex.quote(slow)} ] && [ \"$*\" = 'list --json' ]; then sleep 25 </dev/null >/dev/null 2>&1 & s=$!; "
+                        f"if [ -f {shlex.quote(slow)} ] && [[ \"$*\" == 'list --json'* ]] && [[ \"$*\" != *--glob-archives* ]]; then sleep 25 </dev/null >/dev/null 2>&1 & s=$!; "
                         f"echo \"$$ $s\" >> {shlex.quote(pidf)}; wait $s; fi\n")
             def slowpids():
                 try:
@@ -38219,7 +38610,7 @@ print(json.dumps(dict(pw=pw)))
                 # (1) échéance de tranche pendant le borg list du dépôt entier
                 b,spy=cfg('a-*'); h0=hist(b); open(slow,'w').close(); logs()
                 t0=time.monotonic(); out=_q_run(b.index,nk,budget=6); dt=time.monotonic()-t0; lg=logs(); pp=slowpids(); k1=killed(pp)
-                res['échéance']=(dt<6+3 and MSG in out and state(b)==s0 and hist(b)==h0 and 'list --json' in lg and len(pp)==1 and k1
+                res['échéance']=(dt<6+3 and MSG in out and state(b)==s0 and hist(b)==h0 and any(l.startswith('list --json') and '--glob-archives' not in l for l in lg) and len(pp)==1 and k1
                                  and spy['deferred']==[['dépôt']] and spy['flags']==[True],
                                  f"durée {dt:.1f}s, borg list lent {pp} tué {k1}, état {state(b)==s0}, history {hist(b)==h0}, deferred {spy['deferred']}, "
                                  f"drapeaux {spy['flags']}, borg {lg[-4:]}, {out[-300:]!r}")
@@ -38240,7 +38631,7 @@ print(json.dumps(dict(pw=pw)))
                 def run(): rr['r']=b.index(nk)
                 so,se=sys.stdout,sys.stderr; sys.stdout,sys.stderr=_TOut(so),_TOut(se); streams=(so,se)
                 th=threading.Thread(target=run,daemon=True); th.start(); t0=time.monotonic()
-                while time.monotonic()-t0<60 and 'list --json' not in logs(clear=False): time.sleep(0.05)
+                while time.monotonic()-t0<60 and not any(l.startswith('list --json') and '--glob-archives' not in l for l in logs(clear=False)): time.sleep(0.05)
                 seen=time.monotonic()-t0<60
                 lp=b.db._priority_lock_path(nk); _ix_fake_lock(lp); t1=time.monotonic()
                 while time.monotonic()-t1<15 and os.path.exists(b.db._index_running_lock_path(nk)): time.sleep(0.05)
@@ -38863,7 +39254,7 @@ print(json.dumps(dict(pw=pw)))
             # panne : borg list du dépôt entier (list --json, sans --glob-archives) en échec
             bp=bs['p']
             try:
-                _rb_wrapper(ctx['w'],ctx['bb'],pre=f'if [ -e {shlex.quote(fail)} ] && [ "$#" = 2 ] && [ "$1" = list ] && [ "$2" = --json ]; '
+                _rb_wrapper(ctx['w'],ctx['bb'],pre=f'if [ -e {shlex.quote(fail)} ] && [ "$1" = list ] && [ "$2" = --json ] && [[ "$*" != *--glob-archives* ]]; '
                                                    'then echo "panne injectée : borg list" >&2; exit 2; fi\n')
                 open(fail,'w').close()
                 try: o1=_q_run(bp.index,'rb',budget=120)
@@ -40528,6 +40919,448 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data,env=env).returncode)
         _w119=None if list_only or not _selected(_n119) else _ssh_ok_117()
         if _w119: skip(_n119,_w119)
         else: _rbc(_n119,_s119_real)
+        class _S123R:
+            def __init__(self,rows): self.rows=rows
+            def fetchone(self): return self.rows[0] if self.rows else None
+            def fetchall(self): return list(self.rows)
+            def __iter__(self): return iter(self.rows)
+        class _S123C:
+            """Connexion jetable : chaque execute ouvre, lit tout, valide et FERME (revue 1 #22 : aucune connexion laissée ouverte)."""
+            def __init__(self,p): self.p=p
+            def execute(self,sql,a=()):
+                c=sqlite3.connect(self.p)
+                try: rows=c.execute(sql,a).fetchall(); c.commit()
+                finally: c.close()
+                return _S123R(rows)
+            def executescript(self,sql):
+                c=sqlite3.connect(self.p)
+                try: c.executescript(sql); c.commit()
+                finally: c.close()
+            def commit(self): pass
+            def close(self): pass
+        _s123c=_S123C
+        def _s123_clock():
+            """Horloge de contrôle (aucun contrôle 123a ne dépend de la vitesse de la machine) : (patch, saut) — `time.monotonic` rendue + saut[0] ;
+            saut[0]+=1e6 fait atteindre n'importe quelle échéance à l'instant voulu, déterministe."""
+            jump=[0.0]; real=time.monotonic
+            return mock.patch.object(time,'monotonic',lambda: real()+jump[0]),jump
+        _d123=os.path.join(tmp,'depot123')
+        def _s123_setup():
+            """Story 123a : VRAI dépôt partagé par deux nicks d'un rc (s1 : `{fqdn}-a-*`, s2 : `{fqdn}-b-*`) plus deux archives
+            étrangères ; borg lancé par un wrapper qui journalise ses arguments et échoue sur le relevé du dépôt entier tant que
+            le fichier `fail` existe."""
+            os.makedirs(_d123,exist_ok=True)
+            src=os.path.join(_d123,'src'); os.makedirs(src,exist_ok=True)
+            with open(os.path.join(src,'f.txt'),'w') as f: f.write('contenu '*200)
+            repo=os.path.join(_d123,'repo'); bb=os.path.join(_d123,'borgbase'); w=os.path.join(_d123,'borgw'); log=os.path.join(_d123,'borg.log')
+            fail=os.path.join(_d123,'fail'); rc=os.path.join(_d123,'rc'); fq=socket.getfqdn()
+            fresh=not os.path.exists(repo)
+            _rb_wrapper(w,bb,f"echo \"$*\" >> {shlex.quote(log)}\n"
+                        f"if [ -e {shlex.quote(fail)} ] && [ \"$1\" = list ] && [[ \"$*\" == *'{{comment}}'* ]]; then echo 'boom' >&2; exit 2; fi\n")
+            env=_rb_env(bb,BORG_PASSPHRASE='pw-123')
+            def raw(*a):
+                r=subprocess.run([shutil.which('borg'),*a],env=env,capture_output=True,text=True,timeout=120)
+                if r.returncode not in (0,1): raise RuntimeError(f"borg {a[0]} : {r.stderr[-300:]}")
+            if fresh:
+                r=subprocess.run([shutil.which('borg'),'init','-e','repokey',repo],env=env,capture_output=True,text=True,timeout=120)
+                if r.returncode!=0: raise RuntimeError(f"borg init : {r.stderr[-300:]}")
+                raw('create','--comment','de s2',f"{repo}::{fq}-b-2026-01-01",src)
+                raw('create','--comment','étranger "un"',f"{repo}::foreign-1",src)
+                raw('create',f"{repo}::foreign-2",src)
+            common=(f"BORG_REPO={repo}\nBORG_PASSPHRASE=pw-123\nSER_NAME=s\nSER_LOGIN=x\nMOUNTPOINT={os.path.join(_d123,'mnt')}\nBORG_ROOTBKP={src}\n"
+                    f"DB_ENCRYPT=false\nEXCLUDE=--exclude-caches\nBORG_EXE={w}\nBORG_RELOCATED_REPO_ACCESS_IS_OK=yes\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\n")
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(_d123,'cache')}\n\n[s1]\n{common}GLOB_ARCH={fq}-a-*\nBORG_ARCHNAME=a\n\n"
+                        f"[s2]\n{common}GLOB_ARCH={fq}-b-*\nBORG_ARCHNAME=b\n\n")
+            os.chmod(rc,0o600)
+            return {'repo':repo,'bb':bb,'w':w,'log':log,'fail':fail,'rc':rc,'fq':fq,'raw':raw,'src':src}
+        def _s123_log(c,clear=True):
+            try:
+                with open(c['log']) as f: l=[x.rstrip('\n') for x in f]
+            except OSError: l=[]
+            if clear and l:
+                with contextlib.suppress(OSError): os.unlink(c['log'])
+            return l
+        def _s123_tables(b,nk,name):
+            hp=b.db.get_history_db(nk); c=_s123c(hp)
+            try: return c.execute(f"SELECT * FROM {name} ORDER BY 1,2").fetchall()
+            finally: c.close()
+        def _s123_depot_reel():
+            """Story 123a, matrice d'E/S sur vrai borg : commentaire écrit au Bkp ; relevé du dépôt entier à l'Index d'un nick (3
+            familles d'archives, tailles des seules archives étrangères, UNE mesure par archive, commentaires du nick) ; Index
+            suivant sans borg info ; commentaire NULL rempli sans borg info ; archive disparue retirée ; relevé en échec (rien
+            retiré, Index OK, code 0) ; autre nick du rc (archives du premier non mesurées) ; Storage -j repo_key."""
+            c=_s123_setup(); b=BorgHelper(cfgfile=c['rc'],cache_dir=os.path.join(_d123,'cache')); fq=c['fq']; errs=[]
+            def ex(cond,msg):
+                if not cond: errs.append(msg)
+            _q_run(b.backup,'s1',no_index=True)
+            dp=b.db.get_diff_db('s1'); rid=_s123c(b.db.get_history_db('s1')).execute("SELECT run_id FROM bkp_status WHERE nick='s1'").fetchone()
+            cm=_s123c(dp).execute("SELECT archive,comment FROM archive_stats WHERE nick='s1'").fetchall()
+            ex(rid and len(cm)==1 and cm[0][1]==f"borgHelper run {rid[0]}",f"commentaire du Bkp : {cm} {rid}")
+            a1=cm[0][0] if cm else '?'
+            _s123_log(c); ex(not _s123_tables(b,'s1','repo_archive'),"repo_archive non vide avant Index")
+            cn=_s123c(dp); cn.execute("UPDATE archive_stats SET comment=NULL"); cn.commit(); cn.close()
+            o=_q_run(b.index,'s1'); lg=_s123_log(c)
+            rows={r[1]:r for r in _s123_tables(b,'s1','repo_archive')}
+            ex(set(rows)=={a1,f"{fq}-b-2026-01-01",'foreign-1','foreign-2'},f"archives du relevé : {sorted(rows)}")
+            ex(all(rows[n][4] and rows[n][5] is not None and rows[n][6] and rows[n][7] for n in ('foreign-1','foreign-2') if n in rows),f"tailles étrangères : {rows}")
+            ex(all(rows[n][4] is None for n in (a1,f"{fq}-b-2026-01-01") if n in rows),"tailles d'une archive d'un nick du rc écrites")
+            ex(rows.get('foreign-1',[0]*4)[3]=='étranger "un"' and rows.get(f"{fq}-b-2026-01-01",[0]*4)[3]=='de s2' and rows.get('foreign-2',[0]*4)[3]=='',f"commentaires : {rows}")
+            ex(len(_s123_tables(b,'s1','repo_scan'))==1,"repo_scan")
+            ex(sum(1 for l in lg if l.startswith('list --json') and '{comment}' in l and '--glob-archives' not in l)==1,f"un seul relevé sans motif : {lg}")
+            ex(sorted(l for l in lg if l.startswith('info --json ::'))==['info --json ::foreign-1','info --json ::foreign-2'],f"mesures : {lg}")
+            ex(_s123c(dp).execute("SELECT comment FROM archive_stats WHERE nick='s1'").fetchone()[0]==f"borgHelper run {rid[0]}" if rid else False,"commentaire NULL non rempli par le relevé")
+            ex(not any(l.startswith('info --json ::'+a1) for l in lg),"info sur une archive du nick")
+            # Index suivant : aucune mesure refaite ; commentaire NULL rempli sans borg info
+            cn=_s123c(dp); cn.execute("UPDATE archive_stats SET comment=NULL"); cn.commit(); cn.close()
+            _q_run(b.index,'s1'); lg=_s123_log(c)
+            ex(not [l for l in lg if l.startswith('info --json ::')],f"archive re-mesurée : {lg}")
+            ex(_s123c(dp).execute("SELECT comment FROM archive_stats WHERE nick='s1'").fetchone()[0]==f"borgHelper run {rid[0]}" if rid else False,"commentaire NULL non rempli (2e Index)")
+            # archive disparue du dépôt : retirée ; relevé en échec : rien retiré, Index OK
+            c['raw']('delete',f"{c['repo']}::foreign-2")
+            open(c['fail'],'w').close()
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out),contextlib.redirect_stderr(out):
+                try: rc1=b.index('s1')
+                except SystemExit as e: rc1=e.code
+            ex(rc1 in (0,None),f"Index code {rc1} sur relevé en échec")
+            ex('relevé du dépôt entier non fait' in out.getvalue(),f"avertissement absent : {out.getvalue()[-300:]!r}")
+            ex({r[1] for r in _s123_tables(b,'s1','repo_archive')}=={a1,f"{fq}-b-2026-01-01",'foreign-1','foreign-2'},"relevé en échec : des lignes retirées")
+            os.unlink(c['fail']); _s123_log(c); _q_run(b.index,'s1'); lg=_s123_log(c)
+            ex({r[1] for r in _s123_tables(b,'s1','repo_archive')}=={a1,f"{fq}-b-2026-01-01",'foreign-1'},"archive disparue non retirée")
+            # autre nick du rc : ses archives et celles de s1 ne sont pas mesurées (couvertes par un GLOB_ARCH du rc)
+            _s123_log(c); _q_run(b.index,'s2'); lg=_s123_log(c)
+            ex(not [l for l in lg if l.startswith('info --json ::')],f"mesures de s2 (tailles reprises de s1, même rc et même dépôt) : {lg}")
+            ex({r[1]:r[4] for r in _s123_tables(b,'s2','repo_archive')}.get('foreign-1'),"tailles de foreign-1 non reprises dans s2")
+            ex(_s123c(b.db.get_diff_db('s2')).execute("SELECT comment FROM archive_stats WHERE nick='s2'").fetchall()==[('de s2',)],"commentaire de s2 (borg info de l'Index normal)")
+            # Storage -j : repo_key de chaque dépôt = _repo_key(repo_id)
+            sj=json.loads(_q_run(b.storage,'s1,s2',as_json=True))
+            rk=[r.get('repo_key') for st in sj['storages'] for r in st['repos']]
+            ex(rk==[_repo_key('local|'+os.path.realpath(c['repo']))] and rk[0]==_s123_tables(b,'s1','repo_scan')[0][0],f"repo_key de Storage : {rk}")
+            if errs: print("  "+repr({'123a':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
+        def _s123_glob_borg():
+            """Story 123a (revue 2, #35) : `_glob_matcher` comparé à ce que borg 1.2 sélectionne VRAIMENT avec `--glob-archives` (motifs
+            simples, marqueur, préfixes `sh:`/`fm:`/`re:` qui ne sont pas des styles en 1.2.6, crochets, casse) sur un dépôt réel."""
+            d=os.path.join(tmp,'depot123g'); os.makedirs(os.path.join(d,'src'),exist_ok=True); errs=[]
+            repo=os.path.join(d,'repo'); bb=os.path.join(d,'bb'); env=_rb_env(bb,BORG_PASSPHRASE='pw-g'); H=socket.gethostname().split('.')[0]
+            def raw(*a):
+                r=subprocess.run([shutil.which('borg'),*a],env=env,capture_output=True,text=True,timeout=120)
+                if r.returncode not in (0,1): raise RuntimeError(f"borg {a[0]} : {r.stderr[-300:]}")
+                return r.stdout
+            raw('init','-e','repokey',repo)
+            names=['x-1','x-2','y-1','sh:x-1','fm:x-9','zx-1','X-1',f"{H}-1",'re:x-1']
+            for n in names: raw('create',f"{repo}::{n}",os.path.join(d,'src'))
+            for pat in ('x-*','sh:x-*','fm:x-*','sh:x-?','re:x-*','x-[12]','sh:*','*',f"{H}-*",'{hostname}-*','[xy]-1','X-*','x-?'):
+                got=sorted(raw('list','--short','--glob-archives',pat,repo).split())
+                m=BorgHelper._glob_matcher(pat); mine=sorted(n for n in names if m(n)) if m else None
+                if mine!=got: errs.append(f"{pat!r} : borg {got} matcher {mine}")
+            if BorgHelper._glob_matcher('{now}-*') is not None or BorgHelper._glob_matcher('{nosuch}') is not None: errs.append("marqueur instable ou inconnu interprété")
+            if errs: print("  "+repr({'123a':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
+        def _s123_depot_tranche():
+            """Story 123a : mesures d'un dépôt autonome (décor propre, aucun état d'un autre contrôle) — mesure interrompue puis reprise
+            sans re-mesurer ; échec de borg info noté (jamais compté, ordre : jamais tentées avant les échecs), réponse sans tailles =
+            échec, borg tué non compté et bilan imprimé ; fantôme ; Index -t à budget court."""
+            d=os.path.join(tmp,'depot123t'); os.makedirs(os.path.join(d,'src'),exist_ok=True); errs=[]
+            repo=os.path.join(d,'repo'); bb=os.path.join(d,'bb'); w=os.path.join(d,'borgw'); log=os.path.join(d,'borg.log'); failf=os.path.join(d,'failinfo')
+            _rb_wrapper(w,bb,f"echo \"$*\" >> {shlex.quote(log)}\n"
+                        f"if [ -e {shlex.quote(failf)} ] && [ \"$1\" = info ] && [[ \"$*\" == *'::fC'* ]]; then echo boom >&2; exit 2; fi\n")
+            env=_rb_env(bb,BORG_PASSPHRASE='pw-t')
+            def raw(*a):
+                r=subprocess.run([shutil.which('borg'),*a],env=env,capture_output=True,text=True,timeout=120)
+                if r.returncode not in (0,1): raise RuntimeError(f"borg {a[0]} : {r.stderr[-300:]}")
+            raw('init','-e','repokey',repo)
+            with open(os.path.join(d,'src','f'),'w') as f: f.write('x'*100)
+            raw('create','--comment','cown',f"{repo}::own-1",os.path.join(d,'src'))
+            for n in ('fA','fB','fC'): raw('create',f"{repo}::{n}",os.path.join(d,'src')); time.sleep(0.05)
+            rc=os.path.join(d,'rc')
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\n\n[t1]\nBORG_REPO={repo}\nBORG_PASSPHRASE=pw-t\nSER_NAME=s\nSER_LOGIN=x\nMOUNTPOINT={os.path.join(d,'mnt')}\n"
+                        f"BORG_ROOTBKP={os.path.join(d,'src')}\nDB_ENCRYPT=false\nEXCLUDE=--exclude-caches\nBORG_EXE={w}\nBORG_RELOCATED_REPO_ACCESS_IS_OK=yes\n"
+                        f"STORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nGLOB_ARCH=own-*\nBORG_ARCHNAME=own\n")
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache')); cfg=b.borg.cfgread('t1'); dpath=b.db.get_diff_db('t1'); b.db.ensure_diff_db(dpath,nick='t1')
+            hp=b.db.get_history_db('t1')
+            def calls(clear=False):
+                try:
+                    with open(log) as f: l=[x.rstrip('\n') for x in f if x.startswith('info --json ::')]
+                except OSError: l=[]
+                if clear and os.path.exists(log): os.unlink(log)
+                return l
+            q=lambda sql: _s123c(hp).execute(sql).fetchall()
+            own=[{'name':'own-1'}]
+            def done1():   # arrêt demandé une fois UNE archive mesurée (jamais pendant le borg info : il serait tué)
+                try: return q("SELECT count(*) FROM repo_archive WHERE original_size IS NOT NULL")[0][0]>=1
+                except sqlite3.Error: return False
+            plan={}; r=b._repo_survey('t1',cfg,dpath,own,0,done1,plan)
+            if r is not None or len(calls())!=1 or plan.get('survey_n')!=1: errs.append(f"1re passe : {r} {calls()} {plan}")
+            plan2={}; r=b._repo_survey('t1',cfg,dpath,own,0,lambda: False,plan2)
+            tot=calls()
+            if r is not None or sorted(tot)!=sorted(set(tot)) or len(tot)!=3: errs.append(f"2e passe : doublon, oubli ou erreur {tot}")
+            # échec de borg info (fC) : noté, jamais écrit de tailles, bilan sur les autres ; puis ordre : jamais tentée (fOld, plus ancienne) avant l'échec
+            _s123c(hp).execute("UPDATE repo_archive SET original_size=NULL,compressed_size=NULL,deduplicated_size=NULL,nfiles=NULL,measure_failed_at=NULL")
+            raw('create','--timestamp','2020-01-01T00:00:00',f"{repo}::fOld",os.path.join(d,'src'))
+            open(failf,'w').close(); calls(True)
+            plan3={}; r=b._repo_survey('t1',cfg,dpath,own,0,lambda: False,plan3)   # relevé mis à jour (fOld), mesures : fC échoue, les autres réussissent
+            fc=q("SELECT original_size,measure_failed_at FROM repo_archive WHERE archive='fC'")[0]
+            if fc[0] is not None or fc[1] is None: errs.append(f"échec non noté : {fc}")
+            if q("SELECT count(*) FROM repo_archive WHERE original_size IS NOT NULL")[0][0]!=3: errs.append("les autres archives non mesurées malgré l'échec de fC")
+            os.unlink(failf)
+            # fC échoué (tailles NULL, échec noté) : repasse après les jamais tentées
+            _s123c(hp).execute("UPDATE repo_archive SET original_size=NULL,measure_failed_at=NULL,covered_at=NULL")
+            _s123c(hp).execute("UPDATE repo_archive SET measure_failed_at='2020-06-01 00:00:00' WHERE archive='fB'"); _s123c(hp).execute("UPDATE repo_archive SET measure_failed_at='2020-01-01 00:00:00' WHERE archive='fOld'")
+            rk1=_s123_tables(b,'t1','repo_scan')[0][0]
+            order=[n for n,_t in b.db.repo_unmeasured('t1',rk1,hp) if n!='own-1']
+            if order!=['fC','fA','fOld','fB']: errs.append(f"ordre jamais tentées, puis échecs du plus ancien au plus récent : {order}")
+            # délai de reprise : un échec de moins de 24 h n'est pas retenté ; une archive marquée couverte non plus (24 h)
+            _s123c(hp).execute("UPDATE repo_archive SET measure_failed_at=datetime('now') WHERE archive='fB'"); _s123c(hp).execute("UPDATE repo_archive SET covered_at=datetime('now') WHERE archive='fA'")
+            order=[n for n,_t in b.db.repo_unmeasured('t1',rk1,hp) if n!='own-1']
+            if order!=['fC','fOld']: errs.append(f"échec récent ou archive couverte retentée : {order}")
+            _s123c(hp).execute("UPDATE repo_archive SET measure_failed_at=datetime('now','-2 days'),covered_at=datetime('now','-2 days') WHERE archive IN ('fB','fA')")
+            if sorted(n for n,_t in b.db.repo_unmeasured('t1',rk1,hp) if n!='own-1')!=['fA','fB','fC','fOld']: errs.append("échec ou couverture de plus de 24 h non rouverts")
+            _s123c(hp).execute("UPDATE repo_archive SET measure_failed_at=NULL,covered_at=NULL")
+            # réponse sans tailles : échec, rien d'écrit, non compté comme mesure ; borg tué : non compté, bilan imprimé
+            _s123c(hp).execute("UPDATE repo_archive SET original_size=NULL,measure_failed_at=NULL")
+            orig=b.borg.boex; n_info=[0]
+            def fake(nick,arg,*a,**k):
+                rb=orig(nick,arg,*a,**k)
+                if arg[:2]==['info','--json'] and '::' in arg[2]:
+                    n_info[0]+=1
+                    if n_info[0]==1: rb['stdout'][0]['archives'][0].pop('stats',None)            # réponse sans « stats »
+                    elif n_info[0]==2: rb['stdout'][0]['archives'][0]['stats']={'nfiles':3}      # « stats » sans original_size
+                    elif n_info[0]==4: return {'killed':True,'stdout':[],'stderr':[],'exitcode':-15}
+                return rb
+            out=io.StringIO(); plan4={}
+            with mock.patch.object(b.borg,'boex',fake),contextlib.redirect_stdout(out),contextlib.redirect_stderr(out):
+                r=b._repo_survey('t1',cfg,dpath,own,0,lambda: False,plan4)
+            ns=q("SELECT count(*) FROM repo_archive WHERE original_size IS NOT NULL")[0][0]; nf=q("SELECT count(*) FROM repo_archive WHERE measure_failed_at IS NOT NULL")[0][0]
+            if r!='killed' or ns!=1 or nf!=2 or plan4.get('survey_n')!=3 or 'tailles de 1 archive(s)' not in out.getvalue(): errs.append(f"sans tailles / tué : {r} {ns} {nf} {plan4} {out.getvalue()[-300:]!r}")
+            # tranche à budget très court : jamais d'erreur ; le relevé, après le travail du nick, est sauté puis repris
+            _s123c(hp).execute("DELETE FROM repo_scan")
+            clk,jump=_s123_clock(); orig_step=b._index_survey_step
+            def step_after_work(*a,**k):   # échéance atteinte APRÈS le travail du nick, avant le relevé
+                jump[0]+=1e6; return orig_step(*a,**k)
+            with clk,mock.patch.object(b,'_index_survey_step',step_after_work):
+                o=_q_run(b.index,'t1',budget=1e5,natures=['stats'])
+            # le travail du nick (borg info de la tranche) a écrit le commentaire dans CET appel, relevé coupé : seul le chemin de la tranche a pu l'écrire
+            cown=_s123c(dpath).execute("SELECT comment FROM archive_stats WHERE archive='own-1'").fetchall()
+            if cown!=[('cown',)]: errs.append(f"commentaire écrit par la tranche (travail du nick avant le relevé coupé) : {cown}")
+            if 'Traceback' in o or q("SELECT count(*) FROM repo_scan")[0][0]: errs.append(f"tranche à échéance dépassée : relevé fait malgré l'échéance ou erreur {o[-200:]!r}")
+            _q_run(b.index,'t1',budget=1e5,natures=['stats'])
+            if not q("SELECT count(*) FROM repo_scan")[0][0]: errs.append("tranche suivante : relevé non fait")
+            # fantôme : ni borg, ni écriture dans history.db (AD-7)
+            calls(True); open(log,'w').close(); r=b._repo_survey('t1',cfg,dpath+_SHADOW_SUFFIX,own,0,lambda: False,{})
+            if r is not None or os.path.getsize(log): errs.append(f"fantôme : {r}, borg lancé")
+            if errs: print("  "+repr({'123a':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
+        def _s123_ancien_schema():
+            """Story 123a : bases d'un ancien schéma — diff.db sans archive_stats.comment, history.db sans repo_archive/repo_scan :
+            écrivains et lecteurs sans erreur (ajouts purs), colonne et tables créées par l'écrivain, rien sans lui."""
+            d=os.path.join(tmp,'s123-old'); os.makedirs(d,exist_ok=True); errs=[]
+            rc=os.path.join(d,'rc')
+            with open(rc,'w') as f: f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\n\n[o1]\nBORG_REPO=/r\nBORG_PASSPHRASE=pw\nSER_NAME=s\nGLOB_ARCH=s-*\nMOUNTPOINT=/m\nDB_ENCRYPT=false\n\n")
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            dp=b.db.get_diff_db('o1'); os.makedirs(os.path.dirname(dp),exist_ok=True)
+            c=_s123c(dp)
+            c.execute("CREATE TABLE archive_stats (nick TEXT NOT NULL, archive TEXT NOT NULL, archive_date TEXT, duration REAL, original_size INTEGER, "
+                      "compressed_size INTEGER, deduplicated_size INTEGER, nfiles INTEGER, PRIMARY KEY (nick, archive))")
+            c.execute("INSERT INTO archive_stats VALUES ('o1','A','2026-01-01',1,2,3,4,5)"); c.commit(); c.close()
+            hp=b.db.history_path('o1',writer=True)   # écrivain : même chemin que get_history_db, base jamais migrée ici
+            old=_HISTORY_SCHEMA[:_HISTORY_SCHEMA.index("    CREATE TABLE IF NOT EXISTS repo_archive")]
+            c=_s123c(hp); c.executescript(old); c.commit(); c.close()
+            try:
+                # lecteurs : colonne et tables absentes tolérées, rien créé
+                ex=b.db.repo_unmeasured('o1','k',hp)
+                if ex: errs.append(f"repo_unmeasured sur base d'avant : {ex}")
+                if b.db.get_archive_measures('o1')!={}: errs.append("lecteur")
+                # écrivain d'avant (commentaire inconnu) : ligne écrite, requête d'avant
+                b.db.store_archive_stats('o1','B','2026-02-01',1,2,3,4,5,dp,comment='x')
+                n=b.db.fill_archive_comments('o1',[('A','ca')],dp)
+                cols=[r[1] for r in _s123c(dp).execute("PRAGMA table_info(archive_stats)")]
+                if 'comment' in cols or n!=0: errs.append(f"colonne créée par un lecteur ou remplissage sans colonne : {cols} {n}")
+                # écrivain (ensure_diff_db) : colonne ajoutée, lignes intactes, commentaires remplis sans écraser
+                b.db.ensure_diff_db(dp,nick='o1')
+                b.db.store_archive_stats('o1','B','2026-02-01',1,2,3,4,5,dp,comment='cb')
+                b.db.store_archive_stats('o1','B','2026-02-01',1,2,3,4,6,dp)   # sans commentaire : jamais écrasé par NULL
+                n=b.db.fill_archive_comments('o1',[('A','ca'),('B','autre')],dp)
+                rows=dict(_s123c(dp).execute("SELECT archive,comment FROM archive_stats").fetchall())
+                if rows!={'A':'ca','B':'cb'} or n!=1: errs.append(f"commentaires : {rows} {n}")
+                if _s123c(dp).execute("SELECT nfiles FROM archive_stats WHERE archive='B'").fetchone()[0]!=6: errs.append("ligne B non mise à jour")
+                # history.db : tables créées par l'écrivain, ligne écrite, un nom réutilisé (autre date) repart sans tailles
+                if not b.db.store_repo_survey('o1','K',[('X','t1','c1'),('Y','t1',None)],hp): errs.append("store_repo_survey")
+                b.db.store_repo_archive_sizes('o1','K','X',{'original_size':1,'compressed_size':2,'deduplicated_size':3,'nfiles':4},hp)
+                if not b.db.store_repo_archive_sizes('o1','K','Y',{'original_size':5,'compressed_size':6,'deduplicated_size':7,'nfiles':8},hp): errs.append("tailles de Y non écrites")
+                if b.db.store_repo_archive_sizes('o1','K','absente',{'original_size':1},hp): errs.append("UPDATE sans ligne compté comme écrit")
+                if b.db.store_repo_archive_sizes('o1','K','Y',{'original_size':1},hp,archive_time='autre-date'): errs.append("tailles reprises malgré une date différente")
+                sc0=_s123c(hp).execute("SELECT scanned_at FROM repo_scan WHERE repo_key='K'").fetchone()
+                _s123c(hp).execute("UPDATE repo_scan SET scanned_at='2000-01-01 00:00:00'"); _s123c(hp).execute("UPDATE repo_archive SET seen_at='2000-01-01 00:00:00'")
+                b.db.store_repo_survey('o1','K',[('X','t1','c1'),('Y','t2',None)],hp)   # Y : date changée -> tailles remises à NULL ; X inchangée : non réécrite
+                got=_s123c(hp).execute("SELECT archive,archive_time,original_size,compressed_size,nfiles,comment,seen_at FROM repo_archive WHERE repo_key='K' ORDER BY 1").fetchall()
+                if [g[:6] for g in got]!=[('X','t1',1,2,4,'c1'),('Y','t2',None,None,None,None)]: errs.append(f"repo_archive (date changée) : {got}")
+                if got[0][6]!='2000-01-01 00:00:00' or got[1][6]=='2000-01-01 00:00:00': errs.append(f"lignes réécrites ou non : {got}")
+                if _s123c(hp).execute("SELECT scanned_at FROM repo_scan WHERE repo_key='K'").fetchone()==('2000-01-01 00:00:00',): errs.append("scanned_at non mis à jour")
+                b.db.store_repo_survey('o1','K',[('X','t1',None),('Y','t2','cy')],hp)   # relevé sans commentaire : jamais d'écrasement ; commentaire nouveau : écrit
+                got=_s123c(hp).execute("SELECT archive,comment FROM repo_archive ORDER BY 1").fetchall()
+                if got!=[('X','c1'),('Y','cy')]: errs.append(f"commentaires du relevé : {got}")
+                b.db.store_repo_survey('o1','autre',[('Z','t1','c')],hp)   # autre BORG_REPO : les lignes de K sont retirées
+                got=_s123c(hp).execute("SELECT repo_key,archive FROM repo_archive").fetchall(); sc=_s123c(hp).execute("SELECT repo_key FROM repo_scan ORDER BY 1").fetchall()
+                if got!=[('autre','Z')] or sc!=[('autre',)]: errs.append(f"autre repo_key : {got} {sc}")
+                if b.db.drop_repo_archives('o1','autre',[],hp)!=0 or b.db.drop_repo_archives('o1','autre',['Q'],hp)!=1: errs.append("drop_repo_archives (vide : rien ; absente de la liste : retirée)")
+                b.db.store_repo_survey('o1','autre',[],hp)   # relevé vide RÉUSSI : plus d'archive, scanned_at posé
+                got=_s123c(hp).execute("SELECT repo_key,archive FROM repo_archive").fetchall(); sc=_s123c(hp).execute("SELECT repo_key FROM repo_scan ORDER BY 1").fetchall()
+                if got or sc!=[('autre',)]: errs.append(f"relevé vide : {got} {sc}")
+                # fill sans NULL : aucune écriture — verrou d'écriture RÉEL tenu par une autre connexion : rend 0 sans attendre (borné à 5 s)
+                stm=[]; real_open=_open_db
+                def traced(*a,**k):
+                    c=real_open(*a,**k); c.set_trace_callback(stm.append); return c
+                with mock.patch.dict(globals(),{'_open_db':traced}): n=b.db.fill_archive_comments('o1',[('A','zz')],dp)
+                if n!=0 or not stm or any(x.lstrip().upper().startswith(('UPDATE','BEGIN','INSERT','DELETE')) for x in stm): errs.append(f"fill sans NULL : écriture ou verrou pris : {n} {stm}")
+                # une base écrite par 1.0.229 reste lisible par le code d'avant : INSERT par noms de colonnes (archive_stats)
+                _s123c(dp).execute("INSERT INTO archive_stats (nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles) "
+                                   "VALUES ('o1','C','2026-03-01',1,2,3,4,5)")
+                got=_s123c(dp).execute("SELECT archive,comment FROM archive_stats ORDER BY 1").fetchall()
+                if got!=[('A','ca'),('B','cb'),('C',None)]: errs.append(f"INSERT de l'ancien code : {got}")
+            except Exception as e: errs.append(f"{type(e).__name__}: {e}")
+            if errs: print("  "+repr({'123a':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
+        def _s123_perimetre():
+            """Story 123a (revue 1, 2) : périmètre des mesures sur vrai borg — motif GLOB_ARCH avec marqueur `{hostname}`
+            (sémantique de borg), nick d'un autre dépôt ignoré, nick sans filtre / marqueur instable / dépôt à marqueur couvrant tout, nom
+            d'archive à accolades littéral, plafond par appel, tailles reprises d'un autre nick sans borg, aucune mesure en Index ciblé
+            (measure=False), relevé fait une fois par plan, identité illisible, relevé tué (échéance) puis repris, nettoyage après Prune."""
+            d=os.path.join(tmp,'depot123p'); os.makedirs(d,exist_ok=True); errs=[]
+            src=os.path.join(d,'src'); os.makedirs(src,exist_ok=True)
+            with open(os.path.join(src,'f.txt'),'w') as f: f.write('contenu '*100)
+            ra=os.path.join(d,'ra'); rb_=os.path.join(d,'rb'); bb=os.path.join(d,'bb'); w=os.path.join(d,'borgw'); log=os.path.join(d,'borg.log'); slow=os.path.join(d,'slow'); failf=os.path.join(d,'failcomment')
+            _rb_wrapper(w,bb,f"echo \"$*\" >> {shlex.quote(log)}\n"
+                        f"if [ -e {shlex.quote(slow)} ] && [ \"$1\" = list ] && [[ \"$*\" == *'{{comment}}'* ]]; then sleep 8 </dev/null >/dev/null 2>&1; fi\n"
+                        f"if [ -e {shlex.quote(failf)} ] && [ \"$1\" = list ] && [[ \"$*\" == *'{{comment}}'* ]]; then echo boom >&2; exit 2; fi\n")
+            env=_rb_env(bb,BORG_PASSPHRASE='pw-p')
+            def raw(*a):
+                r=subprocess.run([shutil.which('borg'),*a],env=env,capture_output=True,text=True,timeout=120)
+                if r.returncode not in (0,1): raise RuntimeError(f"borg {a[0]} : {r.stderr[-300:]}")
+            H=socket.gethostname().split('.')[0]
+            for rp_ in (ra,rb_): raw('init','-e','repokey',rp_)
+            for n in (f"{H}-a-1",'p2-1','foreignA','foreignB-{{x}}','foreignC'): raw('create',f"{ra}::{n}",src); time.sleep(0.05)
+            for n in ('b-1','foreignZ'): raw('create',f"{rb_}::{n}",src)
+            def rc_for(tag,nicks):
+                rc=os.path.join(d,f'rc-{tag}')
+                with open(rc,'w') as f:
+                    f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache-'+tag)}\n\n")
+                    for nk,repo,glob in nicks:
+                        f.write(f"[{nk}]\n"+(f"BORG_REPO={repo}\n" if repo else "")+f"BORG_PASSPHRASE=pw-p\nSER_NAME=s\nSER_LOGIN=x\nMOUNTPOINT={os.path.join(d,'mnt')}\n"
+                                f"BORG_ROOTBKP={src}\nDB_ENCRYPT=false\nEXCLUDE=--exclude-caches\nBORG_EXE={w}\nBORG_RELOCATED_REPO_ACCESS_IS_OK=yes\n"
+                                f"STORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_ARCHNAME={nk}\n"+(f"GLOB_ARCH={glob}\n" if glob else "")+"\n")
+                os.chmod(rc,0o600); return BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache-'+tag))
+            def lg(clear=True):
+                try:
+                    with open(log) as f: l=[x.rstrip('\n') for x in f]
+                except OSError: l=[]
+                if clear and l: os.unlink(log)
+                return l
+            infos=lambda l: sorted(x.split('::',1)[1] for x in l if x.startswith('info --json ::'))
+            surveys=lambda l: [x for x in l if x.startswith('list --json') and '{comment}' in x]
+            base=[('p1',ra,'{hostname}-a-*'),('p2',ra,'p2-*'),('p3',rb_,'*')]
+            saved=_REPO_MEASURE_MAX
+            try:
+                b=rc_for('1',base); lg()
+                # plafond de 2 par appel : les plus récentes d'abord ; le marqueur {hostname} de p1 et le motif de p2 couvrent leurs archives
+                globals()['_REPO_MEASURE_MAX']=2
+                o=_q_run(b.index,'p2'); l1=lg()
+                if infos(l1)!=['foreignB-{{x}}','foreignC']: errs.append(f"plafond/périmètre/littéral : {infos(l1)}")
+                if 'GLOB_ARCH absent' in o: errs.append("avertissement GLOB_ARCH absent pour un autre nick")
+                o=_q_run(b.index,'p2'); l2=lg()
+                if infos(l2)!=['foreignA']: errs.append(f"reprise de la mesure : {infos(l2)}")
+                globals()['_REPO_MEASURE_MAX']=saved
+                if not _s123c(b.db.get_history_db('p2')).execute("SELECT covered_at FROM repo_archive WHERE archive=?",(f"{H}-a-1",)).fetchone()[0]: errs.append("archive d'un frère non marquée couverte")
+                # tailles reprises d'un autre nick du rc sur ce dépôt : aucun borg info
+                _q_run(b.index,'p1'); l3=lg()
+                if infos(l3): errs.append(f"tailles non reprises de p2 : {infos(l3)}")
+                kp1=_s123_tables(b,'p1','repo_scan')[0][0]
+                sz={r[1]:r[4] for r in _s123_tables(b,'p1','repo_archive')}
+                if not (sz.get('foreignA') and sz.get('foreignB-{x}') and sz.get('foreignC') and sz.get(f"{H}-a-1") is None and sz.get('p2-1') is None): errs.append(f"tailles de p1 : {sz}")
+                # nettoyage après Prune/DelBkp : l'archive disparue quitte repo_archive
+                raw('delete',f"{ra}::foreignC"); _q_run(b._cleanup_index_after_prune,'p2')
+                if 'foreignC' in {r[1] for r in _s123_tables(b,'p2','repo_archive')}: errs.append("repo_archive : archive disparue non retirée après Prune/DelBkp")
+                # relevé une fois par plan (pause/reprise) ; measure=False : aucune mesure
+                b2=rc_for('2',base); cfg=b2.borg.cfgread('p2'); dp=b2.db.get_diff_db('p2'); b2.db.ensure_diff_db(dp,nick='p2'); lg()
+                plan={}; b2._repo_survey('p2',cfg,dp,[],0,lambda: False,plan,measure=False); b2._repo_survey('p2',cfg,dp,[],0,lambda: False,plan,measure=False); l=lg()
+                if len(surveys(l))!=1 or infos(l): errs.append(f"relevé par plan / measure=False : {l}")
+                b2._repo_survey('p2',cfg,dp,[],0,lambda: False,plan,measure=True); l=lg()
+                if len(surveys(l))!=0 or len(infos(l))!=2: errs.append(f"mesure après relevé : {l}")
+                hp2=b2.db.get_history_db('p2'); _s123c(hp2).execute("DELETE FROM repo_archive"); b2._repo_survey('p2',cfg,dp,[],0,lambda: False,plan,measure=False)
+                if _s123c(hp2).execute("SELECT count(*) FROM repo_archive").fetchone()[0]: errs.append("relevé par plan : relevé rangé une seconde fois dans le même plan")
+                # stop() déjà vrai : aucun borg lancé, 'killed'
+                b3=rc_for('3',base); cfg=b3.borg.cfgread('p2'); dp=b3.db.get_diff_db('p2'); b3.db.ensure_diff_db(dp,nick='p2'); lg()
+                r=b3._repo_survey('p2',cfg,dp,[],0,lambda: True,{})
+                if r!='killed' or lg(): errs.append(f"stop déjà vrai : {r}")
+                # couvre tout : nick sans filtre, motif re:, dépôt à marqueur (identité illisible), même rc
+                for tag,extra in (('4',[('p4',ra,None)]),('5',[('p5',ra,'{now}-x')]),('6',[('p6',os.path.join(d,'nul','{hostname}','r'),'p6-*')])):
+                    bx=rc_for(tag,base+extra); lg(); o=_q_run(bx.index,'p2'); lx=lg()
+                    if infos(lx) or not surveys(lx): errs.append(f"{extra[0][0]} devait tout couvrir : {infos(lx)} {len(surveys(lx))} relevé(s) {o[-200:]!r}")
+                # frère dont cfgread rend None, dépôt du nick indexé à marqueur : couvre tout
+                bx=rc_for('11',base); cfg=bx.borg.cfgread('p2'); orig=bx.borg.cfgread
+                sc=bx._repo_survey_scope('p2',cfg)
+                if not sc or sc[2]: errs.append(f"témoin : le rc de base ne couvre pas tout : {sc}")   # sans frère illisible : p1 et p2 seulement, p3 d'un autre dépôt
+                with mock.patch.object(bx.borg,'cfgread',side_effect=lambda n,debug=0: None if n=='p3' else orig(n,debug)):
+                    sc=bx._repo_survey_scope('p2',cfg)
+                if not sc or not sc[2]: errs.append(f"frère à cfgread None : {sc}")
+                bx=rc_for('14',base+[('p7',None,'x-*')]); sc=bx._repo_survey_scope('p2',bx.borg.cfgread('p2'))   # frère sans BORG_REPO : identité illisible
+                if not sc or not sc[2]: errs.append(f"frère à identité illisible (exception) : {sc}")
+                bx=rc_for('6',base+[('p6',os.path.join(d,'nul','{hostname}','r'),'p6-*')]); sc=bx._repo_survey_scope('p6',bx.borg.cfgread('p6'))
+                if not sc or not sc[2]: errs.append(f"dépôt du nick indexé à marqueur : {sc}")
+                # nettoyage après Prune d'un nick SANS filtre : l'archive disparue quitte repo_archive
+                bx=rc_for('4',base+[('p4',ra,None)]); lg(); _q_run(bx.index,'p4'); l=lg()
+                wl=[x for x in l if x.startswith('list --json') and '--glob-archives' not in x]   # nick sans filtre : liste initiale SANS --format, relevé formaté après
+                if len(wl)!=2 or '{comment}' in wl[0] or '{comment}' not in wl[1]: errs.append(f"nick sans filtre : listes {wl}")
+                raw('delete',f"{ra}::foreignA"); lg(); _q_run(bx._cleanup_index_after_prune,'p4')
+                if any('{comment}' in x for x in lg()): errs.append("nettoyage après Prune : liste au format du relevé (coût avant le besoin)")
+                if 'foreignA' in {r[1] for r in _s123_tables(bx,'p4','repo_archive')}: errs.append("nick sans filtre : archive disparue non retirée après Prune/DelBkp")
+                # Index ciblé et Bkp (Index de fin) : le relevé est fait, aucun borg info malgré des archives étrangères non mesurées
+                bt=rc_for('9',base); lg(); _q_run(bt.index,"p2",target_archive="p2-1"); l=lg()
+                if infos(l) or not surveys(l): errs.append(f"Index ciblé : {infos(l)} {len(surveys(l))} relevé(s)")
+                lg(); _q_run(bt.backup,'p2'); l=lg()
+                if infos(l) or not surveys(l): errs.append(f"Bkp et son Index de fin : {infos(l)} {len(surveys(l))} relevé(s)")
+                # identité de dépôt du nick illisible (BORG_REPO absent) : aucun borg, avertissement
+                b7=rc_for('7',[('p7',None,'x-*')]); cfg=b7.borg.cfgread('p7'); dp=b7.db.get_diff_db('p7'); lg()
+                o=_q_run(b7._repo_survey,'p7',cfg,dp,[],0,lambda: False)
+                if lg() or 'identité du dépôt illisible' not in o: errs.append(f"scope None : {o[-200:]!r}")
+                # relevé tué par l'échéance puis repris : jamais de repo_scan avant la reprise, un seul relevé de plus
+                b8=rc_for('8',base); open(slow,'w').close(); lg()
+                clk,jump=_s123_clock(); orig_bx=b8.borg.boex
+                def bx_cut(nick,arg,*a,**k):   # échéance atteinte au lancement du relevé (borg ralenti à 8 s : encore vivant au premier sondage de stop())
+                    if '{comment}' in ' '.join(arg): jump[0]+=1e6
+                    return orig_bx(nick,arg,*a,**k)
+                with clk,mock.patch.object(b8.borg,'boex',bx_cut): o=_q_run(b8.index,'p2',budget=1e5,natures=['stats'])
+                l=lg(); os.unlink(slow)
+                hp=b8.db.get_history_db('p2')
+                if os.path.exists(hp) and _s123c(hp).execute("SELECT count(*) FROM repo_scan").fetchone()[0]: errs.append("repo_scan posé par un relevé tué")
+                if len(surveys(l))!=1 or 'Traceback' in o: errs.append(f"relevé tué : {len(surveys(l))} {o[-200:]!r}")
+                if _s123c(b8.db.get_diff_db('p2')).execute("SELECT count(*) FROM archive_stats WHERE archive='p2-1'").fetchone()[0]!=1: errs.append("le travail du nick (archive_stats de p2-1) n'a pas précédé le relevé coupé")
+                o=_q_run(b8.index,'p2',budget=1e5,natures=['stats']); l=lg()
+                if len(surveys(l))!=1 or not _s123c(hp).execute("SELECT count(*) FROM repo_scan").fetchone()[0]: errs.append(f"reprise du relevé : {len(surveys(l))} {o[-200:]!r}")
+                # le rapprochement a besoin de la liste du dépôt entier (archive sortie de la liste filtrée) : UN seul borg list formaté, partagé avec le relevé ;
+                # liste en échec : le relevé ne la retente pas
+                b10=rc_for('10',base); raw('create',f"{ra}::{H}-a-2",src); raw('create',f"{ra}::{H}-a-3",src); lg(); _q_run(b10.index,'p1'); lg()
+                raw('delete',f"{ra}::{H}-a-2"); _q_run(b10.index,'p1'); l=lg()
+                if len(surveys(l))!=1: errs.append(f"liste du rapprochement non partagée avec le relevé : {len(surveys(l))} liste(s) formatée(s) {l}")
+                open(failf,'w').close(); raw('delete',f"{ra}::{H}-a-3"); _q_run(b10.index,'p1'); l=lg(); os.unlink(failf)
+                if len(surveys(l))!=1: errs.append(f"liste du rapprochement en échec : le relevé l'a retentée ({len(surveys(l))} listes) {l}")
+                # pause : les drapeaux du relevé sont remis à zéro, le relevé est relu à la reprise
+                b12=rc_for('12',base); orig_pass=b12._index_pass; npass=[0]
+                def one_pause(nick,debug,db_path,force,target,plan):
+                    npass[0]+=1
+                    if npass[0]==1: plan['survey_listed']=plan['survey_ok']=plan['survey_measured']=True; return 'interrupted'
+                    return orig_pass(nick,debug,db_path,force,target,plan)
+                lg()
+                with mock.patch.object(b12,'_index_pass',one_pause): _q_run(b12.index,'p2')
+                l=lg()
+                if npass[0]!=2 or len(surveys(l))!=1: errs.append(f"pause : relevé non relu à la reprise ({npass[0]} passes, {len(surveys(l))} relevé(s))")
+            finally: globals()['_REPO_MEASURE_MAX']=saved
+            if errs: print("  "+repr({'123a':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
         def _repo_stats_real_borg():
             """1.0.136 (deferred-work point 9) : capture repo_stats de backup()/prune() sur un VRAI dépôt borg jetable —
             vérifie l'enchaînement réel (borg create/prune/compact/info --json, format de la réponse de CETTE
@@ -40684,6 +41517,11 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data,env=env).returncode)
             return ok1 and ok2
         _rbc("rapprochement réel : borg delete du milieu puis de la plus ancienne + Index -> paires/FileHist sans archive absente, graphiques gardés (pruned)",_reconcile_real_borg)
         _rbc("repo_stats + mesures par archive : Bkp (avec et sans Index) puis Prune réels -> points bkp/bkp/prune, mesures écrites puis purgées",_repo_stats_real_borg)
+        _rbc("dépôt (story 123a) : relevé du dépôt entier à l'Index — 3 familles d'archives, tailles des étrangères mesurées une fois, commentaires (Bkp, NULL rempli), disparue retirée, relevé en échec sans retrait, 2e nick, Storage -j repo_key",_s123_depot_reel)
+        _rbc("dépôt (story 123a) : périmètre des mesures — motifs à marqueur et sh:, autre dépôt, nick sans filtre, plafond, tailles reprises, Index ciblé, relevé tué puis repris, nettoyage après Prune",_s123_perimetre)
+        _rbc("dépôt (story 123a) : _glob_matcher comparé à ce que borg 1.2 sélectionne avec --glob-archives (marqueur, préfixes sh:/fm:/re: littéraux, crochets, casse)",_s123_glob_borg)
+        _rbc("dépôt (story 123a) : mesure des archives étrangères interrompue puis reprise sans re-mesurer ; Index -t à budget court",_s123_depot_tranche)
+        check("dépôt (story 123a) : base d'un ancien schéma — colonne archive_stats.comment et tables repo_archive/repo_scan ajoutées par l'écrivain, lecteurs tolérants, commentaire jamais écrasé par NULL",_s123_ancien_schema)
         def _inchanges_real_borg():
             """1.0.157 (story 20, A25) : garde sur un VRAI dépôt borg jetable (jamais une copie) des faits de borg sur lesquels
             repose « Inchangés » : nfiles (borg create --json) = entrées '-' de borg list (ni répertoires, ni lien, ni fifo) ;

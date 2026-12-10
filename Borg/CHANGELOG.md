@@ -1,5 +1,31 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.229 — Vue par dépôt, données (story 123a) : commentaire d'archive, relevé du dépôt entier à l'Index, `repo_key` de `Storage -j` — 2026-12-10
+
+Première des trois stories de la vue par dépôt de borgHelperWWW (123a données, 123b page `/depot/<id>`, 123c suppression multiple) ; aucune page,
+route WWW ni suppression ici. Mesuré sur borg 1.2.6 (`work/s123/m1/`) : `borg list --json --format '{comment}{end}'` sans motif rend, par archive,
+`name`, `start`/`time`, `comment` (chaîne vide si aucun), `end` ; `borg info --json ::<nom>` rend `comment`, `duration` et `stats` (original,
+compressed, dédupliquée, nfiles). Borg 1.4.x non mesuré (absent de cette machine).
+
+- **`archive_stats.comment`** (diff.db, ajout pur par `_add_columns_locked`, `DIFF_DB_SCHEMA_VERSION` inchangée) : écrit au Bkp (`borgHelper run <id>`),
+  par le `borg info` de l'Index (les deux chemins) et rempli, pour les archives déjà en base, par le relevé ci-dessous (colonne NULL seulement : un
+  commentaire déjà gardé n'est jamais réécrit, ni écrasé par NULL). Un borgHelper 1.0.228 sur une base écrite par 1.0.229 n'y voit rien (INSERT par noms).
+- **Relevé du dépôt entier à chaque Index d'un nick** (normal, `-t`, Index de fin de Bkp, NOIDX compris) : APRÈS le travail propre du nick (sous `-t`, sauté si l'échéance est atteinte), UN `borg list --json --format '{comment}{end}'` sans motif
+  par appel d'`index()` — un `borg list` de plus pour tout nick (la liste initiale d'un nick sans filtre reste au manifeste seul ; reprise de la liste formatée du rapprochement seulement si elle existe ; pas refait après une pause ; `stop` testé avant), après le `borg list` filtré et le rapprochement. Rangé dans la `history.db` du nick indexé : tables `repo_archive` (nom, date, commentaire,
+  tailles) et `repo_scan` (`scanned_at`), clé `repo_key` = `_repo_key(repo_id)` (dépôt local résolu par `realpath`, sans df). Archive disparue du relevé :
+  retirée ; relevé en échec : avertissement, rien retiré, Index inchangé ; dépôt vide : `scanned_at` posé, aucune ligne. Jamais pour un fantôme.
+- **Tailles des archives hors de tout `GLOB_ARCH`** du rc sur ce dépôt (celles des nicks sont dans `archive_stats`) : motifs lus comme borg
+  (`{hostname}`… développés ; `sh:`/`fm:`/`re:` littéraux, mesuré sur borg 1.2.6) ; marqueur instable ou inconnu, nick sans filtre ou dont l'identité de dépôt est illisible
+  (tunnel non résolu, montage qui ne répond pas, `{…}` dans le chemin) = tout couvert, aucune mesure. Tailles d'abord reprises, sans borg, de la
+  `history.db` d'un autre nick du rc sur le même dépôt ; sinon `borg info --json ::<nom littéral>`, une par archive, les plus récentes d'abord,
+  au plus 20 par appel d'`index()` (`_REPO_MEASURE_MAX`, reprise à l'Index suivant), jamais dans un Index ciblé ou de fin de Bkp ; chaque nick
+  d'un rc mesure donc une fois par rc (les autres reprennent) — mais l'archive d'un nick d'un AUTRE rc sur le même dépôt est mesurée. En échec :
+  réponse sans tailles ou échec : noté (`measure_failed_at`), jamais tentées d'abord puis l'échec le plus ancien, un échec de moins de 24 h n'étant pas retenté ; archives trouvées couvertes par un frère marquées 24 h (`covered_at`). Deux Index parallèles peuvent mesurer deux fois. Un nom d'archive réutilisé (date différente) repart sans tailles.
+- **`Storage -j`** : `repo_key` par dépôt (`repos[].repo_key`).
+- **Écritures** : seules les lignes changées de `repo_archive` (`repo_scan.scanned_at` toujours) ; `fill_archive_comments` sans NULL n'écrit rien ; lignes d'un autre `repo_key` du nick retirées ; archives disparues retirées aussi après Prune/DelBkp.
+- **Coût** : un `borg list` du dépôt entier de plus par appel d'`index()`, plus au plus 20 `borg info` par appel pour les archives étrangères non encore mesurées (par rc).
+- **Sortie** : une ligne de plus, `<nick>: tailles de N archive(s) hors GLOB_ARCH enregistrées (page Dépôt)` (stdout de l'Index, relayée par borgHelperWWW).
+
 ## borgHelper 1.0.228, borgHelperWWW 1.39.0, UI 1.31.1, SW 1.6.0 — Report pendant un Bkp : l'historique est toujours rendu ; marqueur vivant = en cours ; Bkp en cours sans archive en base — 2026-12-09
 
 Story 122 (note de l'utilisateur du 2026-11-16, décisions du 2026-11-18). Reproduction sur borg 1.2.6 : Report affichait l'historique quand il

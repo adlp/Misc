@@ -2314,6 +2314,12 @@ est retirée des diffs, snapshots, statistiques et mesures : `TreeHist`, `FileHi
 `Search` et la restauration ne la proposent plus. Sa ligne de graphique est d'abord figée dans `history.db`, pour que
 les graphiques par archive couvrent `STATS_RETENTION_MONTHS` (13 mois) même avec une rétention d'archives de quelques
 semaines. Une liste d'archives vide (`GLOB_ARCH` erroné, dépôt vidé) ne retire rien et affiche un avertissement.
+Relevé du dépôt entier (1.0.229) : chaque `Index` (NOIDX compris : ces données sont celles de la page Dépôt, pas de l'index de chemins) fait aussi, après son travail propre, UN `borg list` du dépôt entier sans motif (coût : un `borg list` de plus) et range
+nom, date et commentaire de chaque archive dans la `history.db` du nick (support de la future page Dépôt) ; les archives hors de tout `GLOB_ARCH`
+du rc sont mesurées par un `borg info` chacune (au plus 20 par appel, reprises sans borg d'un autre nick du même rc, jamais dans un Index de fin de Bkp ;
+les archives d'un nick d'un AUTRE rc sur le même dépôt comptent comme étrangères et sont mesurées aussi). Un relevé en échec n'échoue pas l'Index et ne
+retire rien. Nouvelle ligne de sortie de l'Index (relayée par borgHelperWWW) : `<nick>: tailles de N archive(s) hors GLOB_ARCH enregistrées (page Dépôt)`.
+`Storage -j` : chaque dépôt porte `repo_key` (empreinte du dépôt, 24 hexa).
 Aucune écriture quand rien n'a disparu. Le premier `Index` de 1.0.140 retire aussi, une fois, les lignes de diff
 orphelines laissées par l'ancien nettoyage (archive du milieu supprimée : doublons, archive absente proposée).
 
@@ -2890,7 +2896,8 @@ JSON (tailles en octets, dates UTC de `repo_stats`) :
 ```json
 {"borghelper_version": "1.0.208", "storages": [{"storage": "backup@nas", "named": false, "nicks": ["sA", "sB", "sC"],
   "repos": [{"repo": "backup@nas:r1", "repo_id": "backup@nas|r1", "kind": "ssh", "named": false, "nicks": ["sA", "sB"],
-             "size": 140, "measured_at": "2026-04-01 00:00:00", "first_size": 100, "first_at": "2026-01-01 00:00:00"}, …],
+             "size": 140, "measured_at": "2026-04-01 00:00:00", "first_size": 100, "first_at": "2026-01-01 00:00:00",
+             "repo_key": "3f2a9c1d7e5b4a60c8d1e2f3"}, …],
   "measured_repos": 2, "size": 1440, "first_size": 1100, "growth": 340, "first_at": "2026-01-01 00:00:00",
   "last_at": "2026-04-01 00:00:00", "days": 90.0, "growth_per_month": 168}],
  "errors": {"srv": "BORG_REPO absent du rc"}}
