@@ -88,7 +88,7 @@ from borgHelper import (Version as BORGHELPER_VERSION, BorgRunner, BorgHelper, _
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.38.0"
+WWW_VERSION="1.39.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -994,6 +994,7 @@ def _bkp_status_watcher_pass_1():
                       file=sys.stderr,flush=True)
                 _send_bkp_push(nick,'start',None)
             _check_overdue(nick,db_path)
+            _check_long_bkp(nick)   # 1.39.0 (story 122, revue 1 row 2) : Bkp vivant anormalement long : une notification, pas un échec
         except (Exception,SystemExit) as e:
             # Un nick en erreur (DB corrompue, etc.) ne doit jamais aveugler les autres nicks de ce
             # passage — isolation par nick, le passage suivant réessaiera. SystemExit inclus (1.27.6) :
@@ -1154,8 +1155,10 @@ def _check_overdue(nick,db_path):
     Une alerte au franchissement du seuil, puis un rappel à chaque période MAX_AGE_BKP supplémentaire
     (2x, 3x...), jusqu'à la prochaine archive. Rien si aucune archive connue (1.35.0, story 118 : sauf nick SANS AUCUN Bkp réussi
     dont les Bkp trouvent le client absent — retard compté depuis la 1re tentative absente, charge `no_backup`), si un Bkp est en cours
-    (il peut simplement être long ; bloqué au-delà de BKP_STATUS_TIMEOUT, il est déjà traité en
-    échec ; 1.31.5 : au sens de Status, _bkp_state — vivant, en attente de l'Index, borg create orphelin ; un Bkp tué sans
+    (il peut simplement être long ; au-delà de BKP_STATUS_TIMEOUT il est traité en échec par le watcher SEULEMENT si son processus a
+    disparu — 1.39.0, story 122 : un Bkp dont le marqueur vit, processus prouvé un borgHelper … Bkp, reste « en cours » et suspend
+    l'alerte de retard ; au-delà de 4 x BKP_STATUS_TIMEOUT, _check_long_bkp le notifie « anormalement long » (une fois, sans échec) ;
+    1.31.5 : au sens de Status, _bkp_state — vivant, en attente de l'Index, borg create orphelin ; un Bkp tué sans
     rien de vivant ne suspend plus l'alerte), si l'envoi push est indisponible, ou si personne n'est abonné aux échecs de ce host —
     dans ces trois derniers cas l'alerte n'est PAS consommée : un abonnement pris pendant le retard
     reçoit l'alerte au passage suivant, pas seulement au rappel d'après."""
@@ -1195,6 +1198,64 @@ def _check_overdue(nick,db_path):
     _send_bkp_push(nick,'overdue','error',{'age_hours':round(age,1),'max_age_hours':max_age,
                                            'last_backup':str(archive_date),'reminder':level>1,
                                            'no_backup':True if nob else None})   # revue 2 row 25 : None omis (charge inchangée sinon)
+
+_LONG_BKP_FACTOR=4   # 1.39.0 (story 122, revue 1 row 2) : un Bkp VIVANT en cours depuis plus de 4 x BKP_STATUS_TIMEOUT (24 h par défaut) est « anormalement long »
+
+def _check_long_bkp(nick):
+    """1.39.0 (story 122, revue 1 row 2, décision de l'utilisateur) : Bkp VIVANT (au sens de Status, _bkp_state : marqueur dont le processus
+    est prouvé un borgHelper … Bkp, ou en attente de l'Index, ou sans suivi ; jamais l'orphelin) en cours depuis plus de 4 x BKP_STATUS_TIMEOUT
+    du nick (_LONG_BKP_FACTOR) : UNE notification push « Bkp <nick> en cours depuis X h (anormalement long) » par run (réservation
+    `<nick>#long` de overdue_alerts, clé = run_id du run (revue 2 R2-2) ; type d'abonnement « échec / retard »), SANS le déclarer en échec : ni ligne
+    bkp_status réclamée, ni Sentry `bkp_error`/`overdue` (un événement Sentry `long`, niveau warning, si SENTRY_ALERTS le contient : revue 3 décision 7), ni fin notifiée — la vraie fin d'un Bkp long est notifiée normalement. Un Bkp bloqué (borg pendu sur un
+    montage mort) mais vivant n'est donc plus jamais « échec » à 6 h (1.39.0), mais n'est plus silencieux non plus. Garde bon marché (revue 2
+    R2-3) : aucun marqueur vivant, ou le plus ancien plus jeune que le seuil -> rien de plus lu ; sinon bkp_state dans la sonde bornée (1 s). Envoi indisponible, notifications suspendues, personne d'abonné : réservation NON consommée (un abonnement
+    pris ensuite reçoit l'alerte au passage suivant), comme _check_overdue."""
+    if DIR_MODE and nick.partition(':')[0] in _RC['suspended']: return   # décision 10 : préfixe réattribué, alertes suspendues
+    bh,b=_bhn(nick)
+    limit_s=_LONG_BKP_FACTOR*_bkp_timeout(nick); limit_h=limit_s/3600
+    marks=bh.db.bkp_markers(b)
+    if not marks or time.time()-min(marks.values())<=limit_s: return   # revue 2 R2-3 : garde bon marché d'abord — le marqueur le plus ancien est plus jeune que le seuil : pas de bkp_state
+    # revue 2 R2-3 : bkp_state (parcours de /proc, verrou du dépôt local) dans la sonde bornée du watcher (1 s, une seule en vol par nick) — jamais le
+    # passage bloqué par un dépôt figé ; sonde figée ou en échec : rien ce passage-ci, le suivant réessaie
+    def probe():
+        # revue 3 row 32 ; revue 4 R4-3 : borgHelper < 1.0.228 (bkp_state sans with_run_id) — reconnu par la SIGNATURE (jamais par un TypeError levé dans bkp_state,
+        # qui garde son sort d'avant : avalé par la sonde bornée), dit UNE fois, jamais un silence
+        import inspect
+        try: ps=inspect.signature(bh.bkp_state).parameters
+        except (TypeError,ValueError): ps=None
+        if ps is not None and 'with_run_id' not in ps and not any(p_.kind is inspect.Parameter.VAR_KEYWORD for p_ in ps.values()):
+            _long_old_borghelper(); return None
+        r=bh.bkp_state(b,with_run_id=True)['bkp_running']
+        return r if isinstance(r,dict) else None
+    r=_bounded_probe('bkplong',nick,probe,lambda: None)
+    if not isinstance(r,dict) or r.get('orphelin') or not r.get('run_id'): return
+    try: started=datetime.datetime.strptime(r['started_at'],"%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except (KeyError,TypeError,ValueError): return
+    age_h=(datetime.datetime.now(datetime.timezone.utc)-started).total_seconds()/3600
+    if age_h<=limit_h: return
+    # revue 3 row 26 (décision 7 de l'utilisateur) : un événement Sentry « Bkp anormalement long » (niveau warning, SENTRY_ALERTS=long ou all — ni
+    # bkp_error ni overdue : ce n'est pas un échec) UNE fois par run, indépendant du push (sans abonné, un Bkp bloqué n'était signalé par aucun canal)
+    try: cfg=bh.borg.cfgread(b)
+    except Exception: cfg=None
+    if 'long' in _sentry_alert_kinds(cfg) and _overdue_claim(f"{nick}#longsentry",r['run_id'],1):
+        sentry_alert('long',nick,f"Bkp anormalement long — {nick} : en cours depuis {age_h:.0f} h (seuil {limit_h:g} h = {_LONG_BKP_FACTOR} x BKP_STATUS_TIMEOUT)",cfg,
+                     extra={'running_hours':round(age_h,1),'limit_hours':round(limit_h,1),'run_id':r['run_id']},level='warning',release=f"borgHelperWWW@{WWW_VERSION}")
+    if not _PYWEBPUSH_AVAILABLE or PUSH_VAPID_PRIVATE_KEY is None: return
+    if _push_muted(nick): return
+    if not _push_subscriptions_for(nick,'error'): return
+    if not _overdue_claim(f"{nick}#long",r['run_id'],1): return   # revue 2 R2-2 : clé = run_id (stable : started_at change quand la ligne remplace la date du marqueur)
+    print(f"[watcher] Bkp anormalement long : nick={nick} en cours depuis {age_h:.1f} h (seuil {limit_h:g} h = {_LONG_BKP_FACTOR} x BKP_STATUS_TIMEOUT) — "
+          "notification, pas un échec",file=sys.stderr,flush=True)
+    _send_bkp_push(nick,'long','error',{'running_hours':round(age_h,1),'limit_hours':round(limit_h,1),'started_at':r['started_at']})
+
+_LONG_OLD_WARNED=[False]
+def _long_old_borghelper():
+    """Revue 3 row 32 : borgHelperWWW 1.39.0 sur un borgHelper < 1.0.228 (`bkp_state` sans `with_run_id`) — l'alerte « anormalement long » (push et Sentry) est
+    muette ; une ligne de journal, une fois par processus (jamais à chaque passage du watcher). La règle « processus prouvé » du watcher manque aussi."""
+    if _LONG_OLD_WARNED[0]: return
+    _LONG_OLD_WARNED[0]=True
+    print(f"[watcher] alerte « Bkp anormalement long » muette : borgHelper trop ancien (bkp_state sans with_run_id : borgHelper >= 1.0.228 requis)",
+          file=sys.stderr,flush=True)
 
 _STORAGE_PUSH_TRIES=5          # revue 87b (row 71) : envois d'un franchissement à un abonné au plus (échecs transitoires)
 _STORAGE_PUSH_BACKOFF=60       # s : attente avant le 3e essai, doublée ensuite (le 2e : passage suivant du watcher)
@@ -2760,7 +2821,8 @@ def _push_prefs_update(fn):
         return result
 
 # Types de notification, réglables PAR HOST (borgHelperWWW 1.21.0) : début de sauvegarde, fin en succès,
-# fin en échec (Bkp en erreur, ou bloqué au-delà de BKP_STATUS_TIMEOUT — AD-7).
+# fin en échec (Bkp en erreur, ou bloqué au-delà de BKP_STATUS_TIMEOUT — AD-7 — dont le processus a disparu ; 1.39.0 : un Bkp
+# VIVANT n'est jamais un échec, il est notifié « anormalement long » au-delà de 4 x BKP_STATUS_TIMEOUT sous ce même type « échec / retard »).
 _PUSH_KINDS=('start','success','error')
 _PUSH_DEFAULT_HOST={'start':False,'success':True,'error':True}
 
@@ -3033,7 +3095,7 @@ def _push_subscriptions_for(nick,kind):
 
 def _send_bkp_push(nick,event,result,warnings=None):
     """Envoie un push réel à chaque abonnement matché pour cet événement (`event`: 'start'|'end'|
-    'overdue', `result`: None pour un début, 'success'/'error' pour une fin ('absent' : rien envoyé, story 118), 'error' pour un
+    'overdue'|'long' (1.39.0 : Bkp vivant anormalement long, type « échec / retard », jamais un échec), `result`: None pour un début, 'success'/'error' pour une fin ('absent' : rien envoyé, story 118), 'error' pour un
     retard). Erreur définitive (404/410,
     abonnement mort côté navigateur) -> désabonnement automatique ; toute autre erreur (réseau,
     autre code HTTP, exception non-WebPushException) -> journalisée seule, abonnement conservé,
@@ -6006,7 +6068,7 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
          'index_last':None,'bkp_last':None,'bkp_pull':None}
         out.update(_access_cached(n,'state',lambda: _cold(n)))
         # 1.28.1 (story 8 R3) : Bkp en cours depuis moins de BKP_STATUS_TIMEOUT (au-delà : bloqué, le watcher le traite
-        # en échec) ; None = lecture impossible — l'UI n'y voit jamais une fin de Bkp.
+        # en échec — 1.39.0, story 122 : sauf marqueur vivant prouvé, « en cours » sans limite) ; None = lecture impossible — l'UI n'y voit jamais une fin de Bkp.
         # 1.28.4 (story 18) : délai du nick ; dernière ligne du nick seulement (borgHelper 1.0.155, comme Status).
         # 1.31.5 (story 59, décisions de l'utilisateur) : état de Status (_bkp_state) — un Bkp tué sans rien de vivant n'est plus
         # « en cours » jusqu'au délai (bkp_interrupted) ; en attente de l'Index et orphelin : en cours, avec bkp_detail.
@@ -7116,6 +7178,20 @@ def push_selftest():
             res['argv : interpréteur, lanceur, borgHelper, puis les arguments de toujours']=(
                 argv[0]==sys.executable and os.path.basename(argv[1])==_LAUNCHER_NAME and argv[2]==fake and argv[3:]==['-C','/rc','-c','sept','-n','nk','-f','a b']
                 and argv[argv.index('-c')+1]=='sept' and _argv_label(argv)=='borgHelper sept',argv)
+            # revue 2 R2-9 : l'argv RÉEL du lanceur de WWW (lanceur actif, puis inactif) est reconnu par la preuve d'un Bkp vivant de borgHelper
+            # (`_argv_is_borghelper_bkp`, /proc/<pid>/cmdline) — Bkp oui, Report non ; le décor des contrôles de la story 122 (`_live_bkp`) n'en est plus la seule garantie
+            from borgHelper import _argv_is_borghelper_bkp as _aibb, _BH_LAUNCHER_NAME
+            with mock.patch(f"{__name__}._launcher_path",lambda: None):
+                with mock.patch(f"{__name__}.BORGHELPER_BIN",Path(fake)): a_off=_build_borghelper_argv_env('Bkp','nk',[],cfgfile='/rc')[0]; r_off=_build_borghelper_argv_env('Report','bkp',[],cfgfile='/rc')[0]
+            a_on=build('Bkp')[0]; r_on=build('Report')[0]
+            res['argv réel du lanceur de WWW (actif, inactif) : _argv_is_borghelper_bkp vrai pour Bkp, faux pour Report -n bkp']=(
+                os.path.basename(a_on[1])==_LAUNCHER_NAME and os.path.basename(a_off[1])=='borgHelper' and _aibb(a_on) is True and _aibb(a_off) is True
+                and _aibb(r_on) is False and _aibb(r_off) is False,a_on,a_off,r_on,r_off)
+            # revue 4 R4-4 : le nom du lanceur de borgHelper (_BH_LAUNCHER_NAME) est celui de WWW ; binaire renommé (« bh ») SOUS le lanceur : seule la branche du lanceur le prouve
+            with mock.patch(f"{__name__}._launcher_path",lambda: os.path.join('/x',_LAUNCHER_NAME)), mock.patch(f"{__name__}.BORGHELPER_BIN",Path('/opt/bh/bh')):
+                a_bh=_build_borghelper_argv_env('Bkp','nk',[],cfgfile='/rc')[0]; r_bh=_build_borghelper_argv_env('Report','bkp',[],cfgfile='/rc')[0]
+            res['lanceur : _BH_LAUNCHER_NAME (borgHelper) == _LAUNCHER_NAME (WWW) ; binaire renommé « bh » sous le lanceur : Bkp prouvé, Report -n bkp non']=(
+                _BH_LAUNCHER_NAME==_LAUNCHER_NAME and os.path.basename(a_bh[2])=='bh' and _aibb(a_bh) is True and _aibb(r_bh) is False,_BH_LAUNCHER_NAME,_LAUNCHER_NAME,a_bh)
             r=_run_group(argv,60,env); p=plain('sept')
             def norm(t): return t.replace(cache,'<cache>')
             res['sortie, stderr et code identiques au script lancé tel quel (code 7)']=(
@@ -7671,8 +7747,11 @@ def push_selftest():
     # attente allongée pour eux seuls (jamais figés par la charge) ; les contrôles de sonde figée gardent 1 s
     slow_probe=lambda: mock.patch(f"{__name__}._PROBE_WAIT",10.0)
     @contextlib.contextmanager
-    def _live_bkp(nick,run_id):
-        pr=subprocess.Popen(['sleep','60'],stdin=subprocess.DEVNULL)   # revue : selftest tué -> Bkp fantôme borné à 60 s
+    def _live_bkp(nick,run_id,proven=True):
+        # 1.39.0 (story 122, revue 1 row 1) : un marqueur ne lève le délai que si /proc/<pid>/cmdline prouve un borgHelper … Bkp — le « Bkp »
+        # des décors a l'argv d'un vrai (proven) ; proven=False : un `sleep`, programme étranger (PID repris) — règle du délai d'avant
+        argv=[sys.executable,'-c','import time;time.sleep(60)','borgHelper','-c','Bkp'] if proven else ['sleep','60']
+        pr=subprocess.Popen(argv,stdin=subprocess.DEVNULL)   # revue : selftest tué -> Bkp fantôme borné à 60 s
         mk=f"{_bh_paths.db._bkp_marker_base(nick)}.{run_id}"
         try:
             with open(mk,'w') as f: f.write(str(pr.pid))
@@ -8586,13 +8665,197 @@ def push_selftest():
                         hist=_bh_paths.db.get_history_db('ovk')
                         _bh_paths.db.store_bkp_status_start('ovk',RID('runK'),hist)
                         c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET started_at=datetime('now','-120 seconds')"); c.commit(); c.close()
-                        with _live_bkp('ovk',RID('runK')):
+                        with _live_bkp('ovk',RID('runK'),proven=False):   # 1.39.0 (story 122, revue 1 row 1) : marqueur d'un programme étranger — un Bkp PROUVÉ vivant suspend l'alerte quel que soit le délai
                             _check_overdue('ovk',dp); without=list(sent)
                             cfg['BKP_STATUS_TIMEOUT']='60'
-                            _check_overdue('ovk',dp)
-                    return without==[] and sent==[('overdue','ovk')]
+                            _check_overdue('ovk',dp); alien_sent=list(sent)
+                        del sent[:]
+                        with _live_bkp('ovk',RID('runK')):   # même ligne périmée (120 s > clé 60 s), processus PROUVÉ vivant : alerte de retard suspendue (revue 1 row 1)
+                            _check_overdue('ovk',dp); proven_sent=list(sent)
+                    res={'sans clé (6 h) : la ligne de 2 min suspend l\'alerte':(without==[],without),
+                         'clé 60 s, marqueur d\'un programme étranger : Bkp tenu pour interrompu, alerte envoyée':(alien_sent==[('overdue','ovk')],alien_sent),
+                         'clé 60 s, processus prouvé vivant : alerte suspendue (Bkp en cours, au-delà du délai)':(proven_sent==[],proven_sent)}
+                    bad={k:v for k,v in res.items() if not v[0]}
+                    if bad: print(f"  {bad}")
+                    return not bad
                 finally: shutil.rmtree(d,ignore_errors=True)
             with slow_probe(): check("retard : délai du nick (clé BKP_STATUS_TIMEOUT) — ligne ouverte de 2 min suspend l'alerte à 6 h, pas à 60 s",_overdue_key)
+            def _long_bkp_notification():
+                """1.39.0 (story 122, revue 1 row 2, décision de l'utilisateur) — Bkp VIVANT (marqueur dont le processus est prouvé un borgHelper …
+                Bkp) en cours depuis plus de 4 x BKP_STATUS_TIMEOUT (24 h par défaut ; clé rc du nick) : UNE notification push par run (event
+                'long', type d'abonnement « échec / retard »), ni ligne réclamée, ni Sentry `bkp_error`/`overdue` (un Sentry `long` warning si SENTRY_ALERTS le contient : décision 7), ni échec ; vraie history.db, vrai marqueur, vrai
+                list_pending_bkp_status. l1 30 h vivant : une seule fois (passage répété : rien) ; l2 10 h : rien ; l3 30 h, marqueur d'un
+                programme étranger (PID repris) : aucune notification « long », et la ligne est réclamée comme avant (échec au délai) ;
+                l4 personne d'abonné / envoi indisponible : réservation non consommée, envoyée dès qu'un abonné existe ; l5 clé rc 60 s :
+                seuil 240 s ; _send_bkp_push : type d'abonnement 'error' ; SW : l'événement 'long' est décrit."""
+                d=tempfile.mkdtemp(prefix='bhwww-lng-'); dp=os.path.join(d,'rc-lbx-diff.db'); sent=[]; sen=[]; res={}
+                cfg={'MAX_AGE_BKP':'25'}; subs_on=[True]; shift=[0]; muted=[None]
+                _rt=time   # le vrai module, saisi avant le remplacement
+                class _Clock:   # module `time` de WWW avec une horloge avancée de shift[0] s (les autres attributs : ceux de time)
+                    def __getattr__(self,k): return getattr(_rt,k)
+                    def time(self): return _rt.time()+shift[0]
+                def _age(hist,run,sec):
+                    c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET started_at=datetime('now',?) WHERE run_id=?",(f'-{sec} seconds',run)); c.commit(); c.close()
+                    shift[0]=sec   # revue 2 R2-3 : l'horloge de WWW avance de l'âge du run — le marqueur (processus réel, jeune : un marqueur plus vieux que son processus = PID repris) a l'âge du Bkp pour la garde bon marché de _check_long_bkp
+                try:
+                    with mock.patch.object(_bh_paths.db,'get_diff_db',lambda n: dp), \
+                         mock.patch.object(_bh_paths.borg,'cfgread',lambda n,*a,**k: cfg), \
+                         mock.patch(f"{__name__}._send_bkp_push",lambda n,ev,r,w=None: sent.append((n,ev,r,w))), \
+                         mock.patch(f"{__name__}.sentry_alert",lambda *a,**k: sen.append((a,k))), \
+                         mock.patch(f"{__name__}._PYWEBPUSH_AVAILABLE",True), mock.patch(f"{__name__}.PUSH_VAPID_PRIVATE_KEY",'k'), \
+                         mock.patch(f"{__name__}._push_muted",lambda n: muted[0]), \
+                         mock.patch(f"{__name__}._push_subscriptions_for",lambda n,k: [object()] if subs_on[0] else []), \
+                         mock.patch(f"{__name__}.time",_Clock()), \
+                         slow_probe(), contextlib.redirect_stderr(io.StringIO()):
+                        hist=_bh_paths.db.get_history_db('lbx'); _bh_paths.db.ensure_history_db(hist)
+                        _overdue_claim('lbx#long','raz',0)   # réservation remise à zéro (push.db du selftest)
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg1'),hist); _age(hist,RID('lg1'),30*3600)
+                        with _live_bkp('lbx',RID('lg1')):
+                            _check_long_bkp('lbx'); n1=list(sent); _check_long_bkp('lbx'); n2=list(sent)
+                            pend_live=[r['run_id'] for r in _bh_paths.db.list_pending_bkp_status('lbx',_bkp_timeout('lbx'),hist)]
+                            _age(hist,RID('lg1'),10*3600); del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); n3=list(sent)
+                            _age(hist,RID('lg1'),30*3600)
+                            subs_on[0]=False; del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); n4=list(sent)
+                            subs_on[0]=True; _check_long_bkp('lbx'); n5=list(sent)
+                        res['l1 vivant 30 h : une notification « long » (type échec/retard), pas deux']=(len(n1)==1 and n1[0][:3]==('lbx','long','error') and n2==n1
+                            and 29<=n1[0][3]['running_hours']<=31 and n1[0][3]['limit_hours']==24.0 and bool(n1[0][3]['started_at']),n1,n2)
+                        res['l1 ni ligne réclamée ni Sentry (SENTRY_ALERTS absent) : la ligne sans fin n\'est pas prête (marqueur prouvé)']=(pend_live==[] and sen==[],pend_live,sen)
+                        res['l2 vivant 10 h : rien']=(n3==[],n3)
+                        res['l4 personne d\'abonné : rien, réservation gardée ; abonné ensuite : une notification']=(n4==[] and len(n5)==1,n4,n5)
+                        # l3 : marqueur d'un programme étranger (sleep), ligne de 30 h -> pas « long » (le Bkp n'est pas prouvé vivant), réclamée au délai
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg3'),hist); _age(hist,RID('lg3'),30*3600)
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=datetime('now'),result='success' WHERE run_id=?",(RID('lg1'),)); c.commit(); c.close()
+                        del sent[:]; _overdue_claim('lbx#long','raz',0)
+                        with _live_bkp('lbx',RID('lg3'),proven=False):
+                            _check_long_bkp('lbx'); n6=list(sent)
+                            pend_alien=[r['run_id'] for r in _bh_paths.db.list_pending_bkp_status('lbx',_bkp_timeout('lbx'),hist) if r['finished_at'] is None]
+                        res['l3 marqueur d\'un programme étranger : aucune notification « long », ligne réclamée au délai (comme avant)']=(n6==[] and pend_alien==[RID('lg3')],n6,pend_alien)
+                        # l5 : clé rc 60 s -> seuil 240 s : ligne de 300 s notifiée, ligne de 100 s non
+                        cfg['BKP_STATUS_TIMEOUT']='60'
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=datetime('now'),result='success' WHERE run_id=?",(RID('lg3'),)); c.commit(); c.close()
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg5'),hist); _age(hist,RID('lg5'),300)
+                        with _live_bkp('lbx',RID('lg5')):
+                            del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); n7=list(sent)
+                            _age(hist,RID('lg5'),100); del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); n8=list(sent)
+                        res['l5 clé rc BKP_STATUS_TIMEOUT=60 : seuil 240 s — 300 s notifié, 100 s non']=(len(n7)==1 and n7[0][3]['limit_hours']==round(240/3600,1) and n8==[],n7,n8)
+                        # l6 (revue 2 R2-3) : garde bon marché — marqueur de 10 s (ligne de 30 h) : bkp_state jamais appelé, rien notifié
+                        cfg.pop('BKP_STATUS_TIMEOUT',None)
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=datetime('now'),result='success',notified_at=datetime('now') WHERE finished_at IS NULL"); c.commit(); c.close()
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg6'),hist); _age(hist,RID('lg6'),30*3600); shift[0]=10   # ligne de 30 h, marqueur de 10 s
+                        with _live_bkp('lbx',RID('lg6')), mock.patch.object(_bh_paths,'bkp_state',wraps=_bh_paths.bkp_state) as bst:
+                            del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); n9=list(sent); bst_calls=bst.call_count
+                        res['l6 marqueur plus jeune que le seuil (ligne de 30 h) : garde bon marché, bkp_state jamais appelé, rien notifié']=(n9==[] and bst_calls==0,n9,bst_calls)
+                        # l7 (revue 2 R2-4) : passage COMPLET du watcher (_bkp_status_watcher_pass_1), Bkp vivant de 30 h — UNE notification « long », aucune
+                        # fin, ni Sentry bkp_error/overdue (SENTRY_ALERTS=all : UN seul événement Sentry, de type long), ligne ni réclamée ni fermée (notified_at NULL relu dans history.db)
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=COALESCE(finished_at,datetime('now')),result=COALESCE(result,'success'),notified_at=COALESCE(notified_at,datetime('now')),start_notified_at=COALESCE(start_notified_at,datetime('now'))"); c.commit(); c.close()   # runs d'avant : fermés et notifiés
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg7'),hist); _age(hist,RID('lg7'),30*3600)
+                        with _live_bkp('lbx',RID('lg7')), \
+                             mock.patch(f"{__name__}._nick_list",lambda *a,**k: ['lbx']), mock.patch(f"{__name__}._storage_alert_pass",lambda: None):
+                            del sent[:]; del sen[:]; _overdue_claim('lbx#long','raz',0); _overdue_claim('lbx#longsentry','raz',0); cfg['SENTRY_ALERTS']='all'
+                            _bkp_status_watcher_pass_1(); w1=list(sent); _bkp_status_watcher_pass_1(); w2=list(sent); cfg.pop('SENTRY_ALERTS',None)
+                            c=sqlite3.connect(hist); nt=c.execute("SELECT notified_at,finished_at FROM bkp_status WHERE run_id=?",(RID('lg7'),)).fetchone(); c.close()
+                        longs=[x for x in w1 if x[1]=='long']
+                        res['l7 passage complet du watcher : UNE notification « long » (deux passages), aucune fin, ni Sentry bkp_error/overdue (un seul événement Sentry long, SENTRY_ALERTS=all), notified_at NULL et ligne non fermée relus dans history.db']=(
+                            len(longs)==1 and longs[0][:3]==('lbx','long','error') and not [x for x in w2 if x[1]=='end'] and len([x for x in w2 if x[1]=='long'])==1
+                            and [x[0][0] for x in sen]==['long'] and nt==(None,None),w1,w2,sen,nt)
+                        # l8 (revue 2 R2-3) : bkp_state FIGÉ (dépôt local sur un montage mort) — la sonde bornée rend la main au bout de _PROBE_WAIT, rien notifié, le passage n'est pas bloqué
+                        _gel=threading.Event(); shift[0]=30*3600; del sent[:]; _overdue_claim('lbx#long','raz',0)
+                        with _live_bkp('lbx',RID('lg8')), mock.patch.object(_bh_paths,'bkp_state',lambda *a,**k: (_gel.wait(6),{'bkp_running':None})[1]), \
+                             mock.patch(f"{__name__}._PROBE_WAIT",0.3):
+                            t8=_rt.monotonic(); _check_long_bkp('lbx'); d8=_rt.monotonic()-t8; n10=list(sent)
+                            _gel.set(); pr8=_PROBES.get(('bkplong','lbx'))
+                            if pr8: pr8['t'].join(5)
+                        res['l8 bkp_state figé : la sonde bornée rend la main (< 2 s), rien notifié']=(d8<2.0 and n10==[],round(d8,2),n10)
+                        # l9 (revue 2 R2-2, row 19) : la clé de la réservation est le run_id — le started_at du MÊME run change (Bkp en attente de l'Index : date
+                        # du marqueur, puis début de sa ligne) sans 2e notification ; un AUTRE run vivant au-delà du seuil est notifié
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=COALESCE(finished_at,datetime('now')),result=COALESCE(result,'success'),notified_at=COALESCE(notified_at,datetime('now')),start_notified_at=COALESCE(start_notified_at,datetime('now'))"); c.commit(); c.close()
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg9'),hist); _age(hist,RID('lg9'),30*3600)
+                        with _live_bkp('lbx',RID('lg9')):
+                            del sent[:]; _overdue_claim('lbx#long','raz',0); _check_long_bkp('lbx'); m1=list(sent)
+                            _age(hist,RID('lg9'),31*3600); _check_long_bkp('lbx'); m2=list(sent)   # même run, autre started_at
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=datetime('now'),result='success',notified_at=datetime('now'),start_notified_at=datetime('now') WHERE run_id=?",(RID('lg9'),)); c.commit(); c.close()
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg10'),hist); _age(hist,RID('lg10'),30*3600)
+                        with _live_bkp('lbx',RID('lg10')):
+                            _check_long_bkp('lbx'); m3=list(sent)   # autre run : nouvelle notification
+                        res['l9 clé = run_id : même run, started_at changé -> une seule notification ; autre run -> une nouvelle']=(len(m1)==1 and m2==m1 and len(m3)==2,m1,m2,m3)
+                        # l10 (portage story 122, consommateurs arrivés depuis : page de garde 104d, /access) : Bkp VIVANT au-delà du délai = « en cours » — la facette du
+                        # nick n'est pas recalculée (_facet_stable faux), /access dit en cours (_bkp_state), et la ligne `bkp_en_cours` d'un Report -o (au_dela_du_delai)
+                        # n'est jamais rangée dans une facette (_facet_body None)
+                        c=sqlite3.connect(hist); c.execute("UPDATE bkp_status SET finished_at=COALESCE(finished_at,datetime('now')),result=COALESCE(result,'success'),notified_at=COALESCE(notified_at,datetime('now')),start_notified_at=COALESCE(start_notified_at,datetime('now'))"); c.commit(); c.close()
+                        _bh_paths.db.store_bkp_status_start('lbx',RID('lg11'),hist); _age(hist,RID('lg11'),30*3600)
+                        with _live_bkp('lbx',RID('lg11')):
+                            st10=_facet_stable('lbx'); bk10=_bkp_state('lbx')
+                        bd10=_facet_body('lbx',{'nom':'lbx','reste':'5 GB — ⏳ Bkp en cours depuis 01:00 (30h00min) (au-delà du délai)','bkp_en_cours':{'started_at':'2026-01-01T00:00:00Z','au_dela_du_delai':True}},None,[])
+                        res['l10 Bkp vivant au-delà du délai : facette non recalculée (_facet_stable faux), /access en cours, ligne bkp_en_cours jamais rangée (_facet_body)']=(
+                            st10 is False and bool(bk10.get('bkp_running')) and bk10.get('bkp_detail')=='en_cours' and bd10 is None,st10,bk10,bd10)
+                        # l11 (revue 3 row 36, G3-9) : passage COMPLET du watcher avec un Bkp vivant de 12 h (6 h < âge < 4 x 6 h : l'intervalle de l'AC) — ni fin, ni
+                        # « long », ni Sentry (SENTRY_ALERTS=all), ligne ni réclamée ni fermée (notified_at et finished_at NULL relus dans history.db)
+                        close_all=lambda: (lambda c: (c.execute("UPDATE bkp_status SET finished_at=COALESCE(finished_at,datetime('now')),result=COALESCE(result,'success'),notified_at=COALESCE(notified_at,datetime('now')),start_notified_at=COALESCE(start_notified_at,datetime('now'))"),c.commit(),c.close()))(sqlite3.connect(hist))
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg12'),hist); _age(hist,RID('lg12'),12*3600)
+                        with _live_bkp('lbx',RID('lg12')), \
+                             mock.patch(f"{__name__}._nick_list",lambda *a,**k: ['lbx']), mock.patch(f"{__name__}._storage_alert_pass",lambda: None):
+                            del sent[:]; del sen[:]; _overdue_claim('lbx#long','raz',0); _overdue_claim('lbx#longsentry','raz',0); cfg['SENTRY_ALERTS']='all'
+                            _bkp_status_watcher_pass_1(); _bkp_status_watcher_pass_1()
+                            c=sqlite3.connect(hist); nt12=c.execute("SELECT notified_at,finished_at FROM bkp_status WHERE run_id=?",(RID('lg12'),)).fetchone(); c.close()
+                        res['l11 passage complet du watcher, Bkp vivant de 12 h (6 h < âge < 24 h) : aucune notification de fin ni « long » (le début, une fois, oui), aucun Sentry, notified_at et finished_at NULL relus']=(
+                            [x for x in sent if x[1]!='start']==[] and sen==[] and nt12==(None,None),list(sent),list(sen),nt12)   # le « début » du run est notifié une fois, normalement
+                        # l12 (revue 3 row 26, décision 7) : Bkp vivant de 30 h SANS abonné push — un événement Sentry « long » (warning, SENTRY_ALERTS=long|all) UNE fois par run,
+                        # jamais bkp_error ni overdue ; abonné ensuite : le push part (réservation propre) sans second Sentry ; autre run : un nouvel événement ;
+                        # SENTRY_ALERTS sans `long` : aucun
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg13'),hist); _age(hist,RID('lg13'),30*3600)
+                        cfg['SENTRY_ALERTS']='long'; subs_on[0]=False
+                        with _live_bkp('lbx',RID('lg13')):
+                            del sent[:]; del sen[:]; _overdue_claim('lbx#long','raz',0); _overdue_claim('lbx#longsentry','raz',0)
+                            _check_long_bkp('lbx'); _check_long_bkp('lbx'); q1=list(sen); qs1=list(sent)
+                            subs_on[0]=True; _check_long_bkp('lbx'); q2=list(sen); qs2=list(sent)
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg14'),hist); _age(hist,RID('lg14'),30*3600)
+                        with _live_bkp('lbx',RID('lg14')):
+                            _check_long_bkp('lbx'); q3=list(sen)
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg15'),hist); _age(hist,RID('lg15'),30*3600)
+                        cfg['SENTRY_ALERTS']='bkp_error,overdue'
+                        with _live_bkp('lbx',RID('lg15')):
+                            _check_long_bkp('lbx'); q4=list(sen)
+                        cfg.pop('SENTRY_ALERTS',None)
+                        res['l12 Sentry « long » : sans abonné push, UN événement warning par run (kind long, run_id), jamais bkp_error/overdue ; abonné ensuite : push seul en plus ; autre run : nouvel événement ; SENTRY_ALERTS sans long : aucun']=(
+                            len(q1)==1 and q1[0][0][0]=='long' and q1[0][1].get('level')=='warning' and q1[0][1]['extra']['run_id']==RID('lg13') and 'anormalement long' in q1[0][0][2]
+                            and qs1==[] and q2==q1 and len(qs2)==1 and len(q3)==2 and q3[1][1]['extra']['run_id']==RID('lg14') and len(q4)==2
+                            and all(x[0][0]=='long' for x in q3),q1,qs1,q2,qs2,q3,q4)
+                        # l11b (revue 3 row 36, G3-10) : notifications en pause (PUSH_MUTE) : aucun push, réservation NON consommée — envoyé à la reprise ; Sentry non concerné
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg16'),hist); _age(hist,RID('lg16'),30*3600)
+                        muted[0]=True; del sent[:]; _overdue_claim('lbx#long','raz',0)
+                        with _live_bkp('lbx',RID('lg16')):
+                            _check_long_bkp('lbx'); m1_=list(sent); muted[0]=None; _check_long_bkp('lbx'); m2_=list(sent)
+                        res['l11b _push_muted : aucun push pendant la pause, réservation gardée ; reprise : une notification']=(m1_==[] and len(m2_)==1,m1_,m2_)
+                        # l13 (revue 3 row 32) : borgHelper < 1.0.228 (bkp_state sans with_run_id) — l'alerte « long » est muette MAIS dite : UNE ligne de journal, jamais d'exception
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg17'),hist); _age(hist,RID('lg17'),30*3600)
+                        _LONG_OLD_WARNED[0]=False; jo=io.StringIO(); del sent[:]
+                        with _live_bkp('lbx',RID('lg17')), mock.patch.object(_bh_paths,'bkp_state',lambda n,bkp_live=True: {'bkp_running':None}), contextlib.redirect_stderr(jo):   # sans with_run_id : TypeError
+                            try: _check_long_bkp('lbx'); _check_long_bkp('lbx'); exc13=None
+                            except Exception as x: exc13=x
+                        res['l13 borgHelper sans with_run_id : aucune exception, aucune notification, UNE ligne de journal « borgHelper >= 1.0.228 requis »']=(
+                            exc13 is None and sent==[] and jo.getvalue().count('borgHelper >= 1.0.228 requis')==1,exc13,sent,jo.getvalue()[-300:])
+                        # l13b (revue 4 R4-3) : borgHelper >= 1.0.228 dont bkp_state accepte with_run_id mais LÈVE un TypeError (état imprévu) — jamais le diagnostic « borgHelper trop ancien »
+                        close_all(); _bh_paths.db.store_bkp_status_start('lbx',RID('lg18'),hist); _age(hist,RID('lg18'),30*3600)
+                        _LONG_OLD_WARNED[0]=False; jo2=io.StringIO(); del sent[:]
+                        def _bs_te(n,bkp_live=True,with_run_id=False): raise TypeError("'<' not supported between instances of 'NoneType' and 'str' (contrôle)")
+                        with _live_bkp('lbx',RID('lg18')), mock.patch.object(_bh_paths,'bkp_state',_bs_te), contextlib.redirect_stderr(jo2):
+                            try: _check_long_bkp('lbx'); exc13b=None
+                            except Exception as x: exc13b=x
+                        res['l13b TypeError levé DANS bkp_state (signature à jour) : jamais « borgHelper trop ancien », aucune exception, aucune notification']=(
+                            exc13b is None and sent==[] and 'trop ancien' not in jo2.getvalue() and _LONG_OLD_WARNED[0] is False,exc13b,sent,jo2.getvalue()[-300:])
+                    subs=[]
+                    with mock.patch(f"{__name__}._PYWEBPUSH_AVAILABLE",True),mock.patch(f"{__name__}.PUSH_VAPID_PRIVATE_KEY",'k'), \
+                         mock.patch(f"{__name__}._push_muted",lambda n: None), \
+                         mock.patch(f"{__name__}._push_subscriptions_for",lambda n,k: subs.append((n,k)) or []):
+                        _send_bkp_push('lbx','long','error',{'running_hours':30.0})
+                    res['_send_bkp_push event « long » : type d\'abonnement « error »']=(subs==[('lbx','error')],subs)
+                    sw=open(_SW_FILE,encoding='utf-8').read()
+                    res['SW : l\'événement « long » est décrit (anormalement long)']=("d.event === 'long'" in sw and 'anormalement long' in sw,sw[:0])
+                finally: shutil.rmtree(d,ignore_errors=True)
+                bad={k:v for k,v in res.items() if not v[0]}
+                if bad: print(f"  {bad}")
+                return not bad
+            check("Bkp vivant anormalement long (4 x BKP_STATUS_TIMEOUT) : une notification « long » par run, ni échec ni Sentry bkp_error/overdue (Sentry long warning si SENTRY_ALERTS) ; marqueur d'un programme étranger : échec au délai comme avant (story 122)",_long_bkp_notification)
             def _push_mute_flow():
                 """1.27.2 : PUSH_MUTE=true (rc, relu à chaque envoi) -> rien envoyé, alerte de retard NON consommée
                 (part à la reprise) ; BORGHELPERWWW_PUSH_DISABLED -> rien envoyé (fin de sauvegarde comprise)."""
@@ -10978,7 +11241,12 @@ def push_selftest():
                             if other:
                                 db.store_bkp_status_start(other,RID('s18-autre'),db_path=hp); age(RID('s18-autre'),120)
                                 es.enter_context(_live_bkp(other,RID('s18-autre')))
-                            with keyed(): with_key=get(); other_keyed=get(other) if other else True
+                            with keyed(): with_key=get(); other_keyed=get(other) if other else True   # 1.39.0 (story 122) : marqueur vivant = en cours — with_key vrai
+                        def inter(n=None):   # marqueurs relâchés : seule la péremption (clé 60 s, ligne de 120 s) distingue « interrompu » de rien
+                            with mock.patch.object(db,'history_path',return_value=hp):
+                                return client.get(f"{P}/access",headers=H).json()['nicks'][n or _internal]['bkp_interrupted']
+                        int_no_key=inter()
+                        with keyed(): int_key=inter(); int_other=inter(other) if other else None   # revue 1 row 10 : « autre nick à 6 h » — sa ligne de 120 s reste « interrompue » sous la clé de _internal
                         # watcher : délai du nick passé à list_pending_bkp_status, repris dans le message Sentry
                         seen=[]; msgs=[]; extras=[]
                         row={'run_id':'s18-w','started_at':'x','finished_at':None,'result':None,'changed_during_backup':None,'read_errors':None}
@@ -10996,12 +11264,18 @@ def push_selftest():
                             with keyed(): _bkp_status_watcher_pass()
                     finally: shutil.rmtree(os.path.dirname(hp),ignore_errors=True)
                     o=[(other,BKP_STATUS_TIMEOUT)] if other else []
-                    ok=(other is not None and (killed,after_done,running,no_key,with_key,other_keyed)==(True,False,True,True,False,True)
-                        and seen==o+[(_internal,BKP_STATUS_TIMEOUT)]+o+[(_internal,60)]
-                        and len(msgs)==2 and f"sans fin après {BKP_STATUS_TIMEOUT} s" in msgs[0] and "sans fin après 60 s" in msgs[1]
-                        and [e.get('timeout_s') for e in extras]==[BKP_STATUS_TIMEOUT,60])
-                    if not ok: print(f"  /access dernière ligne / clé : {(killed,after_done,running,no_key,with_key,other_keyed)} {other} {seen} {msgs} {extras}")
-                    return ok
+                    res={'un autre nick existe (garde 6 h)':(other is not None,other),
+                         '/access bkp_running : tué -> true (marqueur vivant, vu dans le with), puis fini -> false, vivant, vivant sans clé, vivant avec clé (marqueur vivant = en cours), autre nick':(
+                             (killed,after_done,running,no_key,with_key,other_keyed)==(True,False,True,True,True,True),(killed,after_done,running,no_key,with_key,other_keyed)),
+                         '/access bkp_interrupted sans clé : ligne de 120 s, marqueur relâché -> interrompue':(int_no_key is not None,int_no_key),
+                         '/access bkp_interrupted avec la clé 60 s : périmée, plus interrompue':(int_key is None,int_key),
+                         '/access bkp_interrupted de l\'autre nick sous la clé de _internal : toujours interrompue (6 h, clé non fuitée)':(int_other is not None,int_other),
+                         'watcher : délai du nick passé à list_pending_bkp_status':(seen==o+[(_internal,BKP_STATUS_TIMEOUT)]+o+[(_internal,60)],seen),
+                         'watcher : message Sentry « sans fin après N s »':(len(msgs)==2 and f"sans fin après {BKP_STATUS_TIMEOUT} s" in msgs[0] and "sans fin après 60 s" in msgs[1],msgs),
+                         'watcher : timeout_s des extras':([e.get('timeout_s') for e in extras]==[BKP_STATUS_TIMEOUT,60],extras)}
+                    bad={k:v for k,v in res.items() if not v[0]}
+                    if bad: print(f"  {bad}")
+                    return not bad
                 if _internal:
                     with slow_probe(): check("/access et watcher : ligne effacée par un Bkp plus récent réussi (tué puis réussi -> false) ; clé rc BKP_STATUS_TIMEOUT par nick, autre nick à 6 h",_access_bkp_last_row_key)
                 def _access_bkp_last():
@@ -11029,6 +11303,26 @@ def push_selftest():
                     if not ok: print(f"  /access bkp_last : {none} {running} {done} {miss} {created} {broken}")
                     return ok
                 if _internal: check("/access : bkp_last = dernier Bkp du nick (en cours puis fini) ; aucune ligne, absente ou illisible -> null, rien créé",_access_bkp_last)
+                def _report_depot_occupe_http():
+                    """1.39.0 (story 122, revue 1 row 15) : GET /report relaie le Report d'un dépôt occupé (borgHelper >= 1.0.228, factice : sortie JSON
+                    portant `depot_occupe` et le texte « ⏳ dépôt occupé … ») — code 0 : HTTP 200, champ relayé tel quel dans stdout ; code 1 (alerte :
+                    MAX_AGE_BKP, stockage) : HTTP 400, règle existante _http_status ; le texte de stderr (annonce, message de borg, borg break-lock)
+                    est relayé. Jamais un 500."""
+                    js=json.dumps({'borghelper_version':'v','summary':{_internal:{'nom':_internal,'reste':'5.00 GB — ⏳ dépôt occupé (Bkp ou autre opération) — rapport tiré de la base','depot_occupe':True}},'backups':{}})
+                    err=f"  {_internal} : dépôt occupé (Bkp ou autre opération) — rapport tiré de la base\n  {_internal} : borg : Failed to create/acquire the lock /r/lock.exclusive (timeout). — s'il persiste : borg break-lock (si aucun borg ne tourne)\n"
+                    res={}
+                    for code,exp in ((0,200),(1,400)):
+                        with mock.patch(f"{__name__}._exec_borghelper",lambda *a,**k: CommandResult(exitcode=code,stdout=js,stderr=err)):
+                            r=client.get(f"{P}/report",headers=H,params={'nick':_internal,'json':'true'})
+                        try: b=r.json()
+                        except ValueError: b={}
+                        res[f'code {code} -> HTTP {exp}, depot_occupe et stderr relayés']=(r.status_code==exp and b.get('exitcode')==code
+                            and json.loads(b.get('stdout') or '{}').get('summary',{}).get(_internal,{}).get('depot_occupe') is True
+                            and 'borg break-lock' in (b.get('stderr') or ''),r.status_code,b)
+                    bad={k:v for k,v in res.items() if not v[0]}
+                    if bad: print(f"  {bad}")
+                    return not bad
+                if _internal: check("/report : repli « dépôt occupé » relayé — code 0 -> HTTP 200, code 1 -> 400, depot_occupe et stderr conservés (story 122)",_report_depot_occupe_http)
                 def _index_async():
                     """POST /index asynchrone : lancement détaché (cmd index, options transmises), réponse immédiate ; nick inconnu 404."""
                     with mock.patch(f"{__name__}._launch_bkp_detached",return_value=4242) as launch:

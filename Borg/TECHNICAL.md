@@ -1705,6 +1705,81 @@ check_priority_lock(N) || check_index_running(N)
 
 Chaque nick est évalué indépendamment — un rapport multi-nick peut mixer des données online et offline.
 
+### Filet sur le verrou du dépôt, marqueur vivant = en cours, Bkp en cours sans archive en base (1.0.228, story 122)
+
+**Cause (mesurée, 11 cas, `work/s122/reproduction.md`).** `report()` ne choisit la base que si `_bkp_live()` ou `_bkp_neighbor()` PROUVE un
+Bkp vivant. Les marqueurs sont par `CACHE_DIR` et par préfixe de rc (`_bkp_marker_base`) : un Bkp d'un autre `CACHE_DIR`, d'un autre nom de rc
+ou d'un autre compte (CACHE_DIR par défaut `~/.cache/borghelper`, propre à chacun) est invisible ; le marqueur absent, une ligne `bkp_status`
+périmée (`bkp_status_open().stale`, écartée par `_bkp_live` même marqueur vivant) et une `history.db` illisible (`except Exception: return
+None`) aussi. Alors `prep_report` appelait borg, qui échouait sur le verrou : ligne `ERREUR`, code 2, aucune archive, alors que `report_offline`
+montrait l'historique.
+
+**Décision 1, filet.** `_borg_lock_busy(rb)` reconnaît l'échec de verrou : le texte `Failed to create/acquire the lock … (timeout)` (celui de
+Report, qui n'a pas `--log-json`) ou, pour un appelant qui le passe, le msgid `LockTimeout` — MESURÉS sur borg 1.2.6 avec un verrou tenu par `borg
+with-lock` (sortie brute : `work/s122/log-json-lock.txt` ; code 2 ; une ligne JSON `{"type": "log_message", "message": "Failed to create/acquire the
+lock …/lock.exclusive (timeout).", "levelname": "ERROR", "name": "borg.archiver", "msgid": "LockTimeout"}` avec `--log-json`) ; un `LockFailed`
+— `(Permission denied)` — n'est pas un dépôt occupé ; le verrou du cache borg (deux Report du même compte en même temps) l'est aussi, au sens large. `_boex_last_modified` et `cacheJsonBoexWithLM` lèvent alors
+`RepoBusyError` (sous-classe de `RuntimeError`, MÊME message : tout autre appelant — Index, etc. — est inchangé) ; `report()` seul l'attrape
+autour de `prep_report` (jamais autour de `prep_report_from_db`) et appelle `_report_busy_fallback` : `prep_report_from_db(nick)`, puis (revue 1
+rows 3 et 6) l'annonce stderr (`_REPORT_BUSY_TXT`) SEULEMENT après le succès de la lecture, suivie de `<nick> : borg : <message de borg> — s'il persiste :
+borg break-lock (si aucun borg ne tourne)` et, pour un dépôt local (`_repo_local_path`), de l'âge du verrou (mtime de `lock.exclusive`) — un verrou
+orphelin d'un autre hôte, que borg ne casse pas seul, ne passe pas pour un état passager ; drapeau `busy`. Base absente (`_msg` « diff.db absent »)
+ou illisible : `_BusyFallbackError` -> la ligne `ERREUR` d'avant, code 2 — UNE seule `[ERREUR]` (cause de la base d'abord ; celle des `sys.exit` des bases n'est jamais répétée,
+A51). Le message de borg entier est dans cette `[ERREUR]` (base absente, exception ordinaire) ou, revue 2 R2-5 (`_report_busy_advice`, la même ligne que le repli réussi),
+sur une ligne à part non `[ERREUR]` — `<nick> : borg : <message> — s'il persiste : borg break-lock (si aucun borg ne tourne)` — quand l'`[ERREUR]` de la base est déjà dite (`sys.exit`, base illisible) ;
+`RepoBusyError` de `cacheJsonBoexWithLM` garde le message de borg entier (`_rb_errmsg(…, cut=None)`, comme celle de `_boex_last_modified`), colonne `reste` : cause de la base entière puis « dépôt verrouillé (timeout), repli impossible ». Ligne marquée par `_report_busy_mark` (`reste` suffixé `— ⏳
+dépôt occupé (Bkp ou autre opération) — rapport tiré de la base`, `-j` : `depot_occupe: true`), code par les règles ordinaires (MAX_AGE_BKP, stockage,
+aucune archive : 1), jamais 2 pour ce seul motif. Rien n'est lu ni changé quand borg réussit (sortie d'un rapport sans verrou tenu : identique).
+Le message d'avant borg (`check_priority_lock`) ne promet plus d'attente (aucun `--lock-wait` n'existe : borg abandonne au bout de 1 s).
+
+**Décision 2, marqueur vivant = en cours.** Revue 1 row 1 (haute) : « vivant » = processus PROUVÉ un borgHelper lancé pour un Bkp —
+`bkp_marker_proven(nick, run_id)` lit le PID du marqueur puis `/proc/<pid>/cmdline` (`_argv_is_borghelper_bkp`, revue 2 R2-1 : le DERNIER des huit premiers
+éléments au nom de base `borgHelper…` sans « WWW » est le programme — le lanceur de bytecode de WWW met d'abord `borgHelper-launch.py`, puis BORGHELPER_BIN —, et
+la commande que le parseur de la CLI (`_cli_guess_cmd` : dernier `-c`, options groupées `-dcBkp`/`-IcBkp`, `--` et premier non-option arrêtent) tire des arguments suivants est
+`Bkp` sans casse : une valeur « bkp » d'une autre option, ou `-n bkp`, ne prouve rien) ; `_lock_holder` ne prouve rien (marqueur illisible : « vivant » sans contrôle ; PermissionError
+ou démarrage inconnu : idem), et un PID repris par un autre programme ou un autre espace de PID (conteneur) a un argv étranger : la règle du délai d'AVANT
+s'applique (ligne périmée écartée, « probablement interrompu », claim du watcher). `_bkp_live` (boucle des marqueurs) ne rejette plus la ligne périmée D'UN BKP PROUVÉ : le candidat porte
+`depasse: True` (`stale` remis à False) -> « en cours depuis … (au-delà du délai) » (`_BKP_OVERTIME_TXT` ; JSON `au_dela_du_delai: true`,
+clé présente seulement alors, dans `bkp_en_cours`, `bkp_voisin` et `bkp_state()['bkp_running']`). `history.db` illisible avec un marqueur
+vivant et `strict` faux : candidat `sans_suivi` + `suivi_illisible` daté par le marqueur (la base de suivi est indisponible : même état que la trace de
+1.0.196 ; un marqueur plus vieux que le délai n'y compte que s'il est prouvé ; revue 1 row 5 : erreurs de lecture seules, `_LIVE_READ_ERRORS` — toute
+autre exception ne fait jamais un « Bkp en cours » ; `_bkp_live_mark` n'y applique pas la règle du Bkp précédent, dite par un `[WARN]`) ;
+`strict` (Status, `bkp_state`) : l'exception comme avant (`bkp_unknown`). `bkp_state` : la ligne périmée d'un AUTRE run dont le marqueur vit
+n'est plus `bkp_stale` (comme `bkp_interrupted`, 1.0.196) s'il est prouvé. `list_pending_bkp_status` (watcher) retire les lignes SANS fin dont le run a un
+marqueur vivant prouvé (`bkp_live_runs`, lus AVANT la ligne — revue 1 row 16 : le marqueur est posé avant la ligne et retiré après sa fin, l'ordre inverse
+réclamait « bloqué » un Bkp qui vient de finir ; illisible : liste d'avant) : ni claim, ni push d'échec, ni Sentry tant que le processus vit. Revue 1 row 2
+(décision de l'utilisateur) : au-delà de 4 x `BKP_STATUS_TIMEOUT`, `_check_long_bkp` (borgHelperWWW 1.39.0, après `_check_overdue`) envoie UNE notification
+`long` par run (réservation `<nick>#long` de `overdue_alerts`, clé = `run_id` du run, revue 2 R2-2 — `bkp_state(nick, with_run_id=True)` l'ajoute à `bkp_running`, forme de Status inchangée ; le `started_at` d'un même run change quand un Bkp en attente de l'Index, daté par son marqueur, reçoit sa ligne ; type d'abonnement « échec / retard » ; `sw.js` : « ⏳ Bkp anormalement
+long »), sans échec ni Sentry `bkp_error`/`overdue` (revue 3, décision 7 : un événement Sentry `long`, voir ci-dessous) ; une seule notification par run (décision de l'utilisateur : pas de rappel), et l'alerte de retard (push et Sentry `overdue`) reste suspendue
+tant que le Bkp vit, jusqu'à sa fin (limite assumée, R2-2 : un Bkp bloqué mais vivant pendant plusieurs jours ne donne qu'UNE notification, à 24 h par défaut, puis plus rien — ni rappel ni retard ni Sentry `overdue` — jusqu'à ce que son processus disparaisse ; à surveiller par Status, `/access` ou les cartes, qui disent « en cours depuis … (au-delà du délai) »). Revue 2 R2-3 : `_check_long_bkp` lit d'abord les marqueurs (`bkp_markers`) — le plus ancien plus jeune que 4 x délai : rien de plus ;
+sinon `bkp_state` (parcours de /proc, verrou du dépôt local) tourne dans la sonde bornée du watcher (`_bounded_probe('bkplong', nick, …)`, 1 s, une seule en vol
+par nick ; figée : rien à ce passage, le suivant réessaie). Limites de la preuve (délai d'avant, échec à 6 h) : Bkp lancé par la bibliothèque (`bh.backup()`, argv de
+l'appelant), binaire renommé hors du lanceur WWW (nom de base sans « borgHelper »), `/proc` masqué (`hidepid`) pour le processus d'un autre compte. Orphelin (borg create vivant, borgHelper mort, SANS marqueur) : inchangé, le délai reste sa règle. Limite : le watcher ne
+lit que les marqueurs de SON `CACHE_DIR` avec un rc de même nom ; un Bkp d'un autre compte reste jugé au délai. Inventaire complet des consommateurs
+de l'état « périmé » (Status, Report, `/access`, cartes, watcher, retard, `bkp_reconcile`) : `work/s122/inventaire.md`.
+
+**Décision 3 (revue 3, décision 8 : remplace « premier Bkp »).** `_report_msg_noarch` (jumelles `report`/`report_offline`) : nick sans archive en base, Bkp du nick vivant (en cours ou
+en attente de l'Index) -> `aucune archive en base — Bkp en cours depuis HH:MM`, dans tous les cas, sans le conseil « lancez : borgHelper -c Index » (l'Index attend la fin du Bkp). Jamais « premier
+Bkp » : ni `history.db` ni `diff.db` ne prouvent que le dépôt est vide — le Bkp crée lui-même ses deux bases (`ensure_diff_db`, `ensure_history_db`, `store_bkp_status_start`) avant borg, un nouveau `CACHE_DIR`
+ou un rc déplacé les laisse neuves sur un dépôt plein, et borg n'est pas interrogé pendant le Bkp (la fonction `bkp_history_known` de la revue 2, qui n'y répondait qu'en partie, est retirée). Dépôt occupé, base présente
+et vide -> `aucune archive en base — dépôt occupé` (texte seul, non vérifié contre une trace d'archive : borg est occupé, donc inconnu — limite assumée, row 37). Voisin et orphelin : texte d'avant. Code inchangé (1).
+
+**Revue 3 (portage sur 885e44e).** *Décision 7* : au-delà de 4 x `BKP_STATUS_TIMEOUT`, `_check_long_bkp` envoie aussi un événement Sentry `long` (niveau `warning` : `sentry_alert(…, level='warning')`, type `long` de
+`SENTRY_ALERTS`, `all` compris ; réservation `<nick>#longsentry` de `overdue_alerts`, clé = `run_id`) — AVANT les gardes du push : sans abonné push (ou envoi indisponible, notifications en pause), un Bkp bloqué mais vivant
+n'était signalé par aucun canal ; ni `bkp_error` ni `overdue` ; l'alerte de retard (push et Sentry `overdue`) reste suspendue tant que le Bkp vit (décision). borgHelperWWW 1.39.0 sur un borgHelper < 1.0.228 (`bkp_state`
+sans `with_run_id`) : l'alerte est muette, dit par UNE ligne de journal (`_long_old_borghelper`), et la règle « processus prouvé » du watcher manque aussi — prérequis : borgHelper >= 1.0.228. *Décision 9* : le repli « dépôt
+occupé » dit la date du dernier Index de la base (`BorgHelperDB.last_index_date` : la PLUS RÉCENTE de `finished_at` de `index-last.json` (Index CLI « ok » : seul à l'écrire) et `MAX(indexed_at)` de `archive_snapshot_indexed` (UTC ; aussi écrite par l'Index de fin d'un Bkp, absente d'un Index sans archive nouvelle) — revue 4 R4-1 —,
+sinon inconnue) : `reste` `… — rapport tiré de la base (index du JJ/MM HH:MM)`, annonce stderr identique, `-j` : `depot_occupe_index` (ISO local, présent si la date est connue). Row 30 : quand `check_priority_lock` prouve
+un verrou de priorité connu (Bkp, Prune, DelBkp ; Restore le pose aussi — voir (f)), l'annonce d'avant borg (qui porte la date) est la seule, et `_report_busy_advice(prio=True)` garde le message de borg SANS le conseil `break-lock`. Row 29 : `_argv_is_borghelper_bkp`
+lit le programme AVANT ses arguments — sous le lanceur `borgHelper-launch.py` c'est l'élément qui suit (nom quelconque : `BORGHELPERWWW_BORGHELPER_BIN` renommé reconnu), sinon le PREMIER élément `borghelper…` (sans « www ») parmi les huit
+premiers dont la suite se lit comme une commande (`_cli_guess_cmd`) — plus le dernier : `-c Bkp -C /config/borghelperrc` et `-n borghelper1` sont prouvés ; reste non prouvé : Bkp lancé par la bibliothèque, binaire renommé HORS du lanceur,
+`/proc` masqué.
+*Limites documentées (row 37)* : (a) course : un Bkp qui prend le verrou entre le premier `borg info` et `prune --dry-run` de `prep_report` donne un `[WARN] … Failed to create/acquire the lock … — récupérable inconnu` en plus du repli
+(sortie et code justes) ; (b) la preuve du marqueur ne lit pas `-n` : dans un `CACHE_DIR` partagé entre un conteneur et l'hôte, le marqueur d'un Bkp A tué, dont le PID est celui d'un `borgHelper -c Bkp -n B` vivant sur l'hôte démarré
+avant le marqueur, est « prouvé » — A reste « en cours (au-delà du délai) » tant que B vit (cas très improbable : à lire, pas à coder) ; (c) AC de la spec : « D2 » (Report par un rc dont le préfixe n'a aucune base) est une ligne
+ERREUR code 2 (Boundaries : base absente = ERREUR) — l'AC se lit avec les Boundaries ; (d) « aucune archive en base — dépôt occupé » n'est pas vérifié contre une trace d'archive (borg occupé) ; (f) Restore (`borg extract`, verrou PARTAGÉ) pose `priority.lock` : si `prio` vient d'un Restore et que `borg info` échoue quand même sur « (timeout) », le détenteur exclusif est un autre processus (peut-être un verrou orphelin) et le conseil `break-lock` est tu à tort — fenêtre étroite (un Restore bloqué par un verrou orphelin échoue vite et relâche son verrou de priorité), limite assumée (revue 4 R4-6) ; (e) sous euid 0, `chmod 000` n'empêche pas la lecture :
+les sous-contrôles « marqueur illisible » (dv10) et « history.db illisible » (lb10) sont SKIP, dits ; la borne `a[:8]` de la preuve est bornée par une entrée de matrice (borgHelper au 9e élément : non prouvé).
+
 ---
 
 ## `Report --summary` : le résumé seul (1.0.225, story 104c)
@@ -5627,7 +5702,9 @@ journalisation de la Story 1 — voir [Envoi push réel](#envoi-push-réel-story
 `BORGHELPERWWW_BKP_STATUS_TIMEOUT` (déf. 21600s = 6h, AD-7 ; 1.28.4 : la clé rc `BKP_STATUS_TIMEOUT` du nick ou de
 `[DEFAULT]` l'emporte — `_bkp_timeout(nick)` → `BorgHelper.bkp_status_timeout(nick)`, utilisé par `/access`,
 `list_pending_bkp_status` du watcher, son message et son alerte Sentry, et l'alerte de retard) : délai au-delà duquel une ligne
-`started_at` sans `finished_at` est traitée comme un échec par `list_pending_bkp_status` (et, depuis 1.0.154, affichée
+`started_at` sans `finished_at` est traitée comme un échec par `list_pending_bkp_status` — SAUF si le marqueur du run vit et que son processus est
+PROUVÉ un `borgHelper … Bkp` (1.0.228, story 122 : `bkp_live_runs`, `/proc/<pid>/cmdline`) ; au-delà de 4 x ce délai, `_check_long_bkp` (borgHelperWWW 1.39.0)
+notifie « Bkp anormalement long », une fois par run, sans échec (push, et Sentry `long` niveau warning, revue 3 décision 7) — (et, depuis 1.0.154, affichée
 « probablement interrompu » par `borgHelper -c Status`, avec le même délai du nick lu dans son propre rc) — **le
 résultat en base reste `NULL`** dans ce cas précis (le watcher ne réécrit que `notified_at`, jamais
 `finished_at`/`result` d'une ligne qu'il n'a pas lui-même terminée) : le `'error'` de la journalisation

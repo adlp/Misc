@@ -2135,7 +2135,7 @@ async ${grab('loadStorage')}
     eq('décision Q104d-2 A : 2 s, 60 s ; horloge et minuterie par uiNow/uiLater/uiCancel (jamais Date/setTimeout directs dans la relecture) ; message en région vivante',
        [/const FRONT_POLL_MS=2000, FRONT_POLL_MAX_MS=60000;/.test(src),/function uiNow\(\)\{ return Date\.now\(\); \}/.test(src),
         !/Date\.now|setTimeout|clearTimeout/.test(grab('scheduleFrontPoll')+grab('frontPollTick')+grab('startFrontPoll')+grab('addFrontPoll')+grab('stopFrontPoll')),
-        /<div id="machinesPending" class="hint" role="status" aria-live="polite" hidden><\/div>/.test(src),/^<!-- UI_VERSION: 1\.31\.0 -->$/m.test(src)],[true,true,true,true,true]);
+        /<div id="machinesPending" class="hint" role="status" aria-live="polite" hidden><\/div>/.test(src),/^<!-- UI_VERSION: \d+\.\d+\.\d+ -->$/m.test(src)],[true,true,true,true,true]);
   }catch(e){ eq('page de garde, facettes (story 104d) : rendu sans exception',String(e&&e.stack||e),''); }
   // UI 1.27.1 (story 114) : POST /restore -> commandes CLI équivalentes (sûr, --fidele), texte échappé, bouton copier par commande
   try{

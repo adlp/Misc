@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.227"
+Version="1.0.228"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -3666,6 +3666,15 @@ def _bkp_running_readable(started_at):
 
 _BKP_STATUS_TIMEOUT_MAX=10*365*86400   # au-delà, datetime('now','-N seconds') rend NULL (ligne tenue pour interrompue)
 _BKP_UNTRACKED_TXT=" (suivi bkp_status indisponible)"   # 1.0.196 (story 74, décision Q1) : Bkp en cours sans sa ligne bkp_status
+_BKP_OVERTIME_TXT=" (au-delà du délai)"   # 1.0.228 (story 122, décision 2) : Bkp dont le marqueur vit, plus vieux que BKP_STATUS_TIMEOUT : en cours, jamais « interrompu »
+_REPORT_BUSY_TXT="dépôt occupé (Bkp ou autre opération) — rapport tiré de la base"   # 1.0.228 (story 122, décision 1) : même texte (« ⏳ » devant) pour la ligne marquée, l'annonce stderr et le message d'avant l'appel de borg
+def _busy_index_txt(busy):
+    """1.0.228 (story 122, revue 3 décision 9) : suffixe de la mention « dépôt occupé » — date du dernier Index de la base (« (index du JJ/MM HH:MM) »,
+    heure locale) pour que l'âge de la base tirée soit dit ; `busy` {'index': datetime|None} ; date inconnue : « (date du dernier Index inconnue) » ;
+    pas de repli (busy None) : rien."""
+    if not busy: return ''
+    d=busy.get('index')
+    return f" (index du {d.astimezone().strftime('%d/%m %H:%M')})" if d else " (date du dernier Index inconnue)"
 
 # 1.0.155 (story 18) : ligne bkp_status « ouverte » du nick — sans fin, et aucun Bkp démarré après elle (ordre started_at
 # puis rowid, celui de last_bkp_status) n'a fini en succès. Un Bkp tué suivi d'un Bkp réussi n'est plus « en cours » ; un
@@ -3710,7 +3719,7 @@ def _bkp_status_timeout(value=None,cfg=None,nick=None,quiet=False):
         _BKP_TIMEOUT_WARNED.add((nick,src,v))
         who=f"{nick}: " if nick else ''
         printer(f"[WARN] {who}{src}={v!r} invalide — 6 h appliquées (secondes, ou suffixe s/m/h : 90s, 5m, 12h)" if t is None else
-                f"[WARN] {who}{src}={v!r} : {t} s, très court — un Bkp plus long sera notifié en échec (suffixe h pour des heures)")
+                f"[WARN] {who}{src}={v!r} : {t} s, très court — un Bkp plus long dont le processus a disparu sera notifié en échec (suffixe h pour des heures)")   # 1.0.228 (story 122, revue 1 row 7) : un Bkp vivant n'est jamais un échec
     return t if t is not None else 21600
 
 def prettyTabelise(tab):
@@ -6500,6 +6509,31 @@ class BorgHelperDB:
             if isinstance(r_,dict) and isinstance(r_.get('message'),str): r_['message']=_rc_text_scrub(r_['message'])
         return rec
 
+    def last_index_date(self,nick):
+        """1.0.228 (story 122, revue 3 décision 9 ; revue 4 R4-1) : date (datetime locale) du dernier Index de ce nick, pour dire l'âge de la base tirée par
+        le repli « dépôt occupé » : la PLUS RÉCENTE de deux sources, aucune ne suffisant seule — `finished_at` de index-last.json si le dernier Index CLI
+        (`-c Index`, seul à l'écrire) s'est terminé « ok », et la plus récente `indexed_at` (UTC) de archive_snapshot_indexed dans diff.db (aussi écrite
+        par l'Index de fin d'un Bkp, qui n'écrit pas index-last.json ; un Index « ok » sans archive nouvelle n'écrit pas indexed_at). None si rien
+        (base jamais indexée, fichier jetable absent, lecture impossible). Lecture seule, jamais d'exception (Ctrl-C, 130, propagé)."""
+        from datetime import datetime,timezone
+        dates=[]
+        rec=self.read_index_last(nick)
+        if rec and rec.get('outcome')=='ok':
+            try:
+                d=datetime.fromisoformat(str(rec['finished_at'])); dates.append(d if d.tzinfo else d.astimezone())
+            except (KeyError,ValueError): pass
+        conn=None
+        try:
+            dp=self.get_diff_db(nick)
+            if os.path.exists(dp):
+                conn=_open_db(dp,nick=nick,role='read',empty_ok=True)
+                r=conn.execute("SELECT MAX(indexed_at) FROM archive_snapshot_indexed WHERE nick=?",(nick,)).fetchone()
+                if r and r[0]: dates.append(datetime.strptime(r[0],"%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone())
+        except (Exception,SystemExit) as e:
+            if isinstance(e,SystemExit) and e.code==130: raise
+        finally: _close_quiet(conn)
+        return max(dates) if dates else None
+
     def _report_running_lock_path(self,nick): return self._pid_lock_path(nick,'report-running')
     def set_report_running_lock(self,nick): self._set_pid_lock(self._report_running_lock_path(nick))
     def clear_report_running_lock(self,nick): self._clear_pid_lock(self._report_running_lock_path(nick))
@@ -7731,13 +7765,14 @@ class BorgHelperDB:
 
     def bkp_running(self,nick,timeout_s,db_path=None):
         """True si un Bkp de ce nick est en cours : ligne bkp_status ouverte du nick (_BKP_OPEN_WHERE), démarrée depuis
-        moins de timeout_s secondes (au-delà : bloquée, traitée en échec par le watcher, AD-7).
-        Jamais de création de base (AD-12). Lecture impossible : False (voir bkp_running_state)."""
+        moins de timeout_s secondes (au-delà : bloquée, traitée en échec par le watcher, AD-7 — sauf marqueur vivant prouvé, voir
+        bkp_running_state). Jamais de création de base (AD-12). Lecture impossible : False (voir bkp_running_state)."""
         return self.bkp_running_state(nick,timeout_s,db_path) is True
 
     def bkp_running_state(self,nick,timeout_s,db_path=None):
         """Comme bkp_running, à trois états (1.0.145, story 8 R3) : True (Bkp en cours depuis moins de timeout_s),
-        False (aucun, ou bloqué au-delà : traité en échec par le watcher), None (lecture impossible — jamais
+        False (aucun, ou au-delà du délai : traité en échec par le watcher SAUF si le marqueur du Bkp vit et que son processus est prouvé
+        un borgHelper … Bkp — 1.0.228, story 122 : _bkp_live / bkp_state le disent alors « en cours (au-delà du délai) »), None (lecture impossible — jamais
         confondue avec une fin de Bkp). history.db absente : False. Jamais de création de base (AD-12).
         1.0.155 (story 18, A18) : ligne ouverte au sens de _BKP_OPEN_WHERE (effacée par un Bkp plus récent réussi, comme
         Status) — un Bkp tué suivi d'un Bkp réussi n'est plus « en cours » jusqu'au délai, un Bkp vivant suivi d'un Bkp en
@@ -8008,6 +8043,22 @@ class BorgHelperDB:
                 try: os.unlink(t)
                 except OSError: pass
         return out
+    def bkp_marker_proven(self,nick,run_id):
+        """1.0.228 (story 122, revue 1 row 1, décision de l'utilisateur) : le processus du marqueur de `run_id` est-il PROUVÉ un borgHelper
+        lancé pour un Bkp ? PID lu dans le marqueur, puis /proc/<pid>/cmdline (_argv_is_borghelper_bkp — même source que l'orphelin). Seul ce
+        cas lève le délai BKP_STATUS_TIMEOUT d'un marqueur « vivant » (_bkp_live, bkp_state, watcher) ; marqueur illisible (_lock_holder
+        le dit « vivant » sans rien vérifier), PID d'un autre programme (PID repris, autre espace de PID), argv illisible : faux — la règle du
+        délai d'avant s'applique. Jamais une exception."""
+        try:
+            with open(f"{self._bkp_marker_base(nick)}.{run_id}") as f: pid=int(f.read().strip())
+        except (OSError,ValueError): return False
+        if pid<=0 or pid>=2**31: return False
+        return _argv_is_borghelper_bkp(_proc_argv(pid))
+    def bkp_live_runs(self,nick):
+        """1.0.228 (story 122, revue 1 rows 1, 16) : run_id des marqueurs VIVANTS du nick dont le processus est prouvé un Bkp (bkp_markers
+        puis bkp_marker_proven). Lu AVANT toute ligne bkp_status par le watcher : le marqueur est posé avant la ligne et retiré après
+        sa fin, l'ordre marqueurs puis base ne réclame jamais à tort la ligne d'un Bkp qui vient de finir. Illisible : exception."""
+        return {rid for rid in self.bkp_markers(nick) if self.bkp_marker_proven(nick,rid)}
     def bkp_status_known(self,nick,run_id,db_path=None):
         """La ligne bkp_status de run_id existe-t-elle ? Base absente : False. Lecture impossible : exception (l'appelant décide)."""
         db_path=self._hist(nick,db_path)
@@ -8060,9 +8111,18 @@ class BorgHelperDB:
     def list_pending_bkp_status(self,nick,timeout_s,db_path=None):
         """Lignes bkp_status prêtes à être réclamées par le watcher (borgHelperWWW) : terminées
         (finished_at renseigné) ou bloquées depuis plus de timeout_s secondes sans fin (AD-7).
-        Jamais de réclamation ici (lecture seule) — voir claim_bkp_status."""
+        Jamais de réclamation ici (aucune écriture de base) — voir claim_bkp_status. Revue 2 R2-8 : ce n'est PAS une lecture seule du cache — les
+        marqueurs de Bkp sont lus (bkp_markers) et ceux dont le processus est mort, ainsi que les traces « sans suivi » orphelines, sont retirés au passage.
+        1.0.228 (story 122, décision 2 de l'utilisateur ; revue 1 rows 1 et 16) : une ligne SANS fin dont le run a un marqueur VIVANT dont le
+        processus est PROUVÉ un borgHelper … Bkp (bkp_live_runs : CACHE_DIR et préfixe de ce BorgHelper, /proc/<pid>/cmdline) n'est pas prête —
+        le Bkp tourne ; marqueur mort, illisible ou PID d'un autre programme : règle du délai d'avant. Les marqueurs sont lus AVANT les lignes
+        (le marqueur est posé avant la ligne et retiré après sa fin : un Bkp qui vient de finir n'est jamais réclamé « bloqué »). Marqueurs
+        illisibles : liste d'avant (aucune ligne retenue à tort). Un Bkp vivant plus long que 4 fois le délai : alerte « anormalement long » du
+        watcher (borgHelperWWW), jamais un échec."""
         db_path=self._hist(nick,db_path)
         if db_path is None: return []
+        try: proven=self.bkp_live_runs(nick)
+        except Exception: proven=set()   # marqueurs illisibles : liste d'avant
         conn=None
         try:
             conn=_open_db(db_path,nick=None,role='read')
@@ -8072,6 +8132,7 @@ class BorgHelperDB:
                 (nick,)).fetchall()
             conn.close()
             _reader_sqlite_ok((db_path,'pending_end'))
+            rows=[r for r in rows if r[2] is not None or r[0] not in proven]   # 1.0.228 (story 122) : ligne sans fin d'un Bkp prouvé vivant : pas prête
             return [{'run_id':r[0],'started_at':r[1],'finished_at':r[2],'result':r[3],
                      'changed_during_backup':r[4],'read_errors':r[5]} for r in rows]
         except sqlite3.Error as e: _reader_sqlite_err(e,db_path,(db_path,'pending_end')); return []   # 1.0.176 (A78) : notifications sautées, dit (journal WWW)
@@ -8765,12 +8826,67 @@ def _borg_no_passphrase(rb):
         elif isinstance(i,str) and _NOPASS_RE.search(i): return True
     return False
 
+# 1.0.228 (story 122, décision 1) : échec de borg sur le VERROU DU DÉPÔT tenu par un autre processus (Bkp d'un autre CACHE_DIR ou d'un
+# autre compte, Prune, Index extérieur…) — le texte de borg « Failed to create/acquire the lock <chemin> (timeout). » (celui de Report, qui ne
+# passe pas --log-json) ou, pour un appelant qui le passe, le msgid LockTimeout. Mesuré sur borg 1.2.6 avec un verrou tenu par `borg
+# with-lock` (sortie brute : work/s122/log-json-lock.txt) : code 2 ; texte seul sur stderr sans --log-json ; avec --log-json, UNE ligne
+# {"type": "log_message", "message": "Failed to create/acquire the lock <chemin>/lock.exclusive (timeout).", "levelname": "ERROR",
+# "name": "borg.archiver", "msgid": "LockTimeout"} sur stderr. « (timeout) » seul : un LockFailed (droits, disque : « … the lock <chemin>
+# (Permission denied). ») n'est PAS un dépôt occupé. Toute autre erreur : jamais.
+_LOCKBUSY_RE=re.compile(r'Failed to create/acquire the lock .*\(timeout\)',re.IGNORECASE)
+
+def _borg_lock_busy(rb):
+    """Vrai si le résultat boex `rb` est un échec de borg faute d'avoir obtenu le verrou du dépôt dans le délai (dépôt occupé) ;
+    faux pour un succès (code 0/1), un borg tué ou toute autre erreur."""
+    if _borg_ok(rb) or rb.get('killed'): return False
+    for i in rb.get('stderr') or []:
+        if isinstance(i,dict):
+            if i.get('msgid')=='LockTimeout' or _LOCKBUSY_RE.search(str(i.get('message',''))): return True
+        elif isinstance(i,str) and _LOCKBUSY_RE.search(i): return True
+    return False
+
+class RepoBusyError(RuntimeError):
+    """1.0.228 (story 122) : borg info de Report a échoué sur le verrou du dépôt (_borg_lock_busy). Sous-classe de RuntimeError, même
+    message qu'avant : tout autre appelant de _boex_last_modified/cacheJsonBoexWithLM la traite comme avant ; report() seul la
+    reconnaît et retombe sur la base."""
+
+class _BusyFallbackError(Exception):
+    """1.0.228 (story 122, revue 1 row 6) : dépôt occupé ET repli sur la base impossible (diff.db absente, base illisible). str(e) : ligne
+    [ERREUR] complète (cause de la base, puis le message de borg) ; row_msg : texte de la colonne « reste » (cause de la base d'abord,
+    verrou abrégé) ; shown : le [ERREUR] de la base a déjà été dit (sys.exit des bases) — jamais répété (A51)."""
+    def __init__(self,msg,row_msg,shown):
+        super().__init__(msg); self.row_msg=row_msg; self.shown=shown
+
 def _proc_argv(pid):
     """1.0.184 (story 52) : argv d'un processus (/proc/<pid>/cmdline) ; None s'il est fini, illisible ou vide (noyau, zombie)."""
     try:
         with open(f'/proc/{pid}/cmdline','rb') as f: a=f.read()
     except OSError: return None
     return [x.decode(errors='replace') for x in a.split(b'\0')[:-1]] if a else None
+
+_BH_LAUNCHER_NAME='borgHelper-launch.py'   # revue 3 row 29 : nom du lanceur de bytecode de borgHelperWWW (_LAUNCHER_NAME de borgHelperWWW — à garder identique : contrôle de la matrice)
+
+def _argv_is_borghelper_bkp(a):
+    """1.0.228 (story 122, revue 1 row 1 ; revue 2 R2-1 ; revue 3 row 29) : vrai si l'argv `a` (_proc_argv) est celui d'un borgHelper lancé pour un
+    Bkp. Le PROGRAMME précède ses arguments : (1) sous le lanceur de bytecode de WWW (« borgHelper-launch.py », parmi les huit premiers
+    éléments) c'est l'élément QUI SUIT, quel que soit son nom (BORGHELPERWWW_BORGHELPER_BIN renommé) ; (2) sinon le PREMIER des huit
+    premiers éléments au nom de base « borgHelper… » (sans « WWW » : le serveur ne tient aucun marqueur de Bkp) dont la suite se lit comme
+    une commande — jamais le dernier : une valeur placée après `-c Bkp` (`-C /config/borghelperrc`, `-n borghelper1`) porte aussi ce nom.
+    La commande est lue dans la suite par le parseur de la CLI (_cli_guess_cmd : options courtes groupées `-dcBkp`/`-IcBkp`, valeur d'une
+    option sautée) et vaut « Bkp » sans casse — jamais une VALEUR « bkp » (`-c Report -n bkp`, `-f Bkp`) ni un autre programme qui cite « Bkp ».
+    None, vide, programme étranger, borgHelper d'une autre commande (BkpReconcile compris) : faux."""
+    if not a: return False
+    h=a[:8]
+    for i,x in enumerate(h):
+        if os.path.basename(x).lower()==_BH_LAUNCHER_NAME.lower():
+            cmd=_cli_guess_cmd(a[i+2:]) if i+1<len(a) else None   # a[i+1] : le programme, quel que soit son nom
+            return cmd is not None and cmd.lower()=='bkp'
+    for i,x in enumerate(h):
+        bn=os.path.basename(x).lower()
+        if bn.startswith('borghelper') and 'www' not in bn:
+            cmd=_cli_guess_cmd(a[i+1:])
+            if cmd is not None: return cmd.lower()=='bkp'
+    return False
 
 def _proc_environ(pid):
     """1.0.198 (story 76) : environnement d'un processus (/proc/<pid>/environ), {bytes: bytes}. Illisible (autre uid, processus
@@ -8780,6 +8896,9 @@ def _proc_environ(pid):
 # 1.0.198 (revue story 76) : erreurs de LECTURE absorbées par la recherche d'un orphelin (base occupée, illisible, refusée par
 # sys.exit, /proc ou dossier illisible) — SystemExit 130 (Ctrl-C) toujours relancé par l'appelant ; tout le reste se propage
 _READ_ERRORS=(OSError,sqlite3.Error,DbKeyError,DbModeError,DbCodecError,DbTamperError,SchemaVersionError,SystemExit)
+# 1.0.228 (story 122, revue 1 row 5) : erreurs de lecture de history.db que _bkp_live (non strict) transforme en « Bkp en cours daté par le
+# marqueur » — les mêmes, sans SystemExit ; toute autre exception (erreur de programmation) se propage comme avant
+_LIVE_READ_ERRORS=(OSError,sqlite3.Error,DbKeyError,DbModeError,DbCodecError,DbTamperError,SchemaVersionError)
 
 def _argv_bkp_run(a):
     """1.0.198 (story 76, D181, décision de l'utilisateur Q2) : run_id d'un borg create lancé par backup(), lu dans son argv —
@@ -9134,7 +9253,9 @@ class BorgRunner:
 
     def _boex_last_modified(self,nick,debug=0):
         rb=self.boex(nick,['info','--json'],debug=debug)
-        if not _borg_ok(rb) or not rb['stdout']: raise RuntimeError(_rb_errmsg(rb,'borg info',n=3,cut=None))   # 1.0.173 (A64)
+        if not _borg_ok(rb) or not rb['stdout']:
+            if _borg_lock_busy(rb): raise RepoBusyError(_rb_errmsg(rb,'borg info',n=3,cut=None))   # 1.0.228 (story 122) : dépôt occupé, Report retombe sur la base
+            raise RuntimeError(_rb_errmsg(rb,'borg info',n=3,cut=None))   # 1.0.173 (A64)
         _borg_warn(nick,'borg info',rb)   # 1.0.176 (A77)
         return rb['stdout'][0]['repository']['last_modified']
 
@@ -9488,6 +9609,7 @@ class BorgHelper:
             if debug: print('Cache miss — appel borg')
             rbc=self.borg.boex(nick,boexarg,debug=debug)
             if not _borg_ok(rbc) or not rbc.get(output):   # 1.0.175 (revue story 38) : avant « list index out of range »
+                if _borg_lock_busy(rbc): raise RepoBusyError(_rb_errmsg(rbc,'borg '+' '.join(boexarg[:1]),cut=None))   # 1.0.228 (story 122 ; revue 2 R2-6 : message de borg entier, le conseil break-lock le cite) : dépôt occupé (course : Bkp démarré entre les deux borg info)
                 raise RuntimeError(_rb_errmsg(rbc,'borg '+' '.join(boexarg[:1])))
             _borg_warn(nick,'borg '+' '.join(boexarg[:1]),rbc)   # 1.0.176 (revue story 39) : code 1 -> avertissement dit (avant : muet)
             details=rbc[output][0]
@@ -14093,7 +14215,7 @@ class BorgHelper:
         if pr is None: return None
         return pr[0] if pr[0] else {'error':pr[1]}
 
-    def bkp_state(self,nick,bkp_live=True):
+    def bkp_state(self,nick,bkp_live=True,with_run_id=False):
         """État du Bkp du nick, forme JSON de Status : {'bkp_running': {started_at, en_attente, orphelin, sans_suivi} | None,
         'bkp_interrupted': {started_at, verifie} | None, 'bkp_stale': {started_at, timeout_s} | None, 'bkp_unknown': bool}
         (bkp_unknown : _bkp_live illisible — Status ne l'expose pas). 1.0.188 (story 59) : extrait
@@ -14112,7 +14234,15 @@ class BorgHelper:
         ouverte tuée est en cours, la ligne tuée interrompue) ; sans_suivi : Bkp vivant dont la ligne n'a pu être écrite (trace
         « sans suivi » de backup(), début = date du marqueur) — Status : « Bkp en cours depuis … (suivi bkp_status indisponible) ».
         Revue : la ligne la plus récente d'un run dont le marqueur VIT n'est jamais bkp_interrupted (Bkp vivant moins récent que
-        celui rendu) ; marqueurs illisibles à ce moment : rien d'interrompu, bkp_unknown."""
+        celui rendu) ; marqueurs illisibles à ce moment : rien d'interrompu, bkp_unknown.
+        1.0.228 (story 122, décision 2 de l'utilisateur) : MARQUEUR VIVANT = EN COURS — le Bkp dont le marqueur vit et dont la ligne dépasse
+        BKP_STATUS_TIMEOUT est bkp_running {…, au_dela_du_delai: true} (clé présente seulement dans ce cas) ; bkp_stale (« probablement
+        interrompu ») ne reste que pour une ligne sans marqueur vivant (processus disparu, marqueur d'un autre CACHE_DIR/compte invisible).
+        Revue 1 row 1 : « vivant » = processus PROUVÉ un borgHelper … Bkp (bkp_marker_proven, /proc/<pid>/cmdline) ; marqueur vivant sans
+        preuve (PID repris, autre espace de PID, illisible) : la ligne périmée reste bkp_stale, comme avant.
+        Revue 2 R2-2 (row 19) : `with_run_id` (borgHelperWWW, alerte « Bkp anormalement long ») ajoute `run_id` à bkp_running — l'identité stable
+        du run (marqueur, puis ligne), contrairement à started_at (date du marqueur d'un Bkp en attente de l'Index, puis début de sa ligne) ;
+        absent par défaut : la forme JSON de Status est inchangée."""
         timeout_s=self.bkp_status_timeout(nick)
         bkp_row=self.db.get_running_bkp_status(nick,timeout_s=timeout_s)
         if bkp_live:
@@ -14121,16 +14251,21 @@ class BorgHelper:
             other=bkp_row if bkp_row and not (live and live.get('run_id')==bkp_row['run_id']) else None
             bkp_stale=other if other and other['stale'] else None
             bkp_interrupted=other if other and not other['stale'] and not unknown else None
-            if bkp_interrupted:   # 1.0.196 (revue story 74) : un run dont le marqueur vit n'est jamais « interrompu » (Bkp vivant
-                try:              # moins récent que celui rendu par _bkp_live, ex. un Bkp sans_suivi plus récent)
-                    if bkp_interrupted['run_id'] in self.db.bkp_markers(nick): bkp_interrupted=None
-                except Exception: bkp_interrupted=None; unknown=True
+            if bkp_interrupted or bkp_stale:   # 1.0.196 (revue story 74) : un run dont le marqueur vit n'est jamais « interrompu » (Bkp vivant
+                try:                           # moins récent que celui rendu par _bkp_live, ex. un Bkp sans_suivi plus récent) ;
+                    if other['run_id'] in self.db.bkp_markers(nick):   # marqueur vivant : jamais « interrompu » (1.0.196)
+                        bkp_interrupted=None
+                        if self.db.bkp_marker_proven(nick,other['run_id']): bkp_stale=None   # 1.0.228 (story 122, row 1) : ni « probablement interrompu » si le processus est PROUVÉ un Bkp
+                except Exception:
+                    if bkp_interrupted: bkp_interrupted=None; unknown=True
         else:
             live={**bkp_row,'en_attente':False,'orphelin':False,'sans_suivi':False} if bkp_row and not bkp_row['stale'] else None
             bkp_stale=bkp_row if bkp_row and bkp_row['stale'] else None; bkp_interrupted=None
         return {
             'bkp_running':{'started_at':live['started_at'],'en_attente':bool(live['en_attente']),'orphelin':bool(live['orphelin']),
-                           'sans_suivi':bool(live.get('sans_suivi'))} if live else None,
+                           'sans_suivi':bool(live.get('sans_suivi')),
+                           **({'au_dela_du_delai':True} if live.get('depasse') else {}),   # 1.0.228 (story 122) : clé seulement quand vraie
+                           **({'run_id':live.get('run_id')} if with_run_id else {})} if live else None,   # revue 2 R2-2 : identité stable du run, à la demande
             'bkp_interrupted':{'started_at':bkp_interrupted['started_at'],'verifie':self.db.repo_orphan_checkable(nick)} if bkp_interrupted else None,
             'bkp_stale':{'started_at':bkp_stale['started_at'],'timeout_s':timeout_s} if bkp_stale else None,
             'bkp_unknown':bool(bkp_live and unknown),   # _bkp_live illisible (Status n'en dit rien ; /access : inconnu, jamais une fin)
@@ -14166,7 +14301,7 @@ class BorgHelper:
             except (ValueError,TypeError): readable=run['started_at']
             what=(f"Bkp interrompu (borgHelper arrêté), {_ORPHAN_TXT}" if run.get('orphelin') else   # 1.0.186 (story 55)
                   "Bkp en attente de l'Index" if run.get('en_attente') else "Bkp en cours")
-            printer(f"  {what} depuis {readable}{_BKP_UNTRACKED_TXT if run.get('sans_suivi') else ''}")   # 1.0.196 (story 74, Q1)
+            printer(f"  {what} depuis {readable}{_BKP_UNTRACKED_TXT if run.get('sans_suivi') else ''}{_BKP_OVERTIME_TXT if run.get('au_dela_du_delai') else ''}")   # 1.0.196 (story 74, Q1) ; 1.0.228 (story 122)
         bi=st.get('bkp_interrupted')
         if bi:   # 1.0.186 : aussi sous un Bkp vivant d'un autre run (décision de l'utilisateur, revue)
             try: readable=_bkp_running_readable(bi['started_at'])
@@ -15595,7 +15730,15 @@ class BorgHelper:
         1.0.198 (story 76, D183, décision de l'utilisateur Q1) : sans marqueur vivant ni orphelin de ses lignes dans le roster, un
         borg create orphelin du run d'une ligne ouverte non périmée qui ne tient PAS encore le verrou (démarrage, attente du
         verrou) est orphelin aussi (_bkp_prelock_orphan : dépôt local, base lue, /proc parcouru seulement s'il y a une telle
-        ligne) — avant : « Bkp interrompu … aucun processus » le temps de la fenêtre, et le watcher relançait BkpReconcile."""
+        ligne) — avant : « Bkp interrompu … aucun processus » le temps de la fenêtre, et le watcher relançait BkpReconcile.
+        1.0.228 (story 122, décision 2 de l'utilisateur) : MARQUEUR VIVANT = EN COURS. Une ligne ouverte plus vieille que
+        BKP_STATUS_TIMEOUT dont le marqueur vit n'est plus écartée : candidat 'depasse' True (« Bkp en cours depuis … (au-delà du
+        délai) », 'stale' False) — le délai ne qualifie « probablement interrompu » (Status) que si le marqueur est mort ou absent.
+        Revue 1 row 1 : le délai n'est levé QUE si /proc/<pid>/cmdline du marqueur prouve un borgHelper … Bkp (bkp_marker_proven) ; marqueur
+        « vivant » sans preuve (PID repris par un autre programme, autre espace de PID, marqueur illisible, argv illisible) : règle d'avant.
+        history.db illisible avec un marqueur vivant, strict faux : Bkp en cours daté par le marqueur ('sans_suivi' et 'suivi_illisible' True,
+        comme la trace de 1.0.196 ; erreurs de lecture seules — row 5 ; avant : None, Report interrogeait borg et échouait sur le verrou) ;
+        strict : l'exception, comme avant. Orphelin (SANS marqueur) : inchangé, le délai reste la règle."""
         from datetime import datetime,timezone
         try:
             marks=self.db.bkp_markers(nick)
@@ -15619,19 +15762,38 @@ class BorgHelper:
                 # ligne) ; ligne périmée ou close : ce run ne compte pas. Rendu : le plus récent des candidats (début,
                 # puis date du marqueur) — revue : un Bkp en attente plus récent l'emporte sur un Bkp en cours plus ancien.
                 def at_mark(rid): return datetime.fromtimestamp(int(marks[rid]),timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                timeout_s=self.bkp_status_timeout(nick); cands=[]
-                for rid in marks:
-                    if self.db.bkp_untracked(nick,rid):
-                        cands.append({'run_id':rid,'started_at':at_mark(rid),'stale':False,'en_attente':False,'sans_suivi':True}); continue
-                    r=self.db.bkp_status_open(nick,rid,timeout_s=timeout_s)
-                    if r:
-                        if not r['stale']: r['en_attente']=False; cands.append(r)
-                    elif not self.db.bkp_status_known(nick,rid):
-                        cands.append({'run_id':rid,'started_at':at_mark(rid),'stale':False,'en_attente':True})
+                # 1.0.228 (story 122, décision 2 de l'utilisateur ; revue 1 rows 1 et 5) : un marqueur VIVANT dont le processus est PROUVÉ un
+                # borgHelper … Bkp (bkp_marker_proven) — sa ligne plus vieille que BKP_STATUS_TIMEOUT n'est plus écartée : candidat « en cours depuis …
+                # (au-delà du délai) » (depasse True ; stale remis à False : le délai ne qualifie « probablement interrompu » que sans marqueur
+                # prouvé) ; marqueur vivant SANS preuve (PID repris, autre espace de PID, marqueur illisible) : ligne périmée écartée, règle d'avant.
+                # history.db illisible (strict faux ; erreurs de lecture seules, _LIVE_READ_ERRORS) : Bkp en cours daté par le marqueur, comme la
+                # trace « sans suivi » (suivi_illisible : la règle du Bkp précédent n'est pas appliquée, dite) — un marqueur plus vieux que le délai
+                # n'y compte que s'il est prouvé ; avant : None, Report interrogeait borg et échouait sur le verrou du dépôt. strict (Status) :
+                # l'exception, bkp_unknown, comme avant.
+                try:
+                    timeout_s=self.bkp_status_timeout(nick); cands=[]
+                    for rid in marks:
+                        if self.db.bkp_untracked(nick,rid):
+                            cands.append({'run_id':rid,'started_at':at_mark(rid),'stale':False,'en_attente':False,'sans_suivi':True}); continue
+                        r=self.db.bkp_status_open(nick,rid,timeout_s=timeout_s)
+                        if r:
+                            # 1.0.228 (story 122, revue 1 row 1) : le délai n'est levé que si le processus du marqueur est PROUVÉ un borgHelper … Bkp
+                            # (/proc/<pid>/cmdline) ; marqueur « vivant » sans preuve (PID repris, autre espace de PID, illisible) : règle d'avant
+                            if r['stale'] and not self.db.bkp_marker_proven(nick,rid): continue
+                            r['depasse']=bool(r['stale']); r['stale']=False; r['en_attente']=False; cands.append(r)
+                        elif not self.db.bkp_status_known(nick,rid):
+                            cands.append({'run_id':rid,'started_at':at_mark(rid),'stale':False,'en_attente':True})
+                except _LIVE_READ_ERRORS as e:   # 1.0.228 (story 122, revue 1 row 5) : erreurs de lecture seules
+                    if strict: raise
+                    if debug: printer(f"[debug] {nick} : suivi bkp_status illisible ({type(e).__name__}: {e}) — Bkp daté par le marqueur")
+                    tmo=self.bkp_status_timeout(nick,quiet=True)
+                    # revue 1 row 1 : sans lecture de la ligne, un marqueur plus vieux que le délai ne compte que si son processus est prouvé
+                    cands=[{'run_id':rid,'started_at':at_mark(rid),'stale':False,'en_attente':False,'sans_suivi':True,'suivi_illisible':True}
+                           for rid in marks if time.time()-marks[rid]<=tmo or self.db.bkp_marker_proven(nick,rid)]
                 if not cands: return None
                 row=max(cands,key=lambda r:(r['started_at'],marks[r['run_id']]))
                 st=datetime.strptime(row['started_at'],"%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-            row.setdefault('orphelin',False); row.setdefault('sans_suivi',False)
+            row.setdefault('orphelin',False); row.setdefault('sans_suivi',False); row.setdefault('depasse',False)
         except Exception:
             if strict: raise   # 1.0.186 (story 55) : Status distingue « lecture impossible » de « rien de vivant »
             return None
@@ -15641,7 +15803,7 @@ class BorgHelper:
         if not quiet:
             what=(f"Bkp interrompu (borgHelper arrêté), {_ORPHAN_TXT}" if row['orphelin'] else
                   "Bkp en attente de l'Index" if row['en_attente'] else "Bkp en cours")
-            printer(f"  {nick} : {what} depuis {row['depuis']}{_BKP_UNTRACKED_TXT if row['sans_suivi'] else ''} — rapport tiré de la base, borg non interrogé")
+            printer(f"  {nick} : {what} depuis {row['depuis']}{_BKP_UNTRACKED_TXT if row['sans_suivi'] else ''}{_BKP_OVERTIME_TXT if row['depasse'] else ''} — rapport tiré de la base, borg non interrogé")
         return row
 
     def _bkp_prelock_orphan(self,nick,debug=0):
@@ -15690,7 +15852,7 @@ class BorgHelper:
             if lv:
                 lv['voisin']=o
                 what=f"Bkp de {o} interrompu, {_ORPHAN_TXT}" if lv['orphelin'] else f"Bkp de {o} en cours"   # 1.0.184
-                printer(f"  {nick} : {what} sur le même dépôt depuis {lv['depuis']}{_BKP_UNTRACKED_TXT if lv['sans_suivi'] else ''} — rapport tiré de la base, borg non interrogé")
+                printer(f"  {nick} : {what} sur le même dépôt depuis {lv['depuis']}{_BKP_UNTRACKED_TXT if lv['sans_suivi'] else ''}{_BKP_OVERTIME_TXT if lv.get('depasse') else ''} — rapport tiré de la base, borg non interrogé")
                 return lv
         return None
 
@@ -15707,20 +15869,26 @@ class BorgHelper:
         if live.get('voisin'):
             what=f"Bkp de {live['voisin']} interrompu, {_ORPHAN_TXT}" if live.get('orphelin') else f"Bkp de {live['voisin']} en cours"
             ss=bool(live.get('sans_suivi'))   # 1.0.196 (story 74, Q1)
-            mention=f"⏳ {what} sur le dépôt depuis {live['depuis']}"+(_BKP_UNTRACKED_TXT if ss else '')
+            mention=f"⏳ {what} sur le dépôt depuis {live['depuis']}"+(_BKP_UNTRACKED_TXT if ss else '')+(_BKP_OVERTIME_TXT if live.get('depasse') else '')
             row['reste']=f"{cur} — {mention}" if cur not in (None,'') else mention
-            if as_json: row['bkp_voisin']={'nick':live['voisin'],'started_at':live['started_iso'],'depuis':live['depuis'],'en_attente':live['en_attente'],
-                                           'orphelin':bool(live.get('orphelin')),'sans_suivi':ss}
+            if as_json:
+                row['bkp_voisin']={'nick':live['voisin'],'started_at':live['started_iso'],'depuis':live['depuis'],'en_attente':live['en_attente'],
+                                   'orphelin':bool(live.get('orphelin')),'sans_suivi':ss}
+                if live.get('depasse'): row['bkp_voisin']['au_dela_du_delai']=True   # 1.0.228 (story 122) : clé seulement quand vraie
             return 0
         ss=bool(live.get('sans_suivi'))   # 1.0.196 (story 74, Q1) : pas de ligne pour ce run -> précédent = dernière ligne du nick
-        prev=self.db.previous_bkp_status(nick,None if live['en_attente'] or ss else live['run_id'])
+        if live.get('suivi_illisible'):   # 1.0.228 (story 122, revue 1 row 5) : la dernière ligne serait celle du Bkp en cours, pas « le précédent » : règle non appliquée, dite
+            printer(f"[WARN] {nick}: Bkp précédent non vérifié (suivi bkp_status illisible) — règle « précédent en erreur » non appliquée"); prev=None
+        else: prev=self.db.previous_bkp_status(nick,None if live['en_attente'] or ss else live['run_id'])
         failed=bool(prev and prev['failed'])
         orph=bool(live.get('orphelin'))   # 1.0.184 (story 52) : Bkp interrompu, borg encore actif -> alerte (décision de l'utilisateur)
         what=f"Bkp interrompu, {_ORPHAN_TXT}" if orph else "Bkp en attente de l'Index" if live['en_attente'] else "Bkp en cours"
-        mention=f"⏳ {what} depuis {live['depuis']}"+(_BKP_UNTRACKED_TXT if ss else '')+(" — Bkp précédent en erreur" if failed else '')
+        mention=f"⏳ {what} depuis {live['depuis']}"+(_BKP_UNTRACKED_TXT if ss else '')+(_BKP_OVERTIME_TXT if live.get('depasse') else '')+(" — Bkp précédent en erreur" if failed else '')
         row['reste']=f"{cur} — {mention}" if cur not in (None,'') else mention
-        if as_json: row['bkp_en_cours']={'started_at':live['started_iso'],'depuis':live['depuis'],'precedent_en_erreur':failed,'en_attente':live['en_attente'],
-                                         'orphelin':orph,'sans_suivi':ss}
+        if as_json:
+            row['bkp_en_cours']={'started_at':live['started_iso'],'depuis':live['depuis'],'precedent_en_erreur':failed,'en_attente':live['en_attente'],
+                                 'orphelin':orph,'sans_suivi':ss}
+            if live.get('depasse'): row['bkp_en_cours']['au_dela_du_delai']=True   # 1.0.228 (story 122, décision 2) : clé seulement quand vraie
         if not (failed or orph): return 0
         if htrep:
             if nick not in errhost: errhost.append(nick)
@@ -15798,6 +15966,71 @@ class BorgHelper:
         un Bkp vivant (revue story 50 : un seul exemplaire)."""
         return tcmpl[nick] if htrep else {'nom':f"*** {nick}",'duree':tcmpl[nick]['_msg'],'depuis':'','derniere':'','taille':'','recuperable':'','reste':'','modifications':''}
 
+    def _report_msg_noarch(self,nick,tcmpl,live=None,busy=False):
+        """1.0.228 (story 122, décision 3 de l'utilisateur ; revue 3, décision 8 : REMPLACÉE) : jumelles report/report_offline — nick SANS archive
+        en base pendant son Bkp (live : Bkp du nick, en cours ou en attente de l'Index) : « aucune archive en base — Bkp en cours depuis HH:MM »
+        dans tous les cas (jamais « premier Bkp » : la base seule — régénérable, neuve après un déplacement de CACHE_DIR, créée par le Bkp
+        lui-même — ne prouve pas que le dépôt est vide), plus le conseil « lancez : borgHelper -c Index » (qui induit en erreur : l'Index attend
+        la fin du Bkp) ; dépôt occupé sans Bkp prouvé (busy, base présente et vide) : « aucune archive en base — dépôt occupé ». Bkp d'un voisin,
+        orphelin (Bkp interrompu : jamais « Bkp en cours ») et rapport sans Bkp ni dépôt occupé : texte d'avant. Code de sortie inchangé (aucune
+        archive = alerte, 1). Modifie tcmpl[nick]['_msg']."""
+        m=tcmpl.get(nick,{}).get('_msg')
+        if not m: return
+        if live and not live.get('voisin') and not live.get('orphelin'):
+            tcmpl[nick]['_msg']=f"aucune archive en base — Bkp en cours depuis {str(live['depuis']).split(' (')[0]}"
+        elif busy and not m.startswith('diff.db absent'): tcmpl[nick]['_msg']="aucune archive en base — dépôt occupé"
+
+    def _report_busy_mark(self,nick,row,as_json,busy=None):
+        """1.0.228 (story 122, décision 1 de l'utilisateur ; revue 3, décision 9) : ligne d'un nick dont borg a échoué sur le verrou du dépôt, rapport
+        tiré de la base — colonne « reste » suffixée « ⏳ dépôt occupé (Bkp ou autre opération) — rapport tiré de la base (index du JJ/MM HH:MM) »
+        (la date du dernier Index de la base : une base d'un autre CACHE_DIR peut dater de semaines ; inconnue : « (date du dernier Index
+        inconnue) ») ; -j : champ booléen `depot_occupe` (présent seulement alors) et, date connue, `depot_occupe_index` (ISO local). Jamais une
+        alerte ni un code 2 pour ce seul motif : MAX_AGE_BKP et « aucune archive » restent la règle de l'appelant. `busy` : {'index': datetime|None}."""
+        cur=row.get('reste'); mention=f"⏳ {_REPORT_BUSY_TXT}{_busy_index_txt(busy)}"
+        row['reste']=f"{cur} — {mention}" if cur not in (None,'') else mention
+        if as_json:
+            row['depot_occupe']=True
+            if busy and busy.get('index'): row['depot_occupe_index']=busy['index'].isoformat(timespec='seconds')
+
+    def _report_busy_fallback(self,nick,busy_err,maxp=None,prio=False):
+        """1.0.228 (story 122, décision 1) : borg info de Report a échoué sur le verrou du dépôt (RepoBusyError) -> ((tcmpl,tbkps),busy) tirés de la
+        base (prep_report_from_db) ; busy = {'index': date du dernier Index de la base ou None} (décision 9). Revue 1 row 6 : l'annonce
+        (_REPORT_BUSY_TXT, suivie de la date de l'Index) n'est dite qu'APRÈS le succès de la lecture de la base. Revue 1
+        row 3 (décision de l'utilisateur) : un verrou orphelin (borg ne casse que les verrous périmés de SON hôte) ne doit pas passer pour un
+        état passager — le message de borg (cause exacte) reste sur stderr, suivi de « s'il persiste : borg break-lock (si aucun borg ne
+        tourne) », et, pour un dépôt LOCAL, de l'âge du verrou (mtime de lock.exclusive). Revue 3 row 30 : `prio` (check_priority_lock a prouvé
+        un Bkp/Restore : le message d'avant borg a DÉJÀ annoncé le repli) — une seule annonce, et pas de conseil break-lock (le détenteur est
+        connu). Code inchangé (règles ordinaires). Base absente
+        (diff.db jamais créée) ou illisible : _BusyFallbackError (code 2, la ligne ERREUR d'avant) — cause de la base d'abord, verrou abrégé.
+        Ctrl-C (130) propagé."""
+        mk=_print_mark()
+        try: res=self.prep_report_from_db(nick,maxp=maxp)
+        except (Exception,SystemExit) as e:
+            if isinstance(e,SystemExit) and e.code==130: raise
+            shown=isinstance(e,SystemExit)   # sys.exit des bases : son [ERREUR] est déjà dit (A51 : jamais en double)
+            cause=_stop_text(e,mk) if shown else str(e)
+            if shown: self._report_busy_advice(nick,busy_err,prio)   # revue 2 R2-5 : l'[ERREUR] de la base est dit, le message de borg et le conseil break-lock sur une ligne à part
+            raise _BusyFallbackError(f"{cause} — repli sur la base impossible (dépôt verrouillé : {busy_err})",f"{cause} — dépôt verrouillé (timeout), repli impossible",shown)
+        if str(res[0].get(nick,{}).get('_msg','')).startswith('diff.db absent'):
+            raise _BusyFallbackError(f"diff.db absent — repli sur la base impossible (dépôt verrouillé : {busy_err})","diff.db absent — dépôt verrouillé (timeout), repli impossible",False)
+        busy={'index':self.db.last_index_date(nick)}
+        if not prio: printer(f"  {nick} : {_REPORT_BUSY_TXT}{_busy_index_txt(busy)}")
+        self._report_busy_advice(nick,busy_err,prio)
+        return res,busy
+
+    def _report_busy_advice(self,nick,busy_err,prio=False):
+        """Revue 2 R2-5 : ligne (non-[ERREUR]) « <nick> : borg : <message de borg> — s'il persiste : borg break-lock (si aucun borg ne tourne) »,
+        suivie de l'âge du verrou pour un dépôt LOCAL — la même pour le repli réussi et pour le repli impossible dont l'[ERREUR] est déjà dit
+        (base illisible, sys.exit) ; base absente / exception ordinaire : le message de borg est dans l'[ERREUR] (str de _BusyFallbackError).
+        Revue 3 row 30 : `prio` (un Bkp/Restore connu tient le verrou, check_priority_lock) : le message de borg et l'âge, SANS le conseil
+        break-lock (le verrou n'est pas orphelin)."""
+        age=''
+        try:
+            repo=BorgHelperDB._repo_local_path(self.borg.cfgreaded(nick))
+            if repo is not None: age=f" ; verrou du dépôt posé {_age_readable((time.time()-os.stat(os.path.join(repo,'lock.exclusive')).st_mtime)/3600)}"
+        except (OSError,ValueError,KeyError,configparser.Error): pass   # dépôt distant, lock.exclusive absent (lecteurs du roster) : rien à dire
+        printer(f"  {nick} : borg : {busy_err}{'' if prio else ' — s'+chr(39)+'il persiste : borg break-lock (si aucun borg ne tourne)'}{age}")
+
     def report_offline(self,nicks,htrep=False,debug=0,maxp=None,as_json=False,summary_only=False):
         """Report hors ligne (diff.db seule, jamais borg). summary_only (1.0.225, story 104c : `Report --summary`) : le tableau de
         résumé SEUL — même boucle, mêmes lignes, mêmes codes et mêmes lignes d'état que le Report complet pour ce qui concerne la
@@ -15837,6 +16070,7 @@ class BorgHelper:
             if '_msg' in tcmpl.get(nick,{}):
                 errcode=max(errcode,1)   # 1.0.171 (revue story 34) : jamais un 2 d'un nick précédent écrasé
                 if htrep: errhost.append(nick)
+                self._report_msg_noarch(nick,tcmpl,live)   # 1.0.228 (story 122, décision 3 puis 8, jumelle de report) : Bkp en cours sans archive en base
                 reshos[nick]=self._report_msg_row(nick,tcmpl,htrep)
                 self._report_space(nick,reshos[nick]); self._report_space_mark(nick,reshos[nick],as_json,htrep,errhost)   # 1.0.209 (row 26)
                 self._bkp_absent_mark(nick,reshos[nick],as_json)   # 1.0.217 (story 118, jumelles)
@@ -15920,9 +16154,13 @@ class BorgHelper:
             try:   # revue 96, 3 (row 30) : valeur à « % » (BORG_REPO lu par les verrous) avant le rapport du nick -> ce nick seul
                 cfg=self.borg.cfgreaded(nick,debug=debug)
                 live=self._bkp_live(nick,debug=debug) or self._bkp_neighbor(nick)   # 1.0.183 (story 50) : Bkp vivant (ou du nick voisin) -> base seule, ni borg ni attente
+                prio=False
                 if not live:
                     if self.db.check_priority_lock(nick):
-                        printer(f"  {nick}: Bkp/Restore en cours — borg info sera mis en attente du verrou")
+                        prio=True
+                        # 1.0.228 (story 122) : avant, « borg info sera mis en attente du verrou » — FAUX (aucun --lock-wait : borg abandonne
+                        # au bout de 1 s, ligne ERREUR, code 2). Désormais : le repli sur la base, annoncé tel qu'il sera dit s'il a lieu
+                        printer(f"  {nick}: Bkp/Restore en cours — si le dépôt est occupé : {_REPORT_BUSY_TXT}{_busy_index_txt({'index':self.db.last_index_date(nick)})}")
                     self.db.set_report_running_lock(nick)
                     self.db.wait_index_idle(nick,timeout=30)
             except configparser.InterpolationError as e:
@@ -15931,9 +16169,13 @@ class BorgHelper:
                 reshos[nick]={'nom':nick if htrep else f"*** ERREUR {nick}",'duree':'—','depuis':'ERREUR','derniere':'—','taille':'—',
                               'recuperable':'—','reste':f"⚠ {_html_esc(err_msg) if htrep else err_msg}"}
                 resbck[nick]={}; continue
-            mk=_print_mark()
+            mk=_print_mark(); busy=None
             try:
-                (tcmpl,tbkps)=self.prep_report_from_db(nick,maxp=maxp) if live else self.prep_report(nick,debug=debug,maxp=maxp)
+                if live: (tcmpl,tbkps)=self.prep_report_from_db(nick,maxp=maxp)
+                else:
+                    try: (tcmpl,tbkps)=self.prep_report(nick,debug=debug,maxp=maxp)
+                    except RepoBusyError as be:   # 1.0.228 (story 122, décision 1) : verrou du dépôt tenu par un autre -> la base (jamais le code 2 pour ce seul motif)
+                        ((tcmpl,tbkps),busy)=self._report_busy_fallback(nick,be,maxp=maxp,prio=prio)
             except (Exception,SystemExit) as e:
                 _orph=True   # 1.0.182 (story 48) : libérées au nick suivant ou après la boucle, hors de l'except
                 if not live: self.db.clear_report_running_lock(nick)
@@ -15943,6 +16185,9 @@ class BorgHelper:
                     errcode=2; err_msg=_stop_text(e,mk)   # 1.0.168 (A51) : message réel, déjà affiché (pas de doublon)
                 elif isinstance(e,configparser.InterpolationError):   # revue 96, 2 (row 20, jumelle de report_offline) : ce nick seul
                     errcode=2; _rc_nick_err(nick,e); err_msg=f"rc illisible : {_rc_err_text(e)}"[:80]
+                elif isinstance(e,_BusyFallbackError):   # 1.0.228 (story 122, revue 1 row 6) : repli impossible — cause de la base d'abord, une seule ligne [ERREUR]
+                    errcode=2; err_msg=e.row_msg
+                    if not e.shown: printer(f"[ERREUR] {nick}: {e}")
                 else:
                     errcode=2; printer(f"[ERREUR] {nick}: {e}"); err_msg=str(e)[:80]
                 if not isinstance(e,configparser.InterpolationError) and self.borg.repoLocalAbsent(nick): err_msg="dépôt absent"   # 1.0.167 ; revue 96, 3 (row 30) : jamais relu pour un rc illisible
@@ -15954,13 +16199,15 @@ class BorgHelper:
                 if live: self._bkp_live_mark(nick,reshos[nick],live,errhost,htrep,as_json)   # 1.0.183 (revue) : base illisible pendant le Bkp, dit
                 resbck[nick]={}; continue
             if not live: self.db.clear_report_running_lock(nick)
-            if live and '_msg' in tcmpl.get(nick,{}):   # 1.0.183 : aucune archive indexée (base) -> alerte, code 1 (comme -o)
+            if (live or busy) and '_msg' in tcmpl.get(nick,{}):   # 1.0.183 : aucune archive indexée (base) -> alerte, code 1 (comme -o) ; 1.0.228 : ou dépôt occupé
                 errcode=max(errcode,1)
                 if htrep: errhost.append(nick)
+                self._report_msg_noarch(nick,tcmpl,live,busy)   # 1.0.228 (story 122, décisions 3 et 8) : Bkp en cours sans archive en base / dépôt occupé, sans le conseil Index
                 reshos[nick]=self._report_msg_row(nick,tcmpl,htrep)
                 self._report_space(nick,reshos[nick]); self._report_space_mark(nick,reshos[nick],as_json,htrep,errhost)   # 1.0.209 (row 26)
                 self._bkp_absent_mark(nick,reshos[nick],as_json)   # 1.0.217 (story 118, jumelles)
-                self._bkp_live_mark(nick,reshos[nick],live,errhost,htrep,as_json)
+                if live: self._bkp_live_mark(nick,reshos[nick],live,errhost,htrep,as_json)
+                else: self._report_busy_mark(nick,reshos[nick],as_json,busy)
                 resbck[nick]={}; continue
             if tcmpl[nick].get('duree')==-1:
                 # dépôt vide (c==0) : aucune archive borg → alerte systématique
@@ -16002,6 +16249,7 @@ class BorgHelper:
                 if 'duration' in tbkps[i].keys():
                     tbkps[i]['duration']=f"{tbkps[i]['duration']:.2f} min"
             if live: errcode=max(errcode,self._bkp_live_mark(nick,tcmpl[nick],live,errhost,htrep,as_json))   # 1.0.183 (story 50)
+            elif busy: self._report_busy_mark(nick,tcmpl[nick],as_json,busy)   # 1.0.228 (story 122, décision 1)
             reshos[nick]=tcmpl[nick]; resbck[nick]=tbkps
         if _orph: _release_orphan_connections()
         for i in ['derniere','taille','recuperable']: reshosto[i]=convert_octets_readable(reshosto[i])
@@ -16205,7 +16453,7 @@ def _sqlite_close_scan(src,extra=(),tests=('codec_selftest','perf_bench','push_s
 # Liste blanche et compte exact de borgHelper ; ceux de borgHelperWWW sont SES constantes (_SCG_WL_WWW, _SCG_SEEN_WWW, 1.0.204 :
 # un changement de WWW seul ne touche plus borgHelper), lues par la garde de borgHelper dans sa source (_src_literal).
 _SCG_WL={'borgHelper':{'_open_db':5,'ensure_cache_db':1,'ensure_diff_db':1,'ensure_history_db':1,'_audit_witness':1}}
-_SCG_SEEN={'borgHelper':123}   # nombre EXACT d'ouvertures analysées (1.0.203 ; 1.0.207, story 85 : +3 — _index_old_snaps, _snap_meta_put, _direct_marker, forme (b) ; 1.0.208, story 87a : +2 — get_storage_measures, storage_unmigrated, forme (b) ; 1.0.209, story 87b : +2 — store_storage_space, get_storage_space, forme (b) ; 1.0.211, story 88 (revue 88-2 row 25) : −2 — idxtop et difftop, une seule connexion chacun ; décision 6 : +1 — _hl_store_pass, forme (b) ; revue 88-3 row 51 : +1 — _hl_write, connexion neuve par écriture, forme (b) ; 1.0.217, story 118 : +2 — last_bkp_absent, first_bkp_absent, forme (b) ; 1.0.221, story 113 : +1 — _restore_snap_names, forme (b))
+_SCG_SEEN={'borgHelper':124}   # nombre EXACT d'ouvertures analysées (1.0.228, story 122 : +1 — last_index_date, forme (a) ; 1.0.203 ; 1.0.207, story 85 : +3 — _index_old_snaps, _snap_meta_put, _direct_marker, forme (b) ; 1.0.208, story 87a : +2 — get_storage_measures, storage_unmigrated, forme (b) ; 1.0.209, story 87b : +2 — store_storage_space, get_storage_space, forme (b) ; 1.0.211, story 88 (revue 88-2 row 25) : −2 — idxtop et difftop, une seule connexion chacun ; décision 6 : +1 — _hl_store_pass, forme (b) ; revue 88-3 row 51 : +1 — _hl_write, connexion neuve par écriture, forme (b) ; 1.0.217, story 118 : +2 — last_bkp_absent, first_bkp_absent, forme (b) ; 1.0.221, story 113 : +1 — _restore_snap_names, forme (b))
 def _sqlite_close_file(nm,src,extra,wl,seen_want):
     """Partie fichier de la garde : sites non prouvés hors liste blanche `wl` ({fonction: nombre}), liste blanche au nombre exact
     par fonction, nombre exact d'ouvertures analysées `seen_want` (ouverture ajoutée ou retirée, ouvreur devenu invisible : liste à
@@ -16302,6 +16550,7 @@ _FOG_WL={'borgHelper':{
     'BorgHelperDB._acquire_pid_lock_excl|open':(1,'verrou PID (temporaire)'), 'BorgHelperDB._acquire_pid_lock_excl|os.open':(1,'verrou PID'),
     'BorgHelperDB._release_own_lock|open':(1,'verrou PID'), 'BorgHelperDB.set_index_pending_lock|open':(1,'index-pending.lock'),
     'BorgHelperDB.repo_lock_holders|open':(1,'lock.roster d\'un dépôt borg'),
+    'BorgHelperDB.bkp_marker_proven|open':(1,'marqueur de Bkp (PID, lecture seule : même famille que _lock_holder ; 1.0.228, story 122)'),
     '_pid_stat|open':(1,'/proc'), '_pid_start_time|open':(2,'/proc'), '_mei_in_use|open':(1,'/proc'), '_proc_kids|open':(1,'/proc'),
     '_proc_argv|open':(1,'/proc'), '_proc_environ|open':(1,'/proc'), '_proc_uid|open':(1,'/proc'), '_group_pids|open':(1,'/proc'),
     '_proc_tmpdirs|open':(1,'/proc'), '_mei_mapped|open':(1,'/proc'),
@@ -24575,12 +24824,18 @@ def codec_selftest(pattern=None,list_only=False):
         def _status_stale_ok():
             """1.0.154 (story 17) : Bkp sans fin plus vieux que BORGHELPERWWW_BKP_STATUS_TIMEOUT (défaut 6 h, invalide ou < 1 :
             défaut — même lecture que /access) -> bkp_running null, bkp_stale {started_at}, « probablement interrompu », jamais
-            « en cours » ; l'opération prioritaire reste affichée (texte et JSON)."""
+            « en cours » ; l'opération prioritaire reste affichée (texte et JSON). Story 122 (revue 1 rows 1 et 9) : un marqueur PROUVÉ vivant
+            (argv `… borgHelper -c Bkp`) rend la ligne périmée « en cours (au-delà du délai) » ; sans marqueur, ou avec celui d'un programme
+            étranger (PID repris), « probablement interrompu » ; la branche non périmée n'a ni clé `au_dela_du_delai` ni mention (un délai invalide
+            accepté ne passerait plus pour « en cours »)."""
             nk='qstold'
             with open(qrc,'a') as f:
                 f.write(f"[{nk}]\nBORG_REPO=/r-old\nBORG_PASSPHRASE=pw\nSER_NAME=s\nGLOB_ARCH=s-*\nMOUNTPOINT=/m\n\n")
             os.chmod(qrc,0o600)
             lp=bhq.db._priority_lock_path(nk); hp=bhq.db.get_history_db(nk); V='BORGHELPERWWW_BKP_STATUS_TIMEOUT'; RO,RL='6'*32,'7'*32
+            # revue 1 row 1 : « vivant » = processus PROUVÉ un borgHelper … Bkp (pc : argv d'un vrai Bkp) ; pa : un `sleep` (PID repris par un autre programme)
+            pc=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)','borgHelper','-c','Bkp'],stdin=subprocess.DEVNULL)
+            pa=subprocess.Popen(['sleep','120'],stdin=subprocess.DEVNULL)
             def _age(sec):
                 c=sqlite3.connect(hp)
                 c.execute(f"UPDATE bkp_status SET started_at=datetime('now','-{sec} seconds') WHERE nick=?",(nk,)); c.commit(); c.close()
@@ -24590,26 +24845,38 @@ def codec_selftest(pattern=None,list_only=False):
                 return mock.patch.dict(os.environ,env,clear=True)
             try:
                 bhq.db.ensure_diff_db(bhq.db.get_diff_db(nk)); bhq.db.store_bkp_status_start(nk,RO)
-                with open(f"{bhq.db._bkp_marker_base(nk)}.{RO}",'w') as f: f.write(str(os.getppid()))   # 1.0.186 (story 55) : Bkp vivant
+                mro=f"{bhq.db._bkp_marker_base(nk)}.{RO}"
+                def _mk(alive):   # 1.0.228 (story 122) : marqueur PROUVÉ vivant = en cours — la péremption ne vaut que sans marqueur prouvé (absent, mort ou étranger)
+                    if alive=='étranger':
+                        with open(mro,'w') as f: f.write(str(pa.pid))
+                    elif alive:
+                        with open(mro,'w') as f: f.write(str(pc.pid))   # 1.0.186 (story 55) : Bkp vivant
+                    else:
+                        with contextlib.suppress(OSError): os.unlink(mro)
+                _mk(True)
                 bad=[]
                 for var,sec,stale,delai in ((None,600,False,''),(None,7*3600,True,'délai 6 h dépassé'),('60',120,True,'délai 60 s dépassé'),
                                             ('60',30,False,''),('7200',3*3600,True,'délai 2 h dépassé'),('abc',7*3600,True,'délai 6 h'),
                                             ('abc',3600,False,''),('0',3600,False,''),('-5',3600,False,''),('-5',7*3600,True,'délai 6 h'),
                                             (str(10**12),7*3600,False,'')):
-                    _age(sec)
-                    with _env(var): st=bhq._status_one(nk,bkp_live=True); txt=_q_run(bhq.status,nk)
-                    if not ((st['bkp_stale'] is not None)==stale and (st['bkp_running'] is None)==stale
-                            and ('probablement interrompu' in txt)==stale and ('Bkp en cours' in txt)!=stale
-                            and delai in txt): bad.append((var,sec,st,txt))
+                    for mode in (('absent','étranger') if stale else ('vivant',)):   # périmé : sans marqueur ET marqueur d'un programme étranger (même verdict)
+                        _age(sec); _mk({'absent':False,'étranger':'étranger','vivant':True}[mode])
+                        with _env(var): st=bhq._status_one(nk,bkp_live=True); txt=_q_run(bhq.status,nk)
+                        # revue 1 row 9 : non périmé (marqueur vivant) = « en cours » SANS clé ni mention « au-delà du délai » — sinon un délai invalide
+                        # accepté (« 0 ») rendrait la ligne « périmée » et passerait pour « en cours (au-delà du délai) »
+                        okrow=((st['bkp_stale'] is not None)==stale and (st['bkp_running'] is None)==stale
+                               and ('probablement interrompu' in txt)==stale and ('Bkp en cours' in txt)!=stale and delai in txt
+                               and 'au_dela_du_delai' not in (st['bkp_running'] or {}) and 'au-delà du délai' not in txt)
+                        if not okrow: bad.append((var,sec,mode,st,txt))
                 # API : timeout_s validé comme la variable (négatif -> 6 h, démesuré -> plafonné, jamais « tout interrompu »)
                 _age(3600)
                 api_ok=(bhq.db.get_running_bkp_status(nk,timeout_s=-5)['stale'] is False
                         and bhq.db.get_running_bkp_status(nk,timeout_s=10**12)['stale'] is False)
                 with open(lp,'w') as f: f.write(str(os.getppid()))
-                _age(600)   # Bkp vivant qui tient le verrou : pas de ligne « opération prioritaire » redondante
+                _age(600); _mk(True)   # Bkp vivant qui tient le verrou : pas de ligne « opération prioritaire » redondante
                 with _env(None): txt_live=_q_run(bhq.status,nk)
                 live_ok='Bkp en cours depuis' in txt_live and 'Opération prioritaire' not in txt_live
-                _age(7*3600)
+                _age(7*3600); _mk(False)   # processus disparu : « probablement interrompu » (marqueur vivant : voir plus bas, story 122)
                 with _env(None): txt=_q_run(bhq.status,nk); js=json.loads(_q_run(bhq.status,nk,as_json=True))[0]
                 both=('probablement interrompu (délai 6 h dépassé)' in txt
                       and 'Opération prioritaire en cours (Bkp peut-être toujours actif' in txt
@@ -24627,22 +24894,41 @@ def codec_selftest(pattern=None,list_only=False):
                 next_ok=(st_n['bkp_running'] is None and st_n['bkp_stale'] is None and 'Bkp' not in txt_n
                          and bhq.db.get_running_bkp_status(nk) is None)
                 bhq.db.store_bkp_status_start(nk,RL)
-                with open(f"{bhq.db._bkp_marker_base(nk)}.{RL}",'w') as f: f.write(str(os.getppid()))
+                with open(f"{bhq.db._bkp_marker_base(nk)}.{RL}",'w') as f: f.write(str(pc.pid))
                 with _env(None): st_l=bhq._status_one(nk,bkp_live=True)
                 next_ok=next_ok and st_l['bkp_running'] is not None and st_l['bkp_stale'] is None
                 # 1.0.155 (story 18) : clé rc BKP_STATUS_TIMEOUT du nick (60 s) l'emporte sur la variable (6 h)
                 with open(qrc,'a') as f: f.write("BKP_STATUS_TIMEOUT=60\n")   # dernière section du fichier : [qstold]
                 _age(120)
+                mrl=f"{bhq.db._bkp_marker_base(nk)}.{RL}"
+                with contextlib.suppress(OSError): os.unlink(mrl)   # 1.0.228 (story 122) : le délai ne juge que le Bkp dont le processus a disparu
                 with _env('21600'): st_k=bhq._status_one(nk,bkp_live=True); txt_k=_q_run(bhq.status,nk)
                 key_ok=((st_k.get('bkp_stale') or {}).get('timeout_s')==60 and st_k['bkp_running'] is None
                         and 'délai 60 s dépassé' in txt_k)
-                next_ok=next_ok and key_ok
-                if not key_ok: print(f"  Status clé du nick : {st_k} {txt_k!r}")
-                ok=not bad and api_ok and live_ok and both and json_ok and date_ok and next_ok
-                if not ok: print(f"  Status interrompu : api={api_ok} live={live_ok} {txt_live!r} date={date_ok} {txt30!r} next={next_ok} {txt_n!r}")
-                if not ok: print(f"  Status interrompu : {bad} {txt!r} {js}")
-                return ok
+                with open(mrl,'w') as f: f.write(str(pc.pid))   # même ligne périmée (120 s > clé 60 s), marqueur PROUVÉ vivant : en cours, au-delà du délai
+                with _env('21600'): st_v=bhq._status_one(nk,bkp_live=True); txt_v=_q_run(bhq.status,nk)
+                key_live=((st_v['bkp_running'] or {}).get('au_dela_du_delai') is True and st_v['bkp_stale'] is None and 'probablement interrompu' not in txt_v
+                          and '(au-delà du délai)' in txt_v)
+                with open(mrl,'w') as f: f.write(str(pa.pid))   # revue 1 row 1 : marqueur « vivant » d'un programme étranger (PID repris) : la règle du délai d'avant
+                with _env('21600'): st_a=bhq._status_one(nk,bkp_live=True); txt_a=_q_run(bhq.status,nk)
+                key_alien=((st_a.get('bkp_stale') or {}).get('timeout_s')==60 and st_a['bkp_running'] is None and 'probablement interrompu' in txt_a and 'au-delà du délai' not in txt_a)
+                # échecs dits en dict {clé: …} d'un bloc (contrôle touché par la revue 1)
+                res={'délais réglés/invalides : non périmé = « en cours » sans clé ni mention « au-delà du délai » ; périmé (sans marqueur ou marqueur étranger) = interrompu, délai dit':(not bad,bad),
+                     'API : timeout_s validé (négatif -> 6 h, démesuré -> plafonné)':(api_ok,),
+                     'Bkp vivant qui tient le verrou : en cours, aucune ligne « opération prioritaire » redondante':(live_ok,txt_live),
+                     '7 h sans marqueur : « probablement interrompu » puis « Opération prioritaire (Bkp peut-être toujours actif » (texte)':(both,txt),
+                     '7 h sans marqueur : JSON bkp_running null, bkp_stale, priority_op_running':(json_ok,js),
+                     'au-delà de 24 h : date affichée':(date_ok,txt30),
+                     'Bkp tué suivi d\'un Bkp fini : rien ; suivi d\'un Bkp qui tourne : en cours':(next_ok,st_n,txt_n,st_l),
+                     'clé rc BKP_STATUS_TIMEOUT du nick (60 s) l\'emporte sur la variable (6 h), processus disparu':(key_ok,st_k,txt_k),
+                     'même ligne périmée, marqueur prouvé vivant : en cours (au-delà du délai), bkp_stale null':(key_live,st_v,txt_v),
+                     'même ligne périmée, marqueur d\'un programme étranger : « probablement interrompu » (règle d\'avant)':(key_alien,st_a,txt_a)}
+                badr={k:v for k,v in res.items() if not v[0]}
+                if badr: print(f"  {badr}")
+                return not badr
             finally:
+                for pr_ in (pc,pa):
+                    pr_.kill(); pr_.wait()
                 with contextlib.suppress(OSError): os.unlink(lp)
                 for r in (RO,RL):
                     with contextlib.suppress(OSError): os.unlink(f"{bhq.db._bkp_marker_base(nk)}.{r}")
@@ -24844,8 +25130,8 @@ def codec_selftest(pattern=None,list_only=False):
             ouverte, sans marqueur) -> Report : en cours depuis A, base ; Status : en cours depuis A ET B interrompu. mt témoin : A
             seul -> en cours depuis A. m2 deux marqueurs vivants (A -1 h, B maintenant, lignes ouvertes) -> B. ml L2 : marqueur vivant
             + trace « sans suivi », aucune ligne -> « Bkp en cours depuis … (suivi bkp_status indisponible) », sans_suivi true, début
-            = date du marqueur (40 s avant) ; mx idem, history.db illisible -> idem (base non lue pour ce run) ; mxt témoin : history.db
-            illisible SANS trace -> Status : rien, bkp_unknown ; Report : borg. md marqueur mort + trace -> borg, marqueur et trace
+            = date du marqueur (40 s avant) ; mx idem, history.db illisible -> idem (base non lue pour ce run) ; mxt : history.db
+            illisible SANS trace -> Status : rien, bkp_unknown ; Report : Bkp en cours daté par le marqueur, sans_suivi (1.0.228, story 122 ; avant : borg). md marqueur mort + trace -> borg, marqueur et trace
             retirés ; mo trace sans marqueur -> retirée ; mc marqueur vivant, ligne close -> rien (borg). mw marqueur sans ligne -> en
             attente de l'Index (inchangé). Sans marqueur vivant : ni bkp_untracked, ni bkp_status_known, ni get_running lus par
             _bkp_live ; bkp_status_open une fois par ligne ouverte (1.0.198, story 76 : orphelin avant le verrou). backup()
@@ -24932,7 +25218,10 @@ def codec_selftest(pattern=None,list_only=False):
                             and bk.get('en_attente') is False and bk.get('started_at')==mdate.strftime('%Y-%m-%dT%H:%M:%SZ')
                             and f"{n} : Bkp en cours depuis {bk.get('depuis')}{SS} — rapport tiré de la base" in e and 'borg appelé' not in o+e
                             and "en attente de l'Index" not in r.get('reste',''),code,r,e[-300:])
-                    for n,why in (('mxt','base illisible sans trace'),('md','marqueur mort + trace'),('mc','marqueur vivant, ligne close')):
+                    code,o,e=run(fn,'mxt',as_json=True); r=row(o,'mxt'); bk=r.get('bkp_en_cours') or {}
+                    res[f'{F} mxt base illisible sans trace, marqueur vivant : en cours daté par le marqueur (sans_suivi), jamais borg (1.0.228, story 122)']=(
+                        bk.get('sans_suivi') is True and '(suivi bkp_status indisponible)' in r.get('reste','') and 'borg appelé' not in o+e,code,r,e[-300:])
+                    for n,why in (('md','marqueur mort + trace'),('mc','marqueur vivant, ligne close')):
                         code,o,e=run(fn,n,as_json=True); r=row(o,n)
                         ok=(code==2 and 'borg appelé' in r.get('reste','')) if fn==b.report else r.get('nom') in (n,f'***{n}',f'*** {n}')
                         res[f'{F} {n} {why} : comme avant (aucun Bkp vivant)']=(ok and '⏳' not in r.get('reste','') and 'bkp_en_cours' not in r
@@ -25132,7 +25421,8 @@ def codec_selftest(pattern=None,list_only=False):
         check("SENTRY_ALERTS : analyse (liste, 'all', casse, valeurs inconnues ignorées, absent = aucune)",
               lambda: _sentry_alert_kinds({'SENTRY_ALERTS':'bkp_error'})=={'bkp_error'}
                       and _sentry_alert_kinds({'SENTRY_ALERTS':' Overdue , BKP_ERROR x'})=={'overdue','bkp_error'}
-                      and _sentry_alert_kinds({'SENTRY_ALERTS':'all'})=={'bkp_error','overdue','storage'}
+                      and _sentry_alert_kinds({'SENTRY_ALERTS':'all'})=={'bkp_error','overdue','storage','long'}
+                      and _sentry_alert_kinds({'SENTRY_ALERTS':'Long, overdue'})=={'long','overdue'}
                       and _sentry_alert_kinds({'SENTRY_ALERTS':'Storage'})=={'storage'}
                       and _sentry_alert_kinds({})==set() and _sentry_alert_kinds(None)==set()
                       and _sentry_alert_kinds({'SENTRY_ALERTS':'none'})==set())
@@ -25165,12 +25455,15 @@ def codec_selftest(pattern=None,list_only=False):
                 try:
                     off=sentry_alert('overdue','nA','x',{'SENTRY_ALERTS':'bkp_error'})
                     on=sentry_alert('bkp_error','nA','Sauvegarde en échec — nA (/srv/secret)',{'SENTRY_ALERTS':'bkp_error'},extra={'exitcode':2})
+                    lg=sentry_alert('long','nA','Bkp anormalement long — nA',{'SENTRY_ALERTS':'long'},level='warning')   # 1.0.228 (story 122, revue 3 décision 7)
+                    lg_off=sentry_alert('long','nA','x',{'SENTRY_ALERTS':'bkp_error,overdue'},level='warning')
                     no_traces=not _sentry_client(sentry_sdk).options.get('traces_sample_rate')
                 finally:
                     sentry_sdk.init=_orig
-                ev=got[0] if got else {}
+                ev=got[0] if got else {}; ev2=got[1] if len(got)>1 else {}
                 msg=(ev.get('logentry') or {}).get('message') or ev.get('message')
-                return (off is False and on is True and len(got)==1 and ev.get('level')=='error'
+                return (off is False and on is True and lg is True and lg_off is False and len(got)==2 and ev.get('level')=='error'
+                        and ev2.get('level')=='warning' and ev2.get('tags',{}).get('alert')=='long' and ev2.get('fingerprint')==['borghelper-alert','long','nA']
                         and ev.get('tags',{}).get('alert')=='bkp_error' and ev.get('tags',{}).get('nick')=='nA'
                         and ev.get('fingerprint')==['borghelper-alert','bkp_error','nA']
                         and msg=='Sauvegarde en échec — nA (<chemin>)' and no_traces)
@@ -31166,7 +31459,8 @@ print(json.dumps(dict(pw=pw)))
             de ligne (Bkp en attente de l'Index) ; borg piégé (boex lève « borg appelé »). rl1 précédent réussi (+ Bkp concurrent refusé
             de même started_at, rowid supérieur ; + verrous de priorité et d'Index tenus : aucune attente) -> 0 ; rl2 précédent en erreur
             (même started_at, rowid inférieur) -> 1 ; rl3 MAX_AGE_BKP -> 1 ; rl4 aucune archive -> 1 ; rl5 Bkp tué (marqueur et verrou
-            de priorité d'un PID mort) -> borg, marqueur retiré ; rl6 ligne périmée, marqueur vivant -> borg ; rl7 marqueur mort + verrou
+            de priorité d'un PID mort) -> borg, marqueur retiré ; rl6 ligne périmée, marqueur vivant -> en cours « (au-delà du délai) », base
+            (1.0.228, story 122 : marqueur vivant = en cours) ; rl7 marqueur mort + verrou
             de priorité d'un processus vivant démarré AVANT la ligne (Restore, Index repris) -> borg ; rl8 Index de fin (marqueur + verrou
             d'Index seul) -> vu ; rl9 dépôt absent -> 2 + mention ; rl10 précédent tué -> 1 ; rl11 précédent jamais fini au marqueur
             vivant -> 0 ; rl12/rl13 en attente de l'Index (dernière ligne réussie/en erreur) -> 0/1 ; rl14 verrou de priorité sans Bkp,
@@ -31190,6 +31484,7 @@ print(json.dumps(dict(pw=pw)))
             recent=(datetime.now()-timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S.000000')
             R={'prec':'1'.rjust(32,'0'),'cours':'2'.rjust(32,'0'),'conc':'3'.rjust(32,'0'),'attente':'4'.rjust(32,'0')}
             child=_rb_popen(['sleep','120'])   # processus du « Bkp » : démarré AVANT les lignes et les marqueurs
+            pchild=_rb_popen([sys.executable,'-c','import time;time.sleep(120)','borgHelper','-c','Bkp'])   # revue 1 row 1 : argv d'un vrai Bkp — seul à lever le délai (rl6)
             dead=subprocess.Popen(['true']); dead.wait(); time.sleep(1.2)   # PID d'un Bkp tué
             res={}; orig=b.borg.boex
             def mark(n,rid,pid):
@@ -31224,7 +31519,7 @@ print(json.dumps(dict(pw=pw)))
                     with open(p17,'wb') as f: f.write(raw[:100]+b'\x5a'*(len(raw)-100))   # pages illisibles
                     c=sqlite3.connect(b.db.get_diff_db('rl18'),isolation_level=None)
                     c.execute("UPDATE db_meta SET value=? WHERE key='schema_version'",(str(DIFF_DB_SCHEMA_VERSION+1),)); c.close()
-                for n in ('rl1','rl2','rl3','rl4','rl6','rl8','rl9','rl10','rl11','rl15','rl17','rl18'): mark(n,R['cours'],child.pid)
+                for n in ('rl1','rl2','rl3','rl4','rl8','rl9','rl10','rl11','rl15','rl17','rl18'): mark(n,R['cours'],child.pid)
                 mark('rl11',R['prec'],child.pid)
                 for n in ('rl12','rl13'): mark(n,R['attente'],child.pid)
                 for n in ('rl5','rl7'): mark(n,R['cours'],dead.pid)
@@ -31266,7 +31561,16 @@ print(json.dumps(dict(pw=pw)))
                     code,o,e,dt=run(fn,'rl4',as_json=True); r=row(o,'rl4')
                     res[f'{F} rl4 aucune archive : 1, mention']=(code==1 and r.get('nom')=='*** rl4' and r.get('reste','').startswith('⏳ Bkp en cours')
                         and 'bkp_en_cours' in r,code,r)
-                    for n,why in (('rl5','Bkp tué'),('rl6','ligne périmée'),('rl7','verrou d\'un autre processus antérieur, marqueur mort')):
+                    mark('rl6',R['cours'],pchild.pid)   # processus PROUVÉ un borgHelper … Bkp (revue 1 row 1)
+                    code,o,e,dt=run(fn,'rl6',as_json=True); r=row(o,'rl6'); bk=r.get('bkp_en_cours') or {}
+                    res[f'{F} rl6 ligne périmée, marqueur vivant : en cours (au-delà du délai), base, 0 (1.0.228, story 122)']=(code==0 and bk.get('au_dela_du_delai') is True
+                        and '⏳ Bkp en cours depuis' in r.get('reste','') and r.get('reste','').endswith(' (au-delà du délai)') and 'borg appelé' not in o+e,code,r,e[-200:])
+                    mark('rl6',R['cours'],child.pid)   # même ligne, marqueur d'un programme étranger (`sleep` : PID repris) : règle du délai d'avant (revue 1 row 1)
+                    code,o,e,dt=run(fn,'rl6',as_json=True); r=row(o,'rl6')
+                    ok=(code==2 and 'borg appelé' in r.get('reste','')) if on else (code==0 and r.get('nom')=='rl6')
+                    res[f'{F} rl6 ligne périmée, marqueur d\'un programme étranger : comme avant (borg / rien), jamais « en cours »']=(ok and '⏳' not in r.get('reste','') and 'bkp_en_cours' not in r
+                        and 'au-delà du délai' not in o+e,code,r,e[-200:])
+                    for n,why in (('rl5','Bkp tué'),('rl7','verrou d\'un autre processus antérieur, marqueur mort')):
                         code,o,e,dt=run(fn,n,as_json=True); r=row(o,n)
                         ok=(code==2 and 'borg appelé' in r.get('reste','')) if on else (code==0 and r.get('nom')==n)
                         res[f'{F} {n} {why} : comme avant']=(ok and '⏳' not in r.get('reste','') and 'Bkp en cours' not in e and 'bkp_en_cours' not in r,code,r,e[-200:])
@@ -31289,7 +31593,7 @@ print(json.dumps(dict(pw=pw)))
                     res[f'{F} rl13 en attente, dernière ligne en erreur : 1']=(code==1 and r.get('nom')=='***rl13' and "en attente de l'Index" in r.get('reste','')
                         and r.get('reste','').endswith('— Bkp précédent en erreur'),code,r)
                     code,o,e,dt=run(fn,'rl14',as_json=True); r=row(o,'rl14')
-                    ok=(code==2 and 'borg appelé' in r.get('reste','') and 'Bkp/Restore en cours — borg info sera mis en attente du verrou' in e) if on else code==0
+                    ok=(code==2 and 'borg appelé' in r.get('reste','') and f'Bkp/Restore en cours — si le dépôt est occupé : {_REPORT_BUSY_TXT}' in e and 'mis en attente' not in e) if on else code==0
                     res[f'{F} rl14 verrou sans Bkp, timeout invalide : comme avant, aucun [WARN] du délai']=(ok and '⏳' not in r.get('reste','') and 'BKP_STATUS_TIMEOUT' not in e,code,r,e[-300:])
                     code,o,e,dt=run(fn,'rl16',as_json=True); r=row(o,'rl16'); bv=r.get('bkp_voisin') or {}
                     res[f'{F} rl16 voisin de rl15 : base, mention, bkp_voisin, 0']=(code==0
@@ -31340,11 +31644,488 @@ print(json.dumps(dict(pw=pw)))
                     res[f'backup() {n} : marqueur avant la ligne, pendant create, retiré']=(obs.get((n,'attente'))==[(me,False)]
                         and obs.get((n,'create'))==[(me,True)] and mk_state(n)==[],obs.get((n,'attente')),obs.get((n,'create')),mk_state(n),o.getvalue()[-300:])
             finally:
-                b.borg.boex=orig; _rb_killtree(child)
+                b.borg.boex=orig; _rb_killtree(child); _rb_killtree(pchild)
             bad={k:v for k,v in res.items() if not v[0]}
             if bad: print(f"  {bad}")
             return not bad
         check("Report pendant un Bkp vivant : base seule, « Bkp en cours », code selon le Bkp précédent (1.0.183)",_report_bkp_live)
+        def _report_depot_occupe():
+            """1.0.228 (story 122, décision 1 de l'utilisateur) — Report en ligne, borg (simulé) échoue sur le VERROU du dépôt (texte
+            « Failed to create/acquire the lock … (timeout). » ou msgid LockTimeout de --log-json) : rapport du nick tiré de la base, `reste`
+            suffixé « ⏳ dépôt occupé (Bkp ou autre opération) — rapport tiré de la base », JSON `depot_occupe` true, annonce sur stderr, code
+            selon les règles ordinaires (jamais 2 pour ce seul motif). lb1 archive récente : 0 (JSON, texte, HTML) ; lbold MAX_AGE_BKP : 1 ;
+            lb3 base présente et vide : « aucune archive en base — dépôt occupé », 1, sans « lancez » ; lb8 msgid seul ; lb4 base absente et lb5 base
+            illisible : ligne ERREUR d'avant (code 2), UNE seule [ERREUR] (revue 1 row 6 : cause de la base d'abord, message de borg entier sur
+            stderr ; colonne reste : cause de la base entière, verrou abrégé ; aucune annonce « rapport tiré de la base ») ; lb1 : message de borg,
+            « borg break-lock (si aucun borg ne tourne) » et âge du verrou local sur stderr (revue 1 row 3) ; lb6 autre erreur de borg
+            (passphrase) et lb7 « (Permission denied) » (LockFailed, pas un dépôt occupé) : inchangés ; -n ALL : lbok (borg répond) sans
+            marque ; -o : inchangé ; message d'avant borg (verrou de priorité) : plus d'attente annoncée. _borg_lock_busy (matrice) et
+            RepoBusyError (même message que RuntimeError, _boex_last_modified et cacheJsonBoexWithLM ; autre échec : RuntimeError nue)."""
+            from datetime import datetime,timedelta
+            d=os.path.join(tmp,'rbo122'); shutil.rmtree(d,ignore_errors=True); os.makedirs(d); rc=os.path.join(d,'rc')
+            nk=('lb1','lbold','lb3','lb4','lb5','lb6','lb7','lb8','lb9','lb10','lb11','lb12','lbok')
+            for n in nk: os.makedirs(os.path.join(d,'r-'+n))
+            lk1=os.path.join(d,'r-lb1','lock.exclusive'); os.makedirs(lk1); h5=time.time()-5*3600; os.utime(lk1,(h5,h5))   # revue 1 row 3 : verrou local vieux de 5 h
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\n"
+                        f"BORG_ARCHNAME=t\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\nMAX_AGE_BKP=1000000\n\n"
+                        +''.join(f"[{n}]\nBORG_REPO={'ssh://u@hote.invalid/./r-lb9' if n=='lb9' else os.path.join(d,'r-'+n)}\n"+("MAX_AGE_BKP=1\n" if n=='lbold' else '')+"\n" for n in nk))
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            recent=(datetime.now()-timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S.000000')
+            RB="dépôt occupé (Bkp ou autre opération) — rapport tiré de la base"
+            LKMSG=lambda n: f"Failed to create/acquire the lock {os.path.join(d,'r-'+n)}/lock.exclusive (timeout)."
+            res={}; orig=b.borg.boex; orig_pr=BorgHelper.prep_report; seen=[]
+            IXD=(datetime.now()-timedelta(hours=30)).astimezone().replace(microsecond=0)   # revue 3 décision 9 : date du dernier Index de lb1 (index-last.json, ok)
+            IXT=f" (index du {IXD.strftime('%d/%m %H:%M')})"; IXU=" (date du dernier Index inconnue)"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    b.db.write_index_last('lb1',{'nick':'lb1','started_at':IXD.isoformat(timespec='seconds'),'finished_at':IXD.isoformat(timespec='seconds'),'outcome':'ok','code':0})
+                    for n in ('lb1','lbold','lb3','lb5','lb6','lb7','lb8','lb9','lb10','lb11','lb12'):
+                        p=b.db.get_diff_db(n); b.db.ensure_diff_db(p)
+                        if n=='lb3': continue   # base présente, aucune archive
+                        c=sqlite3.connect(p,isolation_level=None)
+                        c.execute("INSERT INTO archive_stats(nick,archive,archive_date,duration,original_size,compressed_size,"
+                                  "deduplicated_size,nfiles) VALUES(?,?,?,?,?,?,?,?)",(n,f'{n}-a1','2026-01-01T10:00:00.000000' if n=='lbold' else recent,60,10,10,10,1))
+                        c.close()
+                    # revue 4 R4-1 : DEUX sources de date, aucune ne suffit seule — lb11 : index-last « ok » vieux de 30 j, Index de fin de Bkp (indexed_at) d'hier ;
+                    # lb12 : l'inverse (index-last d'hier, indexed_at vieux de 30 j) — la plus récente des deux est dite
+                    from datetime import timezone
+                    D30=(datetime.now()-timedelta(days=30)).astimezone().replace(microsecond=0); D1=(datetime.now()-timedelta(days=1)).astimezone().replace(microsecond=0)
+                    for n,(il,ia) in (('lb11',(D30,D1)),('lb12',(D1,D30))):
+                        b.db.write_index_last(n,{'nick':n,'started_at':il.isoformat(timespec='seconds'),'finished_at':il.isoformat(timespec='seconds'),'outcome':'ok','code':0})
+                        c=sqlite3.connect(b.db.get_diff_db(n),isolation_level=None)
+                        c.execute("INSERT INTO archive_snapshot_indexed(nick,archive,entry_count,indexed_at) VALUES(?,?,?,?)",(n,f'{n}-a1',1,ia.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))); c.close()
+                    p5=b.db.get_diff_db('lb5'); raw=open(p5,'rb').read()
+                    with open(p5,'wb') as f: f.write(raw[:100]+b'\x5a'*(len(raw)-100))   # pages illisibles
+                LT=lambda n: {'exitcode':2,'stdout':[],'stderr':[f"Failed to create/acquire the lock {os.path.join(d,'r-'+n)}/lock.exclusive (timeout)."]}
+                def fake_boex(nick,cmd,**kw):
+                    seen.append((nick,cmd[:1]))
+                    if nick=='lb6': return {'exitcode':2,'stdout':[],'stderr':['passphrase supplied in BORG_PASSPHRASE is incorrect.']}
+                    if nick=='lb7': return {'exitcode':2,'stdout':[],'stderr':[f"Failed to create/acquire the lock {os.path.join(d,'r-lb7')}/lock.exclusive (Permission denied)."]}
+                    if nick=='lb8': return {'exitcode':2,'stdout':[],'stderr':[{'type':'log_message','time':1.0,'message':'verrou','levelname':'ERROR','name':'borg.archiver','msgid':'LockTimeout'}]}
+                    if nick=='lb9': return {'exitcode':2,'stdout':[],'stderr':['Remote: Failed to create/acquire the lock /home/u/r-lb9/lock.exclusive (timeout).']}   # dépôt distant : préfixe « Remote: » de borg serve
+                    return LT(nick)
+                def pr(self_,n,*a,**k):
+                    if n=='lbok': return ({n:{'nom':n,'date derniere':'2026-11-10 10:00','depuis':3.0,'duree':1.0,'derniere':100,'taille':1000,'recuperable':None,'reste':5000,'modifications':'—'}},{})
+                    return orig_pr(self_,n,*a,**k)
+                b.borg.boex=fake_boex
+                def run(fn,*a,**k):
+                    o,e=io.StringIO(),io.StringIO()
+                    with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+                        try: code=fn(*a,**k)
+                        except (Exception,SystemExit) as x: code=f"{type(x).__name__}: {x}"
+                    return code,o.getvalue(),e.getvalue()
+                def js(o):
+                    try: return json.loads(o)
+                    except ValueError: return {}
+                def row(o,n): return (js(o).get('summary') or {}).get(n) or {}
+                with mock.patch.object(BorgHelper,'prep_report',pr):
+                    code,o,e=run(b.report,'lb1',as_json=True); r=row(o,'lb1')
+                    res['lb1 JSON : base, mention, depot_occupe, 0, annonce stderr, aucune ERREUR']=(code==0 and r.get('reste','').endswith('— ⏳ '+RB+IXT) and r.get('depot_occupe') is True
+                        and r.get('depot_occupe_index')==IXD.isoformat(timespec='seconds')   # revue 3 décision 9 : la date du dernier Index, dite aussi en -j
+                        and 'lb1-a1' in json.dumps((js(o).get('backups') or {}).get('lb1')) and f"  lb1 : {RB}{IXT}\n" in e and 'ERREUR' not in o+e,code,r,e[-300:])
+                    # revue 1 row 3 (décision de l'utilisateur) : le message de borg et le conseil restent sur stderr, l'âge du verrou si le dépôt est local
+                    res['lb1 stderr : message de borg gardé, « borg break-lock (si aucun borg ne tourne) », âge du verrou local (5 h), annonce avant le détail']=(
+                        f"  lb1 : borg : {LKMSG('lb1')} — s'il persiste : borg break-lock (si aucun borg ne tourne)" in e and re.search(r"borg ne tourne\) ; verrou du dépôt posé il y a 5h0\d\n",e) is not None
+                        and 0<=e.find(f"  lb1 : {RB}{IXT}")<e.find('  lb1 : borg : '),e[-500:])
+                    code,o,e3=run(b.report,'lb3',as_json=True)
+                    res['lb3 (dépôt sans lock.exclusive) : message de borg et conseil, aucun âge de verrou']=(f"  lb3 : borg : {LKMSG('lb3')} — s'il persiste : borg break-lock (si aucun borg ne tourne)\n" in e3
+                        and 'verrou du dépôt posé' not in e3,e3[-400:])
+                    code,o,e=run(b.report,'lb1')
+                    res['lb1 texte : mention (avec la date du dernier Index), archive']=(code==0 and f'⏳ {RB}{IXT}' in o and 'lb1-a1' in o and 'ERREUR' not in o+e,code,o[-300:])
+                    code,o,e=run(b.report,'lb1',htrep=True)
+                    res['lb1 HTML : mention, 0']=(code==0 and f'⏳ {RB}' in o and 'lb1-a1' in o and 'FF6161' not in o,code,o[-200:])
+                    code,o,e=run(b.report,'lbold',as_json=True); r=row(o,'lbold')
+                    res['lbold MAX_AGE_BKP : 1 (règles ordinaires), mention']=(code==1 and str(r.get('nom','')).startswith('***') and r.get('depot_occupe') is True
+                        and '— ⏳ '+RB+IXU in r.get('reste','') and 'depot_occupe_index' not in r,code,r)   # date inconnue : dite, aucune clé -j
+                    code,o,e=run(b.report,'lb3',as_json=True); r=row(o,'lb3')
+                    res['lb3 base vide : « aucune archive en base — dépôt occupé », 1, sans « lancez »']=(code==1 and r.get('nom')=='*** lb3' and r.get('duree')=='aucune archive en base — dépôt occupé'
+                        and 'lancez' not in o and '⏳ '+RB+IXU in r.get('reste','') and r.get('depot_occupe') is True,code,r)
+                    code,o,e=run(b.report,'lb3',htrep=True)   # revue 3 row 36 (G3-12) : le même cas en HTML (_report_msg_row rend un dict)
+                    res['lb3 HTML : « aucune archive en base — dépôt occupé » (cellule du message ; la colonne reste n\'existe pas pour une ligne sans archive en HTML), 1, sans « lancez »']=(
+                        code==1 and 'aucune archive en base — dépôt occupé' in o and 'lancez' not in o and 'Aucune archive indexée' not in o,code,o[-300:])
+                    # revue 3 row 35 (G3-2) : dépôt DISTANT (ssh) — préfixe « Remote: » de borg serve, jamais d'âge de verrou (aucun lock.exclusive local), repli, code 0
+                    code,o,e=run(b.report,'lb9',as_json=True); r=row(o,'lb9')
+                    res['lb9 dépôt distant (ssh) : repli, depot_occupe, 0, message de borg « Remote: … » et conseil break-lock, aucun âge de verrou']=(code==0 and r.get('depot_occupe') is True
+                        and 'lb9-a1' in json.dumps((js(o).get('backups') or {}).get('lb9')) and "  lb9 : borg : Remote: Failed to create/acquire the lock /home/u/r-lb9/lock.exclusive (timeout). — s'il persiste : borg break-lock (si aucun borg ne tourne)\n" in e
+                        and 'verrou du dépôt posé' not in e and 'ERREUR' not in o+e,code,r,e[-400:])
+                    # revue 3 row 35 (G3-2) : K SANS marqueur — history.db illisible (chmod 000, SKIP sous euid 0) et verrou tenu : jamais un silence
+                    if os.geteuid()==0: print("  SKIP lb10 (history.db illisible) : euid 0, chmod 000 n'empêche pas la lecture")
+                    else:
+                        hp10=b.db.get_history_db('lb10'); b.db.ensure_history_db(hp10); os.chmod(hp10,0)
+                        try: code,o,e=run(b.report,'lb10',as_json=True); r=row(o,'lb10')
+                        finally: os.chmod(hp10,0o600)
+                        res['lb10 history.db illisible (K) sans marqueur, verrou tenu : repli (mesuré) — ligne de la base, depot_occupe, code != 2, la cause dite sur stderr (« [ERREUR] SQLite error … unable to open database file », code 0 malgré tout : lecteur best-effort)']=(
+                            code!=2 and r.get('depot_occupe') is True and r.get('derniere')=='10.00 B'
+                            and '[ERREUR] SQLite error' in e and 'unable to open database file' in e,code,r,e[-500:])
+                    for n,src in (('lb11','indexed_at'),('lb12','index-last')):   # revue 4 R4-1 : la plus récente des deux sources, dans les deux sens, en texte (colonne reste) et en -j
+                        code,o,e=run(b.report,n,as_json=True); r=row(o,n)
+                        res[f'{n} deux sources de date : la plus récente ({src} d\'hier, l\'autre vieille de 30 j) dite en texte et en -j (revue 4 R4-1)']=(
+                            code==0 and r.get('reste','').endswith('— ⏳ '+RB+f" (index du {D1.strftime('%d/%m %H:%M')})") and r.get('depot_occupe_index')==D1.isoformat(timespec='seconds'),code,r)
+                    code,o,e=run(b.report,'lb8',as_json=True); r=row(o,'lb8')
+                    res['lb8 msgid LockTimeout seul (--log-json) : repli']=(code==0 and r.get('depot_occupe') is True and 'ERREUR' not in o+e,code,r,e[-200:])
+                    code,o,e=run(b.report,'lb4',as_json=True); r=row(o,'lb4')
+                    res['lb4 base absente : ERREUR code 2, UNE seule ligne [ERREUR] (cause de la base d\'abord, message de borg entier), colonne reste : cause de la base entière, aucune annonce « rapport tiré de la base »']=(
+                        code==2 and r.get('reste','')=='⚠ diff.db absent — dépôt verrouillé (timeout), repli impossible' and 'depot_occupe' not in r
+                        and e.count('[ERREUR]')==1 and f"[ERREUR] lb4: diff.db absent — repli sur la base impossible (dépôt verrouillé : {LKMSG('lb4')})" in e
+                        and 'rapport tiré de la base' not in e and '⏳' not in o,code,r,e[-400:])
+                    code,o,e=run(b.report,'lb5',as_json=True); r=row(o,'lb5')
+                    res['lb5 base illisible (sys.exit des bases) : ERREUR code 2, [ERREUR] de la base jamais répété, cause de la base d\'abord dans reste, verrou abrégé, aucune annonce']=(
+                        code==2 and 'depot_occupe' not in r and '— dépôt verrouillé (timeout), repli impossible' in r.get('reste','') and not r.get('reste','').startswith('⚠ dépôt verrouillé')
+                        and 'repli sur la base impossible' not in e and e.count('[ERREUR]')==1 and 'rapport tiré de la base' not in e and '⏳' not in o
+                        and f"  lb5 : borg : {LKMSG('lb5')} — s'il persiste : borg break-lock (si aucun borg ne tourne)" in e,code,r,e[-500:])   # revue 2 R2-5 : message de borg + conseil sur une ligne à part
+                    for n,why in (('lb6','passphrase fausse'),('lb7','LockFailed (Permission denied)')):
+                        code,o,e=run(b.report,n,as_json=True); r=row(o,n)
+                        res[f'{n} {why} : comme avant (ERREUR, code 2)']=(code==2 and r.get('reste','').startswith('⚠') and 'depot_occupe' not in r and 'dépôt occupé' not in o+e
+                            and 'repli' not in e,code,r,e[-200:])
+                    code,o,e=run(b.report,'lb1,lbok',as_json=True); r1=row(o,'lb1'); r2=row(o,'lbok')
+                    res['-n lb1,lbok : lb1 marqué, lbok (borg répond) inchangé, code 0']=(code==0 and r1.get('depot_occupe') is True and 'depot_occupe' not in r2
+                        and '⏳' not in r2.get('reste','') and 'dépôt occupé' not in json.dumps(r2),code,r1,r2)
+                    code,o,e=run(b.report,'lbok',as_json=True)
+                    res['lbok seul : sortie sans verrou inchangée (aucune clé, aucune mention)']=(code==0 and 'depot_occupe' not in o and '⏳' not in o and 'dépôt occupé' not in o+e,code,o[-200:])
+                    del seen[:]; code,o,e=run(b.report_offline,'lb1',as_json=True)
+                    res['-o lb1 : inchangé, aucun borg']=(code==0 and 'depot_occupe' not in o and 'dépôt occupé' not in o+e and seen==[],code,seen)
+                    with mock.patch.object(b.db,'check_priority_lock',return_value=True):
+                        code,o,e=run(b.report,'lb1',as_json=True)
+                    res['verrou de priorité tenu (Bkp/Restore connu) : plus de « mis en attente du verrou », le repli annoncé UNE fois (revue 3 row 30), message de borg gardé, aucun conseil break-lock']=(
+                        code==0 and f"lb1: Bkp/Restore en cours — si le dépôt est occupé : {RB}{IXT}\n" in e and e.count('rapport tiré de la base')==1
+                        and 'mis en attente' not in e and 'break-lock' not in e and f"  lb1 : borg : {LKMSG('lb1')}" in e and row(o,'lb1').get('depot_occupe') is True,code,e[-400:])
+                # _borg_lock_busy : matrice ; RepoBusyError
+                T="Failed to create/acquire the lock /r/lock.exclusive (timeout)."
+                J=lambda **k: {'type':'log_message','time':1.0,'message':k.get('m','x'),'levelname':'ERROR','name':'borg.archiver','msgid':k.get('id','X')}
+                mat=[({'exitcode':2,'stdout':[],'stderr':[T]},True),({'exitcode':2,'stdout':[],'stderr':[J(m=T,id='LockTimeout')]},True),
+                     ({'exitcode':2,'stdout':[],'stderr':[J(m='x',id='LockTimeout')]},True),({'exitcode':2,'stdout':[],'stderr':[J(m=T,id='Other')]},True),
+                     ({'exitcode':2,'stdout':[],'stderr':['Failed to create/acquire the lock /r/lock.exclusive (Permission denied).']},False),
+                     ({'exitcode':2,'stdout':[],'stderr':[J(m='nope',id='LockFailed')]},False),({'exitcode':0,'stdout':[{}],'stderr':[T]},False),
+                     ({'exitcode':1,'stdout':[{}],'stderr':[T]},False),({'exitcode':2,'stdout':[],'stderr':[T],'killed':True},False),
+                     ({'exitcode':2,'stdout':[],'stderr':[]},False),({'exitcode':2,'stdout':[],'stderr':['passphrase is incorrect']},False),
+                     # revue 3 row 35 (G3-2) : dépôt distant — « Remote: » (borg serve) devant le texte, en chaîne ou dans un message JSON
+                     ({'exitcode':2,'stdout':[],'stderr':['Remote: '+T]},True),({'exitcode':2,'stdout':[],'stderr':[J(m='Remote: '+T,id='Other')]},True),
+                     ({'exitcode':2,'stdout':[],'stderr':['Remote: Failed to create/acquire the lock /r/lock.exclusive (Permission denied).']},False)]
+                got=[_borg_lock_busy(rb) for rb,_ in mat]
+                res['_borg_lock_busy : texte « (timeout) » ou msgid LockTimeout seulement ; code 0/1, tué, LockFailed, autre erreur : non']=(got==[w for _,w in mat],got)
+                def lm(rb,fn):
+                    with mock.patch.object(b.borg,'boex',lambda *a,**k: rb):
+                        try: fn(); return None
+                        except RuntimeError as x: return x
+                busy=mat[0][0]; other=mat[10][0]
+                x=lm(busy,lambda: b.borg._boex_last_modified('lb1')); y=lm(other,lambda: b.borg._boex_last_modified('lb1'))
+                x2=lm(busy,lambda: b.cacheJsonBoexWithLM('lb1',['info','--json'],last_modified='LM')); y2=lm(other,lambda: b.cacheJsonBoexWithLM('lb1',['info','--json'],last_modified='LM'))
+                res['RepoBusyError : _boex_last_modified et cacheJsonBoexWithLM (même message qu\'avant) ; autre échec : RuntimeError nue']=(
+                    type(x) is RepoBusyError and str(x)==_rb_errmsg(busy,'borg info',n=3,cut=None) and type(y) is RuntimeError
+                    and type(x2) is RepoBusyError and str(x2)==_rb_errmsg(busy,'borg info') and type(y2) is RuntimeError and isinstance(x,RuntimeError),x,y,x2,y2)
+                # revue 2 R2-6 : message de borg > 100 caractères (chemin long) — RepoBusyError de cacheJsonBoexWithLM entier (le conseil break-lock le cite),
+                # RuntimeError (autre échec) toujours coupée à 100 comme avant
+                TL="Failed to create/acquire the lock /"+'a'*150+"/lock.exclusive (timeout)."; busyl={'exitcode':2,'stdout':[],'stderr':[TL]}
+                otherl={'exitcode':2,'stdout':[],'stderr':['passphrase is incorrect '+'z'*150]}
+                x3=lm(busyl,lambda: b.cacheJsonBoexWithLM('lb1',['info','--json'],last_modified='LM')); y3=lm(otherl,lambda: b.cacheJsonBoexWithLM('lb1',['info','--json'],last_modified='LM'))
+                res['R2-6 RepoBusyError de cacheJsonBoexWithLM : message de borg > 100 caractères entier ; RuntimeError (autre échec) coupée à 100 comme avant']=(
+                    type(x3) is RepoBusyError and TL in str(x3) and type(y3) is RuntimeError and str(y3)==_rb_errmsg(otherl,'borg info') and 'z'*150 not in str(y3),x3,y3)
+            finally: b.borg.boex=orig
+            bad={k:v for k,v in res.items() if not v[0]}
+            if bad: print(f"  {bad}")
+            return not bad
+        check("Report sur dépôt occupé (borg simulé) : verrou du dépôt -> base, « ⏳ dépôt occupé », depot_occupe, code ≠ 2 ; base absente/illisible, autre erreur, LockFailed : ERREUR comme avant (story 122)",_report_depot_occupe)
+        def _marqueur_vivant_au_dela_du_delai():
+            """1.0.228 (story 122, décision 2 de l'utilisateur) — marqueur VIVANT = en cours : un Bkp dont le marqueur vit reste « en cours depuis …
+            (au-delà du délai) » au-delà de BKP_STATUS_TIMEOUT (6 h ici) au lieu de « probablement interrompu » — Report (en ligne et -o), Status
+            (texte et JSON : bkp_running.au_dela_du_delai, bkp_stale null, ni « Opération prioritaire »), watcher (list_pending_bkp_status
+            n'en réclame pas la ligne). dv1 ligne de 7 h + marqueur vivant + verrou de priorité du Bkp ; dv4 témoin non périmé (aucune clé
+            nouvelle) ; dv2 marqueur MORT et dv3 sans marqueur : « probablement interrompu » et borg, comme avant ; dv5 history.db illisible +
+            marqueur vivant : Bkp en cours daté par le marqueur (« suivi bkp_status indisponible »), Status : bkp_unknown (strict) ; dv6 ligne
+            périmée d'un run vivant + run plus récent en attente : jamais bkp_stale ; dv7 ligne close : toujours listée. Watcher : marqueurs
+            illisibles -> liste d'avant. Revue 1 : « vivant » = processus PROUVÉ un borgHelper … Bkp (/proc/<pid>/cmdline) — `child` est un
+            vrai (argv `… borgHelper -c Bkp`), `alien` un `sleep` (PID repris par un autre programme). dv8 voisin de dv1 (même dépôt, ni ligne ni
+            marqueur propres) : stderr, mention et bkp_voisin « (au-delà du délai) » ; dv9 ligne de 7 h + marqueur d'un programme étranger et
+            dv10 marqueur ILLISIBLE (chmod 000) : règle d'avant (« probablement interrompu », borg, ligne réclamée par le watcher) ; dv11 et dv12
+            history.db illisible + marqueur plus vieux que le délai (30 s) : étranger -> rien (borg), prouvé -> en cours ; dv13 lecture transitoire
+            en échec : règle du Bkp précédent non appliquée et dite (previous_bkp_status jamais lu), autre exception : jamais « en cours » ; dv14
+            course du watcher (marqueur lu AVANT la ligne) ; _argv_is_borghelper_bkp (matrice) et bkp_marker_proven."""
+            from datetime import datetime,timedelta,timezone
+            d=os.path.join(tmp,'rbm122'); shutil.rmtree(d,ignore_errors=True); os.makedirs(d); rc=os.path.join(d,'rc')
+            nk=tuple(f'dv{i}' for i in range(1,15))
+            for n in nk: os.makedirs(os.path.join(d,'r-'+n))
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\n"
+                        f"BORG_ARCHNAME=t\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\nMAX_AGE_BKP=1000000\n\n"
+                        +''.join(f"[{n}]\nBORG_REPO={os.path.join(d,'r-'+('dv1' if n=='dv8' else n))}\n"+("BKP_STATUS_TIMEOUT=30\n" if n in ('dv11','dv12') else '')+"\n" for n in nk))
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            recent=(datetime.now()-timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S.000000')
+            RUN=lambda n,k: f"{n}{k}".encode().hex().ljust(32,'0')[:32]
+            child=_rb_popen([sys.executable,'-c','import time;time.sleep(120)','borgHelper','-c','Bkp'])   # revue 1 row 1 : argv d'un vrai Bkp (prouvé)
+            alien=_rb_popen(['sleep','120'])   # programme étranger : PID « repris » — jamais prouvé
+            dead=subprocess.Popen(['true']); dead.wait(); time.sleep(1.2)
+            res={}; orig=b.borg.boex
+            def mpath(n,k): return f"{b.db._bkp_marker_base(n)}.{RUN(n,k)}"
+            def mark(n,k,pid):
+                with open(mpath(n,k),'w') as f: f.write(str(pid))
+            def sql_start(n,k): return sqlite3.connect(b.db.get_history_db(n)).execute("SELECT started_at FROM bkp_status WHERE nick=? AND run_id=?",(n,RUN(n,k))).fetchone()[0]
+            def age(n,k,sec):
+                c=sqlite3.connect(b.db.get_history_db(n),isolation_level=None)
+                c.execute("UPDATE bkp_status SET started_at=datetime('now',?) WHERE nick=? AND run_id=?",(f'-{sec} seconds',n,RUN(n,k))); c.close()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    for n in nk:
+                        p=b.db.get_diff_db(n); b.db.ensure_diff_db(p)
+                        c=sqlite3.connect(p,isolation_level=None)
+                        c.execute("INSERT INTO archive_stats(nick,archive,archive_date,duration,original_size,compressed_size,deduplicated_size,nfiles) "
+                                  "VALUES(?,?,?,?,?,?,?,?)",(n,f'{n}-a1',recent,60,10,10,10,1)); c.close()
+                        h=b.db.get_history_db(n); b.db.ensure_history_db(h)
+                        if n=='dv13': b.db.store_bkp_status_start(n,RUN(n,0),db_path=h); b.db.store_bkp_status_finish(n,RUN(n,0),'error',db_path=h)   # précédent en erreur
+                        if n!='dv8': b.db.store_bkp_status_start(n,RUN(n,1),db_path=h)   # dv8 : voisin, aucune ligne propre
+                        if n=='dv7': b.db.store_bkp_status_finish(n,RUN(n,1),'error',db_path=h)
+                    for n in ('dv1','dv2','dv3','dv5','dv6','dv7','dv9','dv10','dv14'): age(n,1,7*3600)
+                    age('dv4',1,600)
+                    for n in ('dv11','dv12'): age(n,1,600)   # délai 30 s : périmées
+                    for n in ('dv5','dv11','dv12'):
+                        p5=b.db.get_history_db(n); raw=open(p5,'rb').read()
+                        with open(p5,'wb') as f: f.write(raw[:100]+b'\x5a'*max(len(raw)-100,4096))   # pages illisibles
+                for n in ('dv1','dv4','dv5','dv6','dv7','dv12','dv13','dv14'): mark(n,1,child.pid)
+                for n in ('dv9','dv11'): mark(n,1,alien.pid)
+                # revue 2 R2-7 : dv10 porte le PID d'un VRAI Bkp (prouvé) — seule l'illisibilité du marqueur peut le rendre « non prouvé » ; sous euid 0, chmod 000
+                # n'empêche pas la lecture : sous-contrôle SKIP, dit (précédent : « jamais sous euid 0 », contrôles de droits)
+                mark('dv10',1,child.pid); dv10_ok=os.geteuid()!=0
+                if not dv10_ok: print("  SKIP dv10 (marqueur illisible) : euid 0, chmod 000 n'empêche pas la lecture")
+                ILL=(('dv10','marqueur illisible'),) if dv10_ok else ()
+                mark('dv6',2,child.pid); mark('dv2',1,dead.pid)
+                if dv10_ok: os.chmod(mpath('dv10',1),0)   # marqueur illisible : _lock_holder le dit « vivant » sans rien vérifier
+                with open(b.db._priority_holder_path('dv1',pid=child.pid),'w') as f: f.write(str(child.pid))
+                m40=time.time()-40; os.utime(mpath('dv5',1),(m40,m40))
+                m45=time.time()-45
+                for n in ('dv11','dv12'): os.utime(mpath(n,1),(m45,m45))   # plus vieux que BKP_STATUS_TIMEOUT=30, PID jamais « repris » (< 60 s)
+                b.borg.boex=lambda *a,**k: (_ for _ in ()).throw(RuntimeError('borg appelé'))
+                def run(fn,*a,**k):
+                    o,e=io.StringIO(),io.StringIO()
+                    with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+                        try: code=fn(*a,**k)
+                        except (Exception,SystemExit) as x: code=f"{type(x).__name__}: {x}"
+                    return code,o.getvalue(),e.getvalue()
+                def js(o):
+                    try: return json.loads(o)
+                    except ValueError: return {}
+                def row(o,n): return (js(o).get('summary') or {}).get(n) or {}
+                OT=" (au-delà du délai)"
+                iso=lambda t: t.replace(' ','T')+'Z'
+                for fn,F in ((b.report,'Report'),(b.report_offline,'Report -o')):
+                    code,o,e=run(fn,'dv1',as_json=True); r=row(o,'dv1'); bk=r.get('bkp_en_cours') or {}
+                    res[f'{F} dv1 : en cours (au-delà du délai), base, 0, JSON, stderr']=(code==0 and r.get('reste','').endswith(f"⏳ Bkp en cours depuis {bk.get('depuis')}{OT}")
+                        and bk.get('au_dela_du_delai') is True and bk.get('en_attente') is False and bk.get('sans_suivi') is False and bk.get('started_at')==iso(sql_start('dv1',1))
+                        and f"dv1 : Bkp en cours depuis {bk.get('depuis')}{OT} — rapport tiré de la base, borg non interrogé" in e and 'borg appelé' not in o+e
+                        and 'dv1-a1' in json.dumps((js(o).get('backups') or {}).get('dv1')),code,r,e[-300:])
+                    code,o,e=run(fn,'dv1')
+                    res[f'{F} dv1 texte : mention']=(code==0 and OT in o and 'probablement' not in o+e and 'ERREUR' not in o,code,o[-300:])
+                    code,o,e=run(fn,'dv4',as_json=True); r=row(o,'dv4'); bk=r.get('bkp_en_cours') or {}
+                    res[f'{F} dv4 témoin non périmé : aucune clé ni mention nouvelle']=(code==0 and 'au_dela_du_delai' not in bk and bool(bk) and OT not in o+e and "⏳ Bkp en cours depuis" in r.get('reste',''),code,r,e[-200:])
+                    code,o,e=run(fn,'dv5',as_json=True); r=row(o,'dv5'); bk=r.get('bkp_en_cours') or {}
+                    mdate=datetime.fromtimestamp(int(m40),timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    res[f'{F} dv5 history.db illisible + marqueur vivant : en cours daté par le marqueur, sans_suivi, aucun borg']=(code==0 and bk.get('sans_suivi') is True
+                        and bk.get('started_at')==mdate and "(suivi bkp_status indisponible)" in r.get('reste','') and 'borg appelé' not in o+e,code,r,e[-300:])
+                    for n,why in (('dv2','marqueur mort'),('dv3','sans marqueur'),('dv9','marqueur d\'un programme étranger (PID repris)'))+ILL:
+                        if n=='dv2': mark('dv2',1,dead.pid)   # revue 1 row 14 : chaque lecture retire le marqueur mort — reposé avant CHAQUE lecture
+                        code,o,e=run(fn,n,as_json=True); r=row(o,n)
+                        ok=(code==2 and 'borg appelé' in r.get('reste','')) if fn==b.report else (code==0 and r.get('nom')==n)
+                        res[f'{F} {n} ligne périmée, {why} : comme avant (borg / rien)']=(ok and '⏳' not in r.get('reste','') and 'bkp_en_cours' not in r and OT not in o+e,code,r,e[-200:])
+                    code,o,e=run(fn,'dv8',as_json=True); r=row(o,'dv8'); bv=r.get('bkp_voisin') or {}
+                    res[f'{F} dv8 voisin du Bkp de dv1 au-delà du délai : stderr, mention, bkp_voisin.au_dela_du_delai, 0 (revue 1 row 8)']=(code==0 and bv.get('nick')=='dv1'
+                        and bv.get('au_dela_du_delai') is True and r.get('reste','').endswith(f" — ⏳ Bkp de dv1 en cours sur le dépôt depuis {bv.get('depuis')}{OT}")
+                        and f"dv8 : Bkp de dv1 en cours sur le même dépôt depuis {bv.get('depuis')}{OT} — rapport tiré de la base, borg non interrogé" in e
+                        and 'bkp_en_cours' not in r and 'borg appelé' not in o+e,code,r,e[-300:])
+                    code,o,e=run(fn,'dv11',as_json=True); r=row(o,'dv11')
+                    ok=(code==2 and 'borg appelé' in r.get('reste','')) if fn==b.report else r.get('nom') in ('dv11','***dv11','*** dv11')
+                    res[f'{F} dv11 history.db illisible + marqueur plus vieux que le délai d\'un programme étranger : pas « en cours » (revue 1 row 1)']=(ok and 'bkp_en_cours' not in r and '⏳' not in r.get('reste',''),code,r,e[-200:])
+                    code,o,e=run(fn,'dv12',as_json=True); r=row(o,'dv12'); bk=r.get('bkp_en_cours') or {}
+                    res[f'{F} dv12 history.db illisible + marqueur plus vieux que le délai, processus prouvé : en cours daté par le marqueur']=(bk.get('sans_suivi') is True
+                        and '(suivi bkp_status indisponible)' in r.get('reste','') and 'borg appelé' not in o+e,code,r,e[-200:])
+                code,o,e=run(b.report,'dv1',htrep=True)
+                res['Report HTML dv1 : mention au-delà du délai']=(code==0 and OT in o,code,o[-200:])
+                # Status
+                def one(n):
+                    o=io.StringIO()
+                    with contextlib.redirect_stdout(o),contextlib.redirect_stderr(o):
+                        st=b._status_one(n,bkp_live=True); b._status_print_one(st)
+                    return st,o.getvalue()
+                st,t=one('dv1')
+                res['Status dv1 : en cours (au-delà du délai), bkp_stale null, ni « probablement interrompu » ni « Opération prioritaire »']=(
+                    st['bkp_running']=={'started_at':sql_start('dv1',1),'en_attente':False,'orphelin':False,'sans_suivi':False,'au_dela_du_delai':True}
+                    and st['bkp_stale'] is None and st['bkp_interrupted'] is None
+                    and re.search(r"  Bkp en cours depuis \d\d:\d\d \(7h\d\dmin\) \(au-delà du délai\)\n",t) is not None
+                    and 'probablement' not in t and 'Opération prioritaire' not in t,st,t)
+                o=io.StringIO()
+                with contextlib.redirect_stdout(o),contextlib.redirect_stderr(io.StringIO()): b.status('dv1',as_json=True)
+                sj=json.loads(o.getvalue())[0]
+                res['Status -j dv1 : bkp_running.au_dela_du_delai true, bkp_stale null']=((sj['bkp_running'] or {}).get('au_dela_du_delai') is True and sj['bkp_stale'] is None,sj)
+                st,t=one('dv4')
+                res['Status dv4 témoin : bkp_running sans clé nouvelle']=(st['bkp_running']=={'started_at':sql_start('dv4',1),'en_attente':False,'orphelin':False,'sans_suivi':False}
+                    and st['bkp_stale'] is None and 'au-delà' not in t,st,t)
+                for n,why in (('dv2','marqueur mort'),('dv3','sans marqueur'),('dv9','marqueur d\'un programme étranger (PID repris)'))+ILL:
+                    if n=='dv2': mark('dv2',1,dead.pid)   # revue 1 row 14 : marqueur mort reposé avant cette lecture
+                    st,t=one(n)
+                    res[f'Status {n} ({why}) : « probablement interrompu » inchangé']=(st['bkp_running'] is None and st['bkp_stale'] is not None
+                        and 'probablement interrompu (délai 6 h dépassé)' in t and 'au-delà du délai' not in t,st,t)
+                st,t=one('dv5'); bs=b.bkp_state('dv5')
+                res['Status dv5 (strict) : history.db illisible -> bkp_unknown, rien sur le Bkp (comme avant)']=(st['bkp_running'] is None and bs['bkp_unknown'] is True and 'Bkp en cours' not in t,st,t,bs)
+                lv=b._bkp_live('dv5',quiet=True)
+                try: b._bkp_live('dv5',quiet=True,strict=True); sx=False
+                except Exception: sx=True
+                res['_bkp_live dv5 : non strict -> sans_suivi daté par le marqueur ; strict -> exception']=(bool(lv) and lv['sans_suivi'] is True and lv['en_attente'] is False
+                    and lv['started_at']==datetime.fromtimestamp(int(m40),timezone.utc).strftime("%Y-%m-%d %H:%M:%S") and sx,lv,sx)
+                bs=b.bkp_state('dv6')
+                res['bkp_state dv6 : ligne périmée d\'un run vivant + run plus récent en attente -> ni bkp_stale ni interrompu']=(
+                    (bs['bkp_running'] or {}).get('en_attente') is True and bs['bkp_stale'] is None and bs['bkp_interrupted'] is None,bs)
+                # revue 2 R2-2 (row 19) : identité stable du run pour l'alerte « anormalement long » de borgHelperWWW — à la demande seulement
+                bsr=b.bkp_state('dv1',with_run_id=True); bs0=b.bkp_state('dv1')
+                res['bkp_state dv1 : with_run_id ajoute bkp_running.run_id (le run du marqueur) ; par défaut aucune clé run_id (forme de Status inchangée)']=(
+                    (bsr['bkp_running'] or {}).get('run_id')==RUN('dv1',1) and 'run_id' not in (bs0['bkp_running'] or {}),bsr,bs0)
+                # watcher : list_pending_bkp_status (délai 60 s) — la ligne d'un Bkp au marqueur vivant n'est pas prête
+                lp=lambda n: [x['run_id'] for x in b.db.list_pending_bkp_status(n,60,b.db.get_history_db(n))]
+                mark('dv2',1,dead.pid)   # revue 1 row 14 : marqueur mort reposé avant cette lecture
+                res['watcher : dv1 (marqueur prouvé vivant) non réclamée ; dv2 (mort), dv3 (sans marqueur), dv9 (programme étranger) et dv10 (illisible) réclamées ; dv7 (close) toujours listée']=(
+                    lp('dv1')==[] and lp('dv2')==[RUN('dv2',1)] and lp('dv3')==[RUN('dv3',1)] and lp('dv9')==[RUN('dv9',1)] and (lp('dv10')==[RUN('dv10',1)] or not dv10_ok)
+                    and lp('dv7')==[RUN('dv7',1)] and lp('dv6')==[],lp('dv1'),lp('dv2'),lp('dv3'),lp('dv9'),lp('dv10'),lp('dv7'),lp('dv6'))
+                with mock.patch.object(b.db,'bkp_markers',side_effect=OSError('illisible (contrôle)')):
+                    res['watcher : marqueurs illisibles -> liste d\'avant (dv1 listée)']=(lp('dv1')==[RUN('dv1',1)],lp('dv1'))
+                # revue 1 row 16 : course — le Bkp finit (ligne fermée en succès, marqueur retiré) juste APRÈS la lecture des marqueurs : lus AVANT la
+                # ligne, la ligne est lue fermée (listée comme fin réelle, jamais réclamée « bloquée ») ; lus après, elle serait lue sans fin
+                def finish_then_markers(nick,include_me=False):
+                    c=sqlite3.connect(b.db.get_history_db('dv14'),isolation_level=None)
+                    c.execute("UPDATE bkp_status SET finished_at=datetime('now'),result='success' WHERE nick='dv14' AND run_id=?",(RUN('dv14',1),)); c.close()
+                    with contextlib.suppress(OSError): os.unlink(mpath('dv14',1))
+                    return {}
+                with mock.patch.object(b.db,'bkp_markers',finish_then_markers):
+                    pend=b.db.list_pending_bkp_status('dv14',60,b.db.get_history_db('dv14'))
+                res['watcher : marqueurs lus AVANT la ligne — un Bkp qui finit entre les deux est listé fini (success), jamais « bloqué »']=(
+                    [(x['run_id'],x['result'],x['finished_at'] is not None) for x in pend]==[(RUN('dv14',1),'success',True)],pend)
+                # revue 1 row 1 : preuve du processus
+                res['bkp_marker_proven : dv1 (borgHelper … Bkp) oui ; dv9 (sleep), dv10 (illisible), run inconnu, contenu non entier non']=(
+                    b.db.bkp_marker_proven('dv1',RUN('dv1',1)) is True and b.db.bkp_marker_proven('dv9',RUN('dv9',1)) is False and (b.db.bkp_marker_proven('dv10',RUN('dv10',1)) is False or not dv10_ok)
+                    and b.db.bkp_marker_proven('dv1',RUN('dv1',9)) is False,)
+                with open(mpath('dv1',7),'w') as f: f.write('pas un pid')
+                res['bkp_marker_proven : contenu non entier -> non']=(b.db.bkp_marker_proven('dv1',RUN('dv1',7)) is False,)
+                A=lambda *a: _argv_is_borghelper_bkp(list(a) if a!=(None,) else None)
+                mat=[(A('python3','-u','/usr/bin/borgHelper','-C','rc','-c','Bkp','-n','x'),True),(A('/usr/local/bin/borgHelper','-c','bkp'),True),
+                     (A('python3','-c','x','borgHelper','-c','Bkp'),True),(A('/opt/borghelper.py','-cBkp'),True),
+                     (A('sleep','120'),False),(A('python3','-u','borgHelper','-c','Index','-n','Bkp-x'),False),(A('python3','borgHelperWWW','-c','Bkp'),False),
+                     (A('bash','-c','x','Bkp'),False),(A(None),False),(A(),False),(A('vim','notes-Bkp'),False),(A('a','b','c','d','e','f','borgHelper','Bkp'),False),
+                     # revue 2 R2-1 : la grammaire de la CLI (getopt), pas une sous-chaîne — options courtes groupées, valeurs « bkp », lanceur de WWW
+                     (A('python3','/x/borgHelper','-dcBkp','-n','ALL'),True),(A('python3','/x/borgHelper','-IcBkp'),True),(A('python3','/x/borgHelper','-d','-c','Bkp'),True),
+                     (A('python3','/x/borgHelper-launch.py','/x/borgHelper','-C','rc','-c','Bkp','-n','nk'),True),
+                     (A('python3','/x/borgHelper','-c','Report','-n','bkp'),False),(A('python3','/x/borgHelper','-c','Restore','-n','x','-f','Bkp'),False),
+                     (A('python3','/x/borgHelper','-c','CodecSelfTest','-f','bkp'),False),(A('python3','/x/borgHelper','-c','BkpReconcile','-n','x'),False),
+                     (A('grep','-n','Bkp','/x/borgHelper'),False),(A('python3','/x/borgHelper','-n','Bkp'),False),
+                     # revue 3 row 29 : le programme PRÉCÈDE ses arguments — une valeur « borghelper… » placée après `-c Bkp` (rc documenté /config/borghelperrc, nick borghelper1)
+                     # ne le remplace pas ; binaire renommé SOUS le lanceur de WWW : reconnu (le programme est l'élément qui suit le lanceur) ; borgHelper au-delà du 8e élément : non
+                     (A('python3','/x/borgHelper','-c','Bkp','-n','ALL','-C','/config/borghelperrc'),True),(A('python3','/x/borgHelper','-c','Bkp','-n','borghelper1'),True),
+                     (A('python3','/x/borgHelper','-dc','Bkp','-C','/etc/borgHelper.conf'),True),(A('python3','/x/borgHelper','-c','Report','-C','/config/borghelperrc'),False),
+                     (A('python3','/x/borgHelper-launch.py','/opt/bh/bh','-C','/etc/bh.rc','-c','Bkp','-n','x'),True),(A('python3','/x/borgHelper-launch.py','/opt/bh/bh','-C','/etc/bh.rc','-c','Report','-n','bkp'),False),
+                     (A('x','x','x','x','x','x','x','x','borgHelper','-c','Bkp'),False),
+                     (A('/opt/borghelper-cron.sh','/x/borgHelper','-c','Bkp','-n','x'),True)]   # un wrapper « borghelper… » devant le programme : le premier candidat dont la suite se lit comme une commande
+                res['_argv_is_borghelper_bkp : borgHelper … Bkp (sans casse, -cBkp, -dcBkp, -IcBkp, lanceur WWW) ; valeur « bkp », sleep, borgHelper d\'une autre commande, serveur WWW, argv absent/vide/étranger : non']=(
+                    [x for x,_ in mat]==[w for _,w in mat],[x for x,_ in mat])
+                # revue 1 row 5 : lecture transitoire en échec -> « en cours » daté par le marqueur, règle du précédent NON appliquée et dite ; autre exception : jamais « en cours »
+                real_open=b.db.bkp_status_open; pcalls=[]; once=[0]
+                def flaky(nick,rid,timeout_s,db_path=None):
+                    if nick=='dv13' and not once[0]: once[0]=1; raise sqlite3.OperationalError('database is locked (contrôle)')
+                    return real_open(nick,rid,timeout_s=timeout_s,db_path=db_path)
+                real_prev=b.db.previous_bkp_status
+                with mock.patch.object(b.db,'bkp_status_open',flaky), mock.patch.object(b.db,'previous_bkp_status',lambda *a,**k: pcalls.append(a) or real_prev(*a,**k)):
+                    code,o,e=run(b.report,'dv13',as_json=True); r=row(o,'dv13'); bk=r.get('bkp_en_cours') or {}
+                res['dv13 lecture transitoire en échec : en cours daté par le marqueur (sans_suivi), [WARN] règle du précédent non appliquée, previous_bkp_status jamais lu, code 0']=(
+                    bk.get('sans_suivi') is True and code==0 and "[WARN] dv13: Bkp précédent non vérifié (suivi bkp_status illisible) — règle « précédent en erreur » non appliquée" in e
+                    and pcalls==[] and 'borg appelé' not in o+e,code,r,e[-300:],pcalls)
+                with mock.patch.object(b.db,'bkp_status_open',side_effect=ValueError('erreur de programmation (contrôle)')):
+                    lbug=b._bkp_live('dv13',quiet=True)
+                    try: b._bkp_live('dv13',quiet=True,strict=True); sbug=False
+                    except Exception: sbug=True
+                res['erreur de programmation (ValueError) : jamais « Bkp en cours » (non strict : None ; strict : exception)']=(lbug is None and sbug,lbug,sbug)
+            finally:
+                b.borg.boex=orig; _rb_killtree(child); _rb_killtree(alien)
+                for n in nk:
+                    for p_ in glob.glob(glob.escape(b.db._priority_lock_path(n))+'*')+glob.glob(glob.escape(b.db._bkp_marker_base(n))+'.*'):
+                        with contextlib.suppress(OSError): os.unlink(p_)
+            bad={k:v for k,v in res.items() if not v[0]}
+            if bad: print(f"  {bad}")
+            return not bad
+        check("Marqueur vivant = en cours (au-delà de BKP_STATUS_TIMEOUT) : Report, Status, watcher ; marqueur mort/absent -> « probablement interrompu » inchangé ; history.db illisible (story 122)",_marqueur_vivant_au_dela_du_delai)
+        def _premier_bkp_en_cours():
+            """1.0.228 (story 122, décision 3 de l'utilisateur, REMPLACÉE par la décision 8 de la revue 3 : jamais « premier Bkp », la base seule ne le
+            prouve pas) — nick SANS archive en base pendant SON Bkp : « aucune archive en base — Bkp en cours depuis HH:MM », sans le conseil
+            « lancez : borgHelper -c Index », code 1 inchangé — Report et Report -o (jumelles), JSON, texte, HTML, dans tous les cas : fb1 base
+            présente et vide, fb2 base absente + marqueur sans ligne (en attente de l'Index), fb4/fb5 dépôt plein (un Bkp précédent a réussi, base
+            d'archives vide/absente) ; fb3 voisin de fb1 (même dépôt, aucun marqueur propre) : texte d'avant ; _report_msg_noarch : orphelin et
+            voisin inchangés, rien sans Bkp ni dépôt occupé, base absente + dépôt occupé inchangée."""
+            from datetime import datetime,timedelta
+            d=os.path.join(tmp,'rbf122'); shutil.rmtree(d,ignore_errors=True); os.makedirs(d); rc=os.path.join(d,'rc')
+            nk=('fb1','fb2','fb3','fb4','fb5')
+            for n in ('fb1','fb2','fb4','fb5'): os.makedirs(os.path.join(d,'r-'+n))
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_PASSPHRASE=pw\nSER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\n"
+                        f"BORG_ARCHNAME=t\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\nMAX_AGE_BKP=1000000\n\n"
+                        +''.join(f"[{n}]\nBORG_REPO={os.path.join(d,'r-'+('fb1' if n=='fb3' else n))}\n\n" for n in nk))
+            os.chmod(rc,0o600)
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            RUN=lambda n,k: f"{n}{k}".encode().hex().ljust(32,'0')[:32]
+            child=_rb_popen(['sleep','120']); res={}; orig=b.borg.boex
+            def mark(n,k):
+                with open(f"{b.db._bkp_marker_base(n)}.{RUN(n,k)}",'w') as f: f.write(str(child.pid))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    for n in ('fb1','fb3','fb4'): b.db.ensure_diff_db(b.db.get_diff_db(n))   # base présente, aucune archive (fb2, fb5 : aucune base)
+                    for n in ('fb1','fb3','fb4','fb5'): b.db.ensure_history_db(b.db.get_history_db(n))
+                    b.db.store_bkp_status_start('fb1',RUN('fb1',1),db_path=b.db.get_history_db('fb1'))
+                    for n in ('fb4','fb5'):   # revue 1 row 4 : dépôt PLEIN — un Bkp précédent a réussi (history.db) ; base d'archives vide/absente (régénérable)
+                        h_=b.db.get_history_db(n); b.db.store_bkp_status_start(n,RUN(n,0),db_path=h_); b.db.store_bkp_status_finish(n,RUN(n,0),'success',db_path=h_)
+                        b.db.store_bkp_status_start(n,RUN(n,1),db_path=h_)
+                mark('fb1',1); mark('fb2',1); mark('fb4',1); mark('fb5',1)
+                b.borg.boex=lambda *a,**k: (_ for _ in ()).throw(RuntimeError('borg appelé'))
+                def run(fn,*a,**k):
+                    o,e=io.StringIO(),io.StringIO()
+                    with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+                        try: code=fn(*a,**k)
+                        except (Exception,SystemExit) as x: code=f"{type(x).__name__}: {x}"
+                    return code,o.getvalue(),e.getvalue()
+                def js(o):
+                    try: return json.loads(o)
+                    except ValueError: return {}
+                def row(o,n): return (js(o).get('summary') or {}).get(n) or {}
+                PAT=r"aucune archive en base — Bkp en cours depuis \d\d:\d\d"
+                for fn,F in ((b.report,'Report'),(b.report_offline,'Report -o')):
+                    for n,why in (('fb1','base vide, Bkp en cours'),('fb2','base absente, en attente de l\'Index'),('fb4','dépôt plein, base vide, un Bkp précédent a réussi'),
+                                  ('fb5','dépôt plein, base absente, un Bkp précédent a réussi')):
+                        code,o,e=run(fn,n,as_json=True); r=row(o,n)
+                        res[f'{F} {n} ({why}) : « aucune archive en base — Bkp en cours », jamais « premier », sans conseil Index, 1, mention du Bkp']=(code==1 and re.fullmatch(PAT,r.get('duree','')) is not None
+                            and 'lancez' not in o and 'Index -n' not in o and 'premier' not in o and r.get('nom')==f'*** {n}' and '⏳ Bkp en' in r.get('reste','') and 'borg appelé' not in o+e,code,r,e[-200:])
+                    code,o,e=run(fn,'fb1')
+                    res[f'{F} fb1 texte : message, sans conseil']=(code==1 and re.search(PAT,o) is not None and 'lancez' not in o,code,o[-300:])
+                    code,o,e=run(fn,'fb1',htrep=True)
+                    res[f'{F} fb1 HTML : message, sans conseil']=(code==1 and 'aucune archive en base — Bkp en cours' in o and 'lancez' not in o and 'premier' not in o,code,o[-300:])
+                    code,o,e=run(fn,'fb3',as_json=True); r=row(o,'fb3')
+                    res[f'{F} fb3 voisin du Bkp de fb1 : texte d\'avant (conseil Index), 1']=(code==1 and r.get('duree')=='Aucune archive indexée — lancez : borgHelper -c Index -n fb3'
+                        and 'premier Bkp' not in o,code,r)
+                T=lambda m: {'fbx':{'nom':'fbx','_msg':m}}
+                L=lambda **k: {'depuis':'10:00 (0h05min)',**k}
+                W8='aucune archive en base — Bkp en cours depuis 10:00'
+                cases=[('Aucune archive indexée — lancez : X',L(),False,W8),
+                       ('diff.db absent — lancez : X',L(),False,W8),
+                       ('Aucune archive indexée — lancez : X',L(orphelin=True),False,'Aucune archive indexée — lancez : X'),
+                       ('Aucune archive indexée — lancez : X',L(voisin='o'),False,'Aucune archive indexée — lancez : X'),
+                       ('Aucune archive indexée — lancez : X',None,False,'Aucune archive indexée — lancez : X'),
+                       ('Aucune archive indexée — lancez : X',None,True,'aucune archive en base — dépôt occupé'),
+                       ('diff.db absent — lancez : X',None,True,'diff.db absent — lancez : X')]
+                got=[]
+                for m,lv,bz,want in cases:
+                    t=T(m); b._report_msg_noarch('fbx',t,lv,bz); got.append((t['fbx']['_msg']==want,t['fbx']['_msg']))
+                res['_report_msg_noarch : Bkp du nick, orphelin, voisin, sans Bkp, dépôt occupé (base vide / absente)']=(all(g[0] for g in got),got)
+            finally:
+                b.borg.boex=orig; _rb_killtree(child)
+                for n in nk:
+                    for p_ in glob.glob(glob.escape(b.db._bkp_marker_base(n))+'.*'):
+                        with contextlib.suppress(OSError): os.unlink(p_)
+            bad={k:v for k,v in res.items() if not v[0]}
+            if bad: print(f"  {bad}")
+            return not bad
+        check("Bkp en cours sans archive en base : « aucune archive en base — Bkp en cours depuis HH:MM » (jamais « premier Bkp »), sans conseil Index, code 1 inchangé ; voisin, orphelin inchangés (story 122)",_premier_bkp_en_cours)
         def _report_borg_orphelin():
             """1.0.184 (story 52, décisions de l'utilisateur, revue : lien au Bkp exact) — borgHelper tué, le borg create de SON Bkp
             tient encore le dépôt : faux borg `borg.wrapped` (script python) lancé par double fork avec BORGHELPER_BKP_RUN=<run_id>
@@ -35600,6 +36381,92 @@ print(json.dumps(dict(pw=pw)))
                              f"{bad[:5]} (bac à sable attendu non vide) ; {good[5]!r}")
             return ok
         _rbc("harnais vrai borg : wrapper réécrit pendant qu'une copie tourne -> export jamais sauté (bac à sable vide)",_rb_wrapper_rewrite)
+        def _report_depot_occupe_reel():
+            """1.0.228 (story 122, décision 1) — VRAI borg (wrapper isolé, _rbc) : le verrou du dépôt `ra` est tenu par `borg with-lock`
+            (une autre opération que Report ne reconnaît pas : ni marqueur de Bkp, ni priority.lock) ; `rb` (autre dépôt) est libre. Report en
+            ligne (CLI enfant) : `ra` rendu depuis la base (archives a1 et a2 de l'Index), « ⏳ dépôt occupé », code ≠ 2, aucune ligne ERREUR —
+            texte, -j (depot_occupe true), -l ; -n ra,rb : `rb` par borg, sans marque. Verrou relâché : rapport ordinaire, sans marque
+            (mêmes archives, clé absente). Borg 1.2.6 : texte « Failed to create/acquire the lock … (timeout). » (Report n'a pas --log-json).
+            Revue 1 : code 0 EXACT, archives lues dans le JSON (rows 11, 13) ; `-n ALL -j` littéral ; E2 réel (priority.lock tenu, aucun marqueur :
+            le message d'avant borg puis le repli, sans attente) ; stderr : message RÉEL de borg, « borg break-lock », âge du verrou (row 3)."""
+            d=os.path.join(tmp,'rbr122'); shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
+            bb=os.path.join(d,'bb'); os.makedirs(bb); w=os.path.join(d,'borgw'); _rb_wrapper(w,bb)
+            src=os.path.join(d,'src'); os.makedirs(src); rc=os.path.join(d,'rc'); me=os.path.realpath(__file__)
+            repos={n:os.path.join(d,'repo-'+n) for n in ('ra','rb')}
+            with open(rc,'w') as f:
+                f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\nBORG_EXE={w}\nBORG_PASSPHRASE=pw-122\nSER_NAME=h\nSER_LOGIN=x\nEXCLUDE=--exclude-caches\n"
+                        f"DB_ENCRYPT=false\nMAX_AGE_BKP=1000000\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_RELOCATED_REPO_ACCESS_IS_OK=yes\n\n"
+                        +''.join(f"[{n}]\nBORG_REPO={repos[n]}\nGLOB_ARCH={n[1]}*\nBORG_ARCHNAME={n[1]}\nBORG_ROOTBKP={src}\n\n" for n in repos))
+            os.chmod(rc,0o600)
+            env=_rb_env(bb,BORG_PASSPHRASE='pw-122'); errs=[]; hold=None
+            def cli(*a,t=90): return _rb_run([me,'-C',rc,*a],t,env=_rb_cli_env(bb))
+            try:
+                for n,k in (('ra',('a1','a2')),('rb',('b1','b2'))):
+                    r=_rb_run([w,'init','-e','repokey',repos[n]],60,env=env)
+                    if r.returncode not in (0,1): errs.append(f"init {n} : {r.returncode} {r.stderr[-200:]!r}")
+                    for i,a in enumerate(k):
+                        with open(os.path.join(src,'f'),'w') as f: f.write(f"contenu {n} {i}\n"*(i+1))
+                        r=_rb_run([w,'create',f"{repos[n]}::{a}",src],60,env=env)
+                        if r.returncode not in (0,1): errs.append(f"create {a} : {r.returncode} {r.stderr[-200:]!r}")
+                    r=cli('-c','Index','-n',n)
+                    if r.returncode not in (0,1): errs.append(f"Index {n} : {r.returncode} {(r.stdout+r.stderr)[-300:]!r}")
+                if errs: print(f"  mise en place : {errs}"); return False
+                hold=_rb_popen([w,'with-lock',repos['ra'],'sleep','120'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                t0=time.monotonic()
+                while not os.path.exists(os.path.join(repos['ra'],'lock.exclusive')) and time.monotonic()-t0<30: time.sleep(0.1)
+                if not os.path.exists(os.path.join(repos['ra'],'lock.exclusive')): print("  verrou du dépôt jamais tenu par with-lock"); return False
+                RB="dépôt occupé (Bkp ou autre opération) — rapport tiré de la base"
+                bhd=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))   # chemin du verrou de priorité (E2), même préfixe que le CLI enfant
+                LKT=f"Failed to create/acquire the lock {repos['ra']}/lock.exclusive (timeout)."
+                def jj(r,n):   # (ligne du résumé, noms d'archives du nick) lus dans le JSON — jamais une sous-chaîne de stdout
+                    try: j=json.loads(r.stdout)
+                    except ValueError: return {},{}
+                    return (j.get('summary') or {}).get(n) or {},(j.get('backups') or {}).get(n) or {}
+                r1=cli('-c','Report','-n','ra'); r2=cli('-c','Report','-n','ra','-j'); r3=cli('-c','Report','-n','ra','-l'); r4=cli('-c','Report','-n','ra,rb','-j')
+                r7=cli('-c','Report','-n','ALL','-j')   # revue 1 row 11 : l'expansion littérale de ALL (le rc a deux nicks)
+                r8=cli('-c','Report','-n','ALL')        # revue 3 row 36 (G3-12) : le même, en texte
+                (s2,b2)=jj(r2,'ra'); (s4a,b4a)=jj(r4,'ra'); (s4b,b4b)=jj(r4,'rb'); (s7a,b7a)=jj(r7,'ra'); (s7b,b7b)=jj(r7,'rb')
+                # E2 réel (revue 1 row 11) : verrou de priorité tenu (Restore/Prune/Bkp d'un autre CACHE_DIR… sans marqueur) -> le message d'avant borg, puis le repli
+                pl=bhd.db._priority_holder_path('ra',pid=hold.pid)
+                with open(pl,'w') as f: f.write(str(hold.pid))
+                try: t_e2=time.monotonic(); r6=cli('-c','Report','-n','ra','-j'); t_e2=time.monotonic()-t_e2
+                finally:
+                    with contextlib.suppress(OSError): os.unlink(pl)
+                (s6,b6)=jj(r6,'ra')
+                res={'texte : base, mention, code 0 exact, aucune ERREUR, annonce':(r1.returncode==0 and f'⏳ {RB}' in r1.stdout and 'ERREUR' not in r1.stdout+r1.stderr
+                        and f"ra : {RB}" in r1.stderr,r1.returncode,r1.stdout[-300:],r1.stderr[-300:]),
+                     'texte stderr : message RÉEL de borg, conseil break-lock, âge du verrou (dépôt local)':(f"ra : borg : {LKT} — s'il persiste : borg break-lock (si aucun borg ne tourne)" in r1.stderr
+                        and re.search(r"verrou du dépôt posé il y a 0h0\d",r1.stderr) is not None,r1.stderr[-500:]),
+                     '-j : depot_occupe, archives a1 et a2 lues dans le JSON, code 0 exact':(r2.returncode==0 and s2.get('depot_occupe') is True and {'a1','a2'}<=set(b2),r2.returncode,s2,sorted(b2)),
+                     '-l : mention, code 0 exact':(r3.returncode==0 and f'⏳ {RB}' in r3.stdout and 'ERREUR' not in r3.stdout,r3.returncode,r3.stdout[-200:]),
+                     '-n ra,rb : ra marqué (archives de la base), rb par borg sans marque, code 0':(r4.returncode==0 and s4a.get('depot_occupe') is True and {'a1','a2'}<=set(b4a)
+                        and 'depot_occupe' not in s4b and {'b1','b2'}<=set(b4b),r4.returncode,s4a,s4b,r4.stderr[-300:]),
+                     '-n ALL -j : ra marqué, rb sans marque, archives des deux, code 0':(r7.returncode==0 and s7a.get('depot_occupe') is True and 'depot_occupe' not in s7b
+                        and {'a1','a2'}<=set(b7a) and {'b1','b2'}<=set(b7b),r7.returncode,s7a,s7b,r7.stderr[-300:]),
+                     'E2 : verrou de priorité tenu sans marqueur -> « Bkp/Restore en cours — si le dépôt est occupé » UNE fois (revue 3 row 30), message de borg sans conseil break-lock, sans attente (< 25 s), code 0':(
+                        r6.returncode==0 and s6.get('depot_occupe') is True and f"ra: Bkp/Restore en cours — si le dépôt est occupé : {RB}" in r6.stderr
+                        and r6.stderr.count('rapport tiré de la base')==1 and 'break-lock' not in r6.stderr and f"ra : borg : {LKT}" in r6.stderr
+                        and t_e2<25 and {'a1','a2'}<=set(b6),r6.returncode,round(t_e2,1),r6.stderr[-400:]),
+                     'texte et -j : la date du dernier Index de la base (index-last.json de l\'Index de mise en place) est dite, dans la colonne reste et dans depot_occupe_index (décision 9)':(
+                        re.search(r"⏳ "+re.escape(RB)+r" \(index du \d\d/\d\d \d\d:\d\d\)",r1.stdout) is not None and bool(s2.get('depot_occupe_index'))
+                        and re.search(r"ra : "+re.escape(RB)+r" \(index du \d\d/\d\d \d\d:\d\d\)",r1.stderr) is not None,r1.stdout[-300:],s2),
+                     '-n ALL (texte) : ra marqué une fois, rb par borg sans marque, code 0':(r8.returncode==0 and r8.stdout.count('⏳ '+RB)==1 and 'ERREUR' not in r8.stdout+r8.stderr
+                        and 'rb' in r8.stdout,r8.returncode,r8.stdout[-400:])}
+                _rb_killtree(hold); hold=None
+                t0=time.monotonic()
+                while time.monotonic()-t0<15:
+                    r=_rb_run([w,'with-lock','--lock-wait','1',repos['ra'],'true'],30,env=env)
+                    if r.returncode==0: break
+                    time.sleep(0.5)
+                r5=cli('-c','Report','-n','ra','-j'); (s5,b5)=jj(r5,'ra')
+                res['verrou relâché : rapport ordinaire, sans marque, mêmes archives, code 0']=(r5.returncode==0 and 'depot_occupe' not in s5 and 'dépôt occupé' not in r5.stdout+r5.stderr
+                    and {'a1','a2'}<=set(b5) and bool(s5),r5.returncode,r5.stderr[-300:])
+            finally:
+                if hold is not None: _rb_killtree(hold)
+            bad={k:v for k,v in res.items() if not v[0]}
+            if bad: print(f"  {bad}")
+            return not bad
+        _rbc("Report sur dépôt occupé (vrai borg) : verrou tenu par un borg with-lock inconnu de Report -> archives de la base, « ⏳ dépôt occupé », code ≠ 2 (texte, -j, -l, -n) ; verrou relâché : rapport ordinaire (story 122)",_report_depot_occupe_reel)
         def _rb_signals():
             """1.0.160 (story 23, A32) : selftest imbriqué (processus à part) dont un contrôle a lancé un enfant long dans sa
             propre session ; SIGTERM puis SIGHUP au selftest -> l'enfant est tué (gestionnaire -> KeyboardInterrupt ->
@@ -41263,21 +42130,22 @@ def _sentry_capture(e,nick):
     except Exception: return False
     finally: _clear_exc_frames(e)   # 1.0.182 (story 48, revue 2) : Dedupe garde l'exception -> ses connexions libérables
 
-_SENTRY_ALERT_KINDS=('bkp_error','overdue','storage')   # storage : 1.0.209 (story 87b), stockage presque plein (franchissement)
+_SENTRY_ALERT_KINDS=('bkp_error','overdue','storage','long')   # storage : 1.0.209 (story 87b), stockage presque plein (franchissement) ; long : 1.0.228 (story 122, revue 3 décision 7), Bkp vivant anormalement long (borgHelperWWW 1.39.0)
 
 def _sentry_alert_kinds(cfg):
     """SENTRY_ALERTS du nick (rc, [DEFAULT] hérité) -> ensemble de types d'alerte actifs. Liste séparée par
     des virgules/espaces : bkp_error (sauvegarde en échec), overdue (dernière sauvegarde plus vieille que
-    MAX_AGE_BKP), storage (1.0.209 : stockage presque plein, au franchissement) ; 'all' = les trois ; absent/vide/'none' = aucune
+    MAX_AGE_BKP), storage (1.0.209 : stockage presque plein, au franchissement), long (1.0.228, story 122 : Bkp vivant en cours depuis plus de
+    4 x BKP_STATUS_TIMEOUT, niveau warning — ni un échec ni un retard) ; 'all' = les quatre ; absent/vide/'none' = aucune
     (défaut). Valeur inconnue ignorée."""
     raw=(cfg.get('SENTRY_ALERTS','') if cfg is not None else '') or ''
     toks={t.strip().lower() for t in re.split(r'[,\s]+',raw) if t.strip()}
     if 'all' in toks: return set(_SENTRY_ALERT_KINDS)
     return toks & set(_SENTRY_ALERT_KINDS)
 
-def sentry_alert(kind,nick,message,cfg,extra=None,release=None,flush_timeout=5):
+def sentry_alert(kind,nick,message,cfg,extra=None,release=None,flush_timeout=5,level='error'):
     """Alerte opérationnelle vers Sentry (1.0.132) — pas une erreur logicielle : SEULEMENT si `kind` figure
-    dans SENTRY_ALERTS du nick et qu'un DSN est configuré. Événement de niveau 'error', regroupé par
+    dans SENTRY_ALERTS du nick et qu'un DSN est configuré. Événement de niveau `level` ('error' ; 'warning' pour `long`, 1.0.228), regroupé par
     (type, nick) dans Sentry (empreinte), étiquettes alert/nick, texte filtré par before_send comme le reste.
     Initialise Sentry si le processus ne l'a pas encore fait (borgHelperWWW). True si l'événement est parti.
     Ne lève jamais : une alerte ne doit pas faire échouer la sauvegarde ni le watcher. flush_timeout (1.0.209) : attente de l'envoi
@@ -41293,7 +42161,7 @@ def sentry_alert(kind,nick,message,cfg,extra=None,release=None,flush_timeout=5):
             scope.set_tag('alert',kind); scope.set_tag('nick',nick)
             scope.fingerprint=['borghelper-alert',kind,nick]
             for k,v in (extra or {}).items(): scope.set_extra(k,v)
-            sentry_sdk.capture_message(message,level='error')
+            sentry_sdk.capture_message(message,level=level)
         sentry_sdk.flush(timeout=max(0.1,flush_timeout))
         return True
     except Exception as e:

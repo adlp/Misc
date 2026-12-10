@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.31.0 -->
+<!-- UI_VERSION: 1.31.1 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -321,7 +321,8 @@
       <h2 style="margin-top:0">Notifications de sauvegarde</h2>
       <p class="hint">Notifications de ce navigateur au début des sauvegardes, à leur réussite et à leur
         échec (erreur, sauvegarde bloquée, ou <strong>aucune sauvegarde depuis plus de MAX_AGE_BKP
-        heures</strong> — alerte puis rappel à chaque période supplémentaire), réglables host par host. Réglages propres à ce navigateur
+        heures</strong> — alerte puis rappel à chaque période supplémentaire), et une fois par sauvegarde encore en cours
+        <strong>depuis plus de 4 fois le délai BKP_STATUS_TIMEOUT</strong> (« anormalement long », 24 h par défaut — pas un échec), réglables host par host. Réglages propres à ce navigateur
         (un autre navigateur ou appareil s'abonne séparément).</p>
       <p class="error" id="notifSuspended" hidden>⏸ Envoi des notifications suspendu par l'administrateur
         (<code>BORGHELPERWWW_PUSH_DISABLED</code>) : vos réglages sont conservés, rien n'est envoyé pour l'instant.</p>
@@ -330,7 +331,7 @@
         <div class="field" style="overflow-x:auto">
           <table id="notifHosts" style="width:auto">
             <thead>
-              <tr><th style="text-align:left">Host</th><th>Début</th><th>Succès</th><th title="Sauvegarde en erreur ou bloquée, et retard : aucune sauvegarde depuis plus de MAX_AGE_BKP heures">❌ Échec / retard</th></tr>
+              <tr><th style="text-align:left">Host</th><th>Début</th><th>Succès</th><th title="Sauvegarde en erreur ou bloquée, retard (aucune sauvegarde depuis plus de MAX_AGE_BKP heures) et sauvegarde encore en cours depuis plus de 4 fois BKP_STATUS_TIMEOUT (anormalement longue)">❌ Échec / retard</th></tr>
               <tr><td><em>Tous</em></td>
                 <td style="text-align:center"><input type="checkbox" data-all="start" title="Cocher/décocher la colonne"></td>
                 <td style="text-align:center"><input type="checkbox" data-all="success" title="Cocher/décocher la colonne"></td>

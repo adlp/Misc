@@ -1,4 +1,4 @@
-// SW_VERSION: 1.5.0
+// SW_VERSION: 1.6.0
 // borgHelperWWW — Service Worker des notifications push (spec-push-ui-prefs-json).
 // Servi par borgHelperWWW sur /sw.js (portée : toute l'origine). Ne fait qu'afficher les notifications
 // envoyées par le serveur (watcher bkp_status ou POST /push/test) et, au clic, amener l'onglet
@@ -34,7 +34,7 @@ function bytes(n) {
 }
 
 function describe(d) {
-  // Payload serveur : {nick, event: 'start'|'end'|'test', result: 'success'|'error'|null, timestamp,
+  // Payload serveur : {nick, event: 'start'|'end'|'overdue'|'long'|'storage'|'test', result: 'success'|'error'|null, timestamp,
   //                    changed_during_backup?, read_errors?}  (compteurs : fin de sauvegarde, SW >= 1.1.0)
   const nick = d.nick || '?';
   if (d.event === 'test') return {title: 'borgHelper — test', body: 'Les notifications fonctionnent.'};
@@ -47,6 +47,12 @@ function describe(d) {
                              body: `Aucune sauvegarde — client absent depuis ${age} (seuil : ${max}). Vérifier que le client est joignable.`};
     return {title: `⏰ ${d.reminder ? 'Toujours aucune sauvegarde' : 'Sauvegarde en retard'} — ${nick}`,
             body: `Dernière sauvegarde il y a ${age} (seuil : ${max}). Vérifier la planification des sauvegardes.`};
+  }
+  if (d.event === 'long') {
+    // Bkp VIVANT anormalement long (SW >= 1.6.0, borgHelperWWW >= 1.39.0, story 122) : en cours depuis plus de 4 x BKP_STATUS_TIMEOUT —
+    // une notification par Bkp, ni échec ni fin ; le Bkp tourne encore, vérifier qu'il n'est pas bloqué (borg pendu, montage mort).
+    return {title: `⏳ Bkp anormalement long — ${nick}`,
+            body: `Bkp ${nick} en cours depuis ${hours(d.running_hours)} (anormalement long). Vérifier qu'il n'est pas bloqué.`};
   }
   if (d.event === 'storage') {
     // Stockage presque plein (SW >= 1.4.0, borgHelperWWW >= 1.34.0) : une notification par franchissement du seuil, qui cite les

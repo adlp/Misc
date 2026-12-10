@@ -179,6 +179,8 @@ bh.backup('mon-serveur')
 
 # Backup sans indexation
 bh.backup('mon-serveur', no_index=True)
+# 1.0.228 : un Bkp lancé ainsi (processus de l'appelant, argv qui n'est pas un `borgHelper -c Bkp`) n'est jamais PROUVÉ vivant par /proc/<pid>/cmdline : sa ligne
+# périmée reste jugée au délai (BKP_STATUS_TIMEOUT : « probablement interrompu » ; échec et Sentry côté borgHelperWWW) — voir list_pending_bkp_status plus bas.
 # backup() se termine par sys.exit(code) — SystemExit à attraper. 1.0.163 : SystemExit(2) avant tout borg si
 # BORG_ROOTBKP est illisible ou si aucun de ses chemins n'existe (bkp_status 'error', alerte bkp_error) ; 1.0.213 : de même,
 # Bkp tiré (SSH_REMFO), si SSH_ENV n'est ni sendenv ni commande, ou en commande avec une passphrase à saut de ligne.
@@ -224,6 +226,14 @@ bh.report_offline('mon-serveur', maxp=5)
 # Rapport HTML
 bh.report('mon-serveur', htrep=True)
 ```
+
+Dépôt occupé (1.0.228) : si `borg info` de `report()` échoue sur le verrou du dépôt (tenu par un Bkp d'un autre `CACHE_DIR` ou compte, un
+Prune, un Index extérieur…), le nick est rendu depuis la base (`prep_report_from_db`) au lieu d'une ligne `ERREUR` et du code 2 : colonne
+`reste` suffixée « ⏳ dépôt occupé (Bkp ou autre opération) — rapport tiré de la base (index du JJ/MM HH:MM) » (date du dernier Index de la base,
+`bh.db.last_index_date(nick)` : datetime ou None — la plus récente de `index-last.json` (Index CLI « ok ») et de `indexed_at` de `diff.db`), `-j`/`as_json=True` : `"depot_occupe": true` et, date connue, `"depot_occupe_index"` (ISO local)
+dans la ligne du nick. Les appelants de bas niveau (`bh.borg._boex_last_modified`, `bh.cacheJsonBoexWithLM`) lèvent dans ce cas
+`RepoBusyError` (importable de `borgHelper`), sous-classe de `RuntimeError` au message inchangé — un `except RuntimeError` existant la
+rattrape comme avant.
 
 ### Recherche et historique
 
@@ -473,7 +483,14 @@ bh = BorgHelper()
 db_path = bh.db.get_history_db('mon-serveur')
 
 # Lignes prêtes à être traitées : terminées, ou bloquées depuis plus de timeout_s secondes sans fin
-# (processus tué avant sa fin normale — AD-7). Ne modifie rien (lecture seule).
+# (processus tué avant sa fin normale — AD-7). Ne réclame rien (aucune écriture de base) ; 1.0.228 : lit les marqueurs de Bkp du nick
+# AVANT les lignes et RETIRE au passage ceux dont le processus est mort (bkp_markers, comme Report et Status).
+# 1.0.228 : une ligne sans fin dont le marqueur de Bkp vit encore ET dont le processus est prouvé un `borgHelper … Bkp` (/proc/<pid>/cmdline ;
+# CACHE_DIR et préfixe de ce BorgHelper) n'est pas prête — le processus tourne, il n'est ni « bloqué » ni « interrompu » ; elle l'est dès que
+# le marqueur a disparu, ou si le processus n'est pas prouvé (PID repris, marqueur illisible). Limites : un Bkp lancé par la bibliothèque (`bh.backup()`
+# ci-dessus : l'argv est celui de l'appelant, pas d'un `borgHelper -c Bkp`), un binaire renommé hors du lanceur de borgHelperWWW et un `/proc` masqué
+# (hidepid) pour le processus d'un autre compte ne sont jamais prouvés : le délai d'avant s'applique (échec à `timeout_s`). Ne réclame rien, mais retire
+# les marqueurs morts et les traces « sans suivi » orphelines (bkp_markers).
 pending = bh.db.list_pending_bkp_status('mon-serveur', timeout_s=21600, db_path=db_path)
 for row in pending:
     # 'result' est None pour une ligne réclamée uniquement via le timeout (jamais écrit en base
@@ -528,6 +545,8 @@ code = bh.storage('mon-serveur,autre', as_json=True)
 # avalée (aucune ligne, comme Status) — relire bh.db.bkp_running_state pour distinguer ; rc illisible : exception.
 # bkp_unknown : marqueurs illisibles (rien dit du Bkp vivant ni interrompu). Un PID zombie compte mort.
 etat = bh.bkp_state('mon-serveur')   # {bkp_running, bkp_interrupted, bkp_stale, bkp_unknown}
+# 1.0.228 (story 122, revue 2 R2-2) : bh.bkp_state('mon-serveur', with_run_id=True) ajoute `run_id` à bkp_running (identité stable du run —
+# started_at d'un Bkp en attente de l'Index change quand sa ligne est écrite) ; absent par défaut : forme de Status inchangée.
 
 # 1.0.189 (story 63) : rapprochement des Bkp tués (commande BkpReconcile ; même règle que l'Index, un borg list par nick à
 # candidat). Rend 0 si chaque nick est vérifié, 1 sinon ; as_json=True : imprime [{nick, verified, runs: {run_id: état}}].
