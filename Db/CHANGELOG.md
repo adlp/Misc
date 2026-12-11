@@ -1,5 +1,10 @@
 # Changelog — Db
 
+## dump2dump 1.0.11 — compression selon la sortie, avertissement d'écrasement — 2026-12-11
+
+- Docstring et aide de `--output` corrigées : la compression dépend de l'extension `.gz` de la sortie, pas de l'entrée.
+- Avertissement sur stderr quand le fichier de sortie existe déjà (il est toujours écrasé).
+
 ## dump2dump 1.0.10 — --debug utile, aide sans action — 2026-12-11
 
 - `--debug` affiche sur stderr le sort de chaque table (`all`, `schema`, `none`) ; le paramètre n'était pas utilisé.

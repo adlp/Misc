@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.10"
+VERSION = "1.0.11"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et en fournit les lignes une à une."""
@@ -117,7 +117,7 @@ def filter_tables(sql_lines, included_tables=None, excluded_tables=None, exclude
         yield line
 
 def write_filtered_dump(output_file, sql_data):
-    """Écrit le dump filtré, en `.gz` si l'input était compressé."""
+    """Écrit le dump filtré, compressé si le nom de sortie finit par `.gz`."""
     write_func = gzip.open if output_file.endswith(".gz") else open
     with write_func(output_file, "wt", encoding="utf-8", errors="surrogateescape") as f:
         f.writelines(sql_data)
@@ -131,7 +131,7 @@ if __name__ == "__main__":
     parser.add_argument("--exclude", nargs="+", help="Tables à exclure du nouveau dump")
     parser.add_argument("--exclude-schema", nargs="+", help="Exclure les données mais garder le schéma")
     parser.add_argument("--include-schema", nargs="+", help="Inclure données seulement pour certaines, schéma pour les autres")
-    parser.add_argument("--output", help="Nom du fichier pour le dump filtré")
+    parser.add_argument("--output", help="Fichier du dump filtré, compressé s'il finit par .gz (défaut filtered_dump.sql[.gz] selon l'entrée)")
     parser.add_argument("--debug", action="store_true",help="afficher sur stderr le sort de chaque table (all, schema, none)")
 
     args = parser.parse_args()
@@ -158,6 +158,8 @@ if __name__ == "__main__":
         if os.path.exists(output_file) and os.path.samefile(output_file, args.file):
             print(f"Le fichier de sortie `{output_file}` est le fichier d'entrée : refus.", file=sys.stderr)
             sys.exit(1)
+        if os.path.exists(output_file):
+            print(f"Attention : `{output_file}` existe déjà, il est écrasé.", file=sys.stderr)
         filtered_data = filter_tables(read_sql_dump(args.file), included_tables=args.include, excluded_tables=args.exclude, exclude_schema=args.exclude_schema, include_schema=args.include_schema,debug=debug)
         write_filtered_dump(output_file, filtered_data)
         print(f"Dump filtré enregistré sous `{output_file}`")
