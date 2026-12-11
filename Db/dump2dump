@@ -5,7 +5,7 @@ import re
 import argparse
 import os
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et le lit ligne par ligne."""
@@ -102,7 +102,7 @@ if __name__ == "__main__":
         print(f"TOTAL:{total_size}")
 
     if args.include or args.exclude or args.exclude_schema or args.include_schema:
-        output_file = args.output if args.output else f"filtered_dump.sql{'gz' if args.file.endswith('.gz') else ''}"
+        output_file = args.output if args.output else f"filtered_dump.sql{'.gz' if args.file.endswith('.gz') else ''}"
         filtered_data = filter_tables(sql_content, included_tables=args.include, excluded_tables=args.exclude, exclude_schema=args.exclude_schema, include_schema=args.include_schema,debug=debug)
         write_filtered_dump(output_file, filtered_data)
         print(f"Dump filtré enregistré sous `{output_file}`")
