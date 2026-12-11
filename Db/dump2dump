@@ -6,13 +6,13 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 
 def read_sql_dump(file_path):
-    """Ouvre un dump SQL (compressé ou non) et le lit ligne par ligne."""
+    """Ouvre un dump SQL (compressé ou non) et en fournit les lignes une à une."""
     open_func = gzip.open if file_path.endswith(".gz") else open
     with open_func(file_path, "rt", encoding="utf-8", errors="surrogateescape") as f:
-        return f.readlines()
+        yield from f
 
 def get_table_sizes(sql_lines):
     """Retourne les tailles des tables et la somme totale."""
@@ -102,17 +102,14 @@ def filter_tables(sql_lines, included_tables=None, excluded_tables=None, exclude
             return "schema"
         return "all"
 
-    filtered_sql = []
     for table, line in classify(sql_lines):
         if table is None:
-            filtered_sql.append(line)
+            yield line
             continue
         mode = decide(table)
         if mode == "none" or (mode == "schema" and is_data_line(line)):
             continue
-        filtered_sql.append(line)
-
-    return filtered_sql
+        yield line
 
 def write_filtered_dump(output_file, sql_data):
     """Écrit le dump filtré, en `.gz` si l'input était compressé."""
@@ -143,19 +140,18 @@ if __name__ == "__main__":
     else: 
         debug=False
 
-    sql_content = read_sql_dump(args.file)
-    if debug:
-        print('Readed')
-
     if args.size:
-        sizes, total_size = get_table_sizes(sql_content)
+        sizes, total_size = get_table_sizes(read_sql_dump(args.file))
         for table, size in sizes.items():
             print(f"{table}:{size}")
         print(f"TOTAL:{total_size}")
 
     if args.include or args.exclude or args.exclude_schema or args.include_schema:
         output_file = args.output if args.output else f"filtered_dump.sql{'.gz' if args.file.endswith('.gz') else ''}"
-        filtered_data = filter_tables(sql_content, included_tables=args.include, excluded_tables=args.exclude, exclude_schema=args.exclude_schema, include_schema=args.include_schema,debug=debug)
+        if os.path.exists(output_file) and os.path.samefile(output_file, args.file):
+            print(f"Le fichier de sortie `{output_file}` est le fichier d'entrée : refus.", file=sys.stderr)
+            sys.exit(1)
+        filtered_data = filter_tables(read_sql_dump(args.file), included_tables=args.include, excluded_tables=args.exclude, exclude_schema=args.exclude_schema, include_schema=args.include_schema,debug=debug)
         write_filtered_dump(output_file, filtered_data)
         print(f"Dump filtré enregistré sous `{output_file}`")
 

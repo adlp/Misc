@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## dump2dump 1.0.7 — lecture en flux — 2026-12-11
+
+- Le dump n'est plus chargé en mémoire (`readlines()`) : lecture, filtrage et écriture ligne à ligne ; `--size` relit le fichier.
+- Refus (code 1) si la sortie est le fichier d'entrée (même chemin ou lien) : l'écriture l'aurait tronqué avant sa lecture.
+- Message de debug `Readed` retiré (plus de lecture préalable).
+
 ## dump2dump 1.0.6 — octets non UTF-8 conservés — 2026-12-11
 
 - Lecture et écriture en `errors="surrogateescape"` : un dump contenant du binaire ou du latin1 (BLOB sans `--hex-blob`) faisait planter le script en `UnicodeDecodeError` ; ces octets sont désormais recopiés à l'identique.
