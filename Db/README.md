@@ -17,6 +17,7 @@ dump2dump DUMP [--size] [--include T…] [--exclude T…]
 - `--exclude T…` : ces tables sont retirées du dump.
 - `--exclude-schema T…` : ces tables gardent leur schéma, sans données.
 - `--include-schema T…` : seules ces tables gardent leurs données, les autres n'ont que leur schéma.
+- Chaque option de liste se répète et se cumule : `--include a --include b c` = `--include a b c`.
 - Combinaisons : `--include` puis `--exclude` choisissent les tables gardées ; sur celles-ci, `--include-schema` et `--exclude-schema` retirent les données. Les vues se filtrent par leur nom comme les tables (une vue non listée dans `--include` est exclue).
 - `--debug` : affiche sur stderr le sort de chaque table (`all`, `schema`, `none`).
 - Sans `--size` ni option de filtre : aide affichée, code 2.

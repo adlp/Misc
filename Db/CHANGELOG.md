@@ -1,5 +1,10 @@
 # Changelog — Db
 
+## dump2dump 1.0.12 — options de liste cumulables — 2026-12-11
+
+- `--include`, `--exclude`, `--exclude-schema` et `--include-schema` répétés : seule la dernière occurrence comptait (argparse `nargs="+"` sans `extend`), donc `--include a --include b` ne gardait que `b`. Les occurrences se cumulent désormais (`action="extend"`).
+- README : répétition des options.
+
 ## dump2dump 1.0.11 — compression selon la sortie, avertissement d'écrasement — 2026-12-11
 
 - Docstring et aide de `--output` corrigées : la compression dépend de l'extension `.gz` de la sortie, pas de l'entrée.

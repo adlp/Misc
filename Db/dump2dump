@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.11"
+VERSION = "1.0.12"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et en fournit les lignes une à une."""
@@ -127,10 +127,10 @@ if __name__ == "__main__":
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("file", help="Fichier SQL (.sql ou .sql.gz)")
     parser.add_argument("--size", action="store_true", help="Afficher la taille des tables")
-    parser.add_argument("--include", nargs="+", help="Tables à inclure avec leurs données")
-    parser.add_argument("--exclude", nargs="+", help="Tables à exclure du nouveau dump")
-    parser.add_argument("--exclude-schema", nargs="+", help="Exclure les données mais garder le schéma")
-    parser.add_argument("--include-schema", nargs="+", help="Inclure données seulement pour certaines, schéma pour les autres")
+    parser.add_argument("--include", nargs="+", action="extend", help="Tables à inclure avec leurs données")
+    parser.add_argument("--exclude", nargs="+", action="extend", help="Tables à exclure du nouveau dump")
+    parser.add_argument("--exclude-schema", nargs="+", action="extend", help="Exclure les données mais garder le schéma")
+    parser.add_argument("--include-schema", nargs="+", action="extend", help="Inclure données seulement pour certaines, schéma pour les autres")
     parser.add_argument("--output", help="Fichier du dump filtré, compressé s'il finit par .gz (défaut filtered_dump.sql[.gz] selon l'entrée)")
     parser.add_argument("--debug", action="store_true",help="afficher sur stderr le sort de chaque table (all, schema, none)")
 
