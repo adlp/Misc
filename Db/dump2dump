@@ -4,8 +4,9 @@ import gzip
 import re
 import argparse
 import os
+import sys
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et le lit ligne par ligne."""
@@ -84,7 +85,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if not os.path.exists(args.file):
-        print('Merci de preciser un nom de fichier existant en 1er parametre')
+        print('Merci de preciser un nom de fichier existant en 1er parametre', file=sys.stderr)
+        sys.exit(1)
 
     if args.debug:
         debug=True
