@@ -88,7 +88,7 @@ from borgHelper import (Version as BORGHELPER_VERSION, BorgRunner, BorgHelper, _
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.39.0"
+WWW_VERSION="1.40.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -3547,6 +3547,42 @@ def _nice_prefix():
         if os.access(b_,os.X_OK): return [b_,'-n','10']
     return []
 
+_SANS_SUITE_CACHE={}   # (chemin, mtime_ns, taille) -> True (option à passer) | False (borgHelper trop ancien : rien à passer) ; jamais un refus
+_SANS_SUITE_WARNED=set()   # clés dont la version illisible est déjà dite au journal
+
+def _bh_bin_sans_suite():
+    """1.40.0 (story 125a, revues 2 n et 3) : faut-il passer --sans-suite à un Bkp ? Lu sur le programme LANCÉ (BORGHELPER_BIN) : `Version="…"` dont
+    le début n'est pas n.n.n -> ancien (non) ; sinon >= 1.0.230 -> oui (un suffixe `rc1`/`-dev` est toléré), plus ancien -> non (il ne connaît ni
+    l'option ni AFTER_BKP). Aucune ligne `Version=` : une ligne de journal (une fois par fichier), puis l'option si l'aide du programme la cite
+    (`-H Bkp`), sinon un refus (str, 503 : jamais un Bkp vers un borgHelper qui pourrait enchaîner un Prune en silence). Seuls les booléens sont
+    gardés (par mtime et taille) : un refus, comme un repli en échec passager, est refait à chaque lancement."""
+    try: st=os.stat(BORGHELPER_BIN); key=(str(BORGHELPER_BIN),st.st_mtime_ns,st.st_size)
+    except OSError: key=(str(BORGHELPER_BIN),0,0)
+    if key in _SANS_SUITE_CACHE: return _SANS_SUITE_CACHE[key]
+    found=False; v=None
+    try:
+        with open(BORGHELPER_BIN,encoding='utf-8',errors='replace') as f: head=f.read(65536)
+        m=re.search(r'^Version="([^"]*)"',head,re.M)
+        if m:
+            found=True; n3=re.match(r'(\d+)\.(\d+)\.(\d+)',m.group(1))
+            v=tuple(int(x) for x in n3.groups()) if n3 else (0,0,0)   # pas trois nombres : ancien
+    except OSError: pass
+    if found:
+        _SANS_SUITE_CACHE[key]=v>=(1,0,230)
+        return _SANS_SUITE_CACHE[key]
+    if key not in _SANS_SUITE_WARNED:
+        _SANS_SUITE_WARNED.add(key)
+        print(f"[WARN] borgHelper {BORGHELPER_BIN} : version illisible — option --sans-suite testée par son aide",file=sys.stderr)
+    try:
+        h=subprocess.run([sys.executable,str(BORGHELPER_BIN),'-H','Bkp'],capture_output=True,text=True,timeout=30,stdin=subprocess.DEVNULL)
+    except (OSError,subprocess.SubprocessError):
+        return (f"borgHelper {BORGHELPER_BIN} : version illisible et aide inutilisable — Bkp refusé (une suite AFTER_BKP pourrait s'enchaîner sans "
+                "contrôle de droits)")
+    if '--sans-suite' in h.stdout:
+        _SANS_SUITE_CACHE[key]=True; return True
+    return (f"borgHelper {BORGHELPER_BIN} : version illisible et option --sans-suite non annoncée — Bkp refusé "
+            "(une suite AFTER_BKP pourrait s'enchaîner sans contrôle de droits)")
+
 def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passphrase: Optional[str]=None, cfgfile: Optional[str]=None):
     """argv/env communs à tout lancement de borgHelper en sous-processus — factorisé pour être
     partagé entre `_exec_borghelper` (attend le résultat) et `_launch_bkp_detached` (AD-2, ne
@@ -3563,6 +3599,13 @@ def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passph
     if _NICE_CALL.get(): argv=_nice_prefix()+argv   # 1.37.0 (story 104d) : recalcul des facettes en fond, jamais au détriment d'un Bkp
     if nick: argv+=['-n',nick]
     argv+=list(extra_args)
+    # 1.40.0 (story 125a, décision 13) : un Bkp lancé par WWW n'enchaîne jamais la suite AFTER_BKP du nick (Prune invisible, droits
+    # de l'utilisateur non contrôlés) — en attendant la case « puis Prune » (125c)
+    # seulement si le programme lancé (BORGHELPER_BIN) la connaît (>= 1.0.230) : sinon option inconnue, code 2, tout Bkp refusé ; version illisible : voir _bh_bin_sans_suite
+    if cmd.lower()=='bkp' and '--sans-suite' not in argv:
+        _ss=_bh_bin_sans_suite()
+        if isinstance(_ss,str): raise HTTPException(503,detail=_ss)
+        if _ss: argv.append('--sans-suite')
     env=os.environ.copy()
     if passphrase: env['BORGHELPERC_RUNTIME_PASSPHRASE']=passphrase
     # 1.28.5 (story 23) : jamais la notice de nettoyage dans /report ou /status texte (état de la machine) — elle ne
@@ -7157,6 +7200,7 @@ def push_selftest():
             fake=os.path.join(d,'src','borgHelper')
             os.makedirs(os.path.dirname(fake))
             src_text=("import sys,os,time\n"
+                      "Version=\"1.0.230\"\n"   # 125a : _bh_bin_sans_suite lit la version du programme lancé
                       "if __name__=='__main__':\n"
                       "    mode=sys.argv[sys.argv.index('-c')+1]\n"
                       "    print(sys.argv[0],sys.argv[1:],__name__,__file__,sys.path[0],sys.modules['__main__'].__file__,sys.pycache_prefix,sys.dont_write_bytecode,type(__builtins__).__name__)\n"
@@ -7187,8 +7231,14 @@ def push_selftest():
             res['argv réel du lanceur de WWW (actif, inactif) : _argv_is_borghelper_bkp vrai pour Bkp, faux pour Report -n bkp']=(
                 os.path.basename(a_on[1])==_LAUNCHER_NAME and os.path.basename(a_off[1])=='borgHelper' and _aibb(a_on) is True and _aibb(a_off) is True
                 and _aibb(r_on) is False and _aibb(r_off) is False,a_on,a_off,r_on,r_off)
+            # story 125a (décision 13, WWW 1.40.0) : tout Bkp lancé par WWW porte --sans-suite (une fois), jamais Report ni Index
+            res['story 125a : Bkp lancé par WWW (lanceur actif ou non, -I) porte --sans-suite UNE fois, Report et Index non']=(
+                a_on[-1]=='--sans-suite' and a_off[-1]=='--sans-suite' and a_on.count('--sans-suite')==1 and '--sans-suite' not in r_on
+                and '--sans-suite' not in build('Index')[0]
+                and _build_borghelper_argv_env('bkp','nk',['-I'],cfgfile='/rc')[0][-2:]==['-I','--sans-suite']
+                and _build_borghelper_argv_env('Bkp','nk',['--sans-suite'],cfgfile='/rc')[0].count('--sans-suite')==1,a_on,a_off)
             # revue 4 R4-4 : le nom du lanceur de borgHelper (_BH_LAUNCHER_NAME) est celui de WWW ; binaire renommé (« bh ») SOUS le lanceur : seule la branche du lanceur le prouve
-            with mock.patch(f"{__name__}._launcher_path",lambda: os.path.join('/x',_LAUNCHER_NAME)), mock.patch(f"{__name__}.BORGHELPER_BIN",Path('/opt/bh/bh')):
+            with mock.patch(f"{__name__}._launcher_path",lambda: os.path.join('/x',_LAUNCHER_NAME)), mock.patch(f"{__name__}.BORGHELPER_BIN",Path('/opt/bh/bh')), mock.patch(f"{__name__}._bh_bin_sans_suite",lambda: True):
                 a_bh=_build_borghelper_argv_env('Bkp','nk',[],cfgfile='/rc')[0]; r_bh=_build_borghelper_argv_env('Report','bkp',[],cfgfile='/rc')[0]
             res['lanceur : _BH_LAUNCHER_NAME (borgHelper) == _LAUNCHER_NAME (WWW) ; binaire renommé « bh » sous le lanceur : Bkp prouvé, Report -n bkp non']=(
                 _BH_LAUNCHER_NAME==_LAUNCHER_NAME and os.path.basename(a_bh[2])=='bh' and _aibb(a_bh) is True and _aibb(r_bh) is False,_BH_LAUNCHER_NAME,_LAUNCHER_NAME,a_bh)
@@ -7366,6 +7416,55 @@ def push_selftest():
         bad={k:v for k,v in res.items() if not v[0]}
         if bad: print(f"  {bad}")
         return not bad
+    def _sans_suite_125():
+        """Story 125a (revues 1 f et 2 n) : --sans-suite selon la version de BORGHELPER_BIN, sur des programmes de test."""
+        res={}
+        # revues 1 f, 2 n et 3 : la version est lue sur BORGHELPER_BIN (le programme lancé) ; suffixe toléré ; pas trois nombres = ancien ; illisible : aide, sinon 503
+        import tempfile as _tf
+        vers={}; _SANS_SUITE_WARNED.clear()
+        def has(): return '--sans-suite' in _build_borghelper_argv_env('Bkp','nk',[],cfgfile='/rc')[0]
+        with _tf.TemporaryDirectory() as _d:
+            def mk(name,body):
+                pth=os.path.join(_d,name)
+                with open(pth,'w') as f: f.write(body)
+                return Path(pth)
+            for lab,body in (('1.0.229','Version="1.0.229"\n'),('1.0.230','Version="1.0.230"\n'),('1.0.231rc1','Version="1.0.231rc1"\n'),('1.1.0','Version="1.1.0"\n'),
+                             ('1.0.99','Version="1.0.99"\n'),('1.0.230-dev','Version="1.0.230-dev"\n'),('deux nombres','Version="1.0"\n'),('texte','Version="abc"\n'),
+                             ('vide','Version=""\n')):
+                _SANS_SUITE_CACHE.clear()
+                with mock.patch(f"{__name__}.BORGHELPER_BIN",mk(lab+'.py',body)): vers[lab]=has()   # jamais de 503 pour une version lue, même absurde
+            err=io.StringIO()
+            for lab,body in (('aide-oui','import sys\nprint("--sans-suite" if "-H" in sys.argv else "")\n'),('aide-non','print("rien")\n')):
+                _SANS_SUITE_CACHE.clear()
+                with mock.patch(f"{__name__}.BORGHELPER_BIN",mk(lab+'.py',body)), contextlib.redirect_stderr(err):
+                    for k in (1,2):   # deux lancements : le refus n'est jamais gardé, la ligne de journal n'est dite qu'une fois
+                        try: vers[f'{lab} {k}']=has()
+                        except HTTPException as x: vers[f'{lab} {k}']=('503',x.status_code,'Bkp refusé' in str(x.detail))
+                    vers[lab+' cache']=len(_SANS_SUITE_CACHE)
+            _SANS_SUITE_CACHE.clear()
+            with mock.patch(f"{__name__}.BORGHELPER_BIN",Path(os.path.join(_d,'absent'))), contextlib.redirect_stderr(err):
+                try: has(); vers['absent']='sans refus'
+                except HTTPException as x: vers['absent']=x.status_code
+            vers['lignes WARN (un binaire illisible = une ligne)']=err.getvalue().count('version illisible — option')
+            # invalidation du cache par mtime/taille : le même fichier réécrit est relu sans vider le cache
+            _SANS_SUITE_CACHE.clear(); pth=mk('change.py','Version="1.0.229"\n')
+            with mock.patch(f"{__name__}.BORGHELPER_BIN",pth):
+                vers['avant']=has(); vers['gardé']=has()
+                with open(pth,'w') as f: f.write('Version="1.0.230"\n')
+                os.utime(pth,ns=(1,1))   # mtime différent même à taille égale
+                vers['après']=has()
+                with open(pth,'w') as f: f.write('Version="1.0.229"\n')
+                os.utime(pth,ns=(2,2))
+                vers['retour']=has()
+            _SANS_SUITE_CACHE.clear()
+        res['versions']=(
+            vers=={'1.0.229':False,'1.0.230':True,'1.0.231rc1':True,'1.1.0':True,'1.0.99':False,'1.0.230-dev':True,'deux nombres':False,'texte':False,'vide':False,
+                   'aide-oui 1':True,'aide-oui 2':True,'aide-oui cache':1,'aide-non 1':('503',503,True),'aide-non 2':('503',503,True),'aide-non cache':0,
+                   'absent':503,'lignes WARN (un binaire illisible = une ligne)':3,'avant':False,'gardé':False,'après':True,'retour':False},vers)
+        bad={k:v for k,v in res.items() if v[0] is not True}
+        if bad: print(f"  {bad}")
+        return not bad
+    check("story 125a : --sans-suite selon la version de BORGHELPER_BIN (>= 1.0.230, suffixe toléré), version illisible : aide du programme, sinon refus 503 ; version lue sur le programme lancé",_sans_suite_125)
     check("borgHelper lancé par WWW via le lanceur à bytecode en cache : mêmes argv/__name__/__file__/sys.path[0]/code/sortie que le script, .pyc sous le dossier de cache jamais à côté, dossier inutilisable ou trop ouvert = lancement normal sans chmod, SIGTERM de groupe, cmdline (1.36.0)",_launcher_121)
     def _fingerprint_borghelper_121():
         """1.36.0 (story 121, revue 1) : l'empreinte des caches (scopecache.db, persistante) porte le borgHelper qui calcule les réponses —
@@ -12584,7 +12683,7 @@ def push_selftest():
             bhm.db.store_bkp_status_start('db',RID); bhm.db.store_bkp_status_finish('db',RID,'success')
             ilast={f:BorgHelper(cfgfile=os.path.join(rd,f)).db.read_index_last('db') for f in ('web.rc','mail.rc')}
         fake=_dm_write(os.path.join(dm_root,'faux-borghelper'),
-            "import sys,os,json\na=sys.argv\nC=a[a.index('-C')+1]\n"
+            "import sys,os,json\nVersion=\"1.0.230\"\na=sys.argv\nC=a[a.index('-C')+1]\n"
             "print(json.dumps({os.path.basename(C):{'c':a[a.index('-c')+1],'n':a[a.index('-n')+1] if '-n' in a else None}}))\n")
         H3={'start':True,'success':True,'error':True}
         prefs={'version':2,'subscriptions':{

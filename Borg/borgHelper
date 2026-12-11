@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.229"
+Version="1.0.230"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -3930,13 +3930,51 @@ _CLI_OPTAB={k:v+'P' for k,v in {
 # Options longues de commande : réservées à une seule commande (_cli_options).
 _CLI_LONG_OWNER={'--rebuild':'index','--keys':'borgcleanup','--history':'borgcleanup',
                  '--fidele':'restore','--creux':'restore','--liens-en-dossiers':'restore','--par-nom':'restore','--sans-ecraser':'restore',   # Restore : 1.0.214 (story 114), --sans-ecraser : story 113
-                 '--summary':'report'}   # Report : 1.0.225 (story 104c), résumé seul
+                 '--summary':'report',   # Report : 1.0.225 (story 104c), résumé seul
+                 '--sans-suite':'bkp'}   # Bkp : 1.0.230 (story 125a), pas de suite AFTER_BKP ; --continuer : sans propriétaire (_CHAIN_CONTINUER)
 _RESTORE_LONG=('--fidele','--creux','--liens-en-dossiers','--par-nom','--sans-ecraser')
 # Commandes traitées par _cli_main AVANT _CLI_OPTAB (aucune base, aucun rc) : options lues par leur branche.
 _CLI_EARLY={'codecselftest':'fl','perfbench':'nK'}
 _CLI_COMMON='CcdP'
 # -j limité à un seul nick (contrôlé dans main après l'expansion de ALL)
 _CLI_JSON_ONE_NICK=('idxtop','difftop','repohistory','archivehistory')
+
+# 1.0.230 (story 125a, revue 1 a) : --continuer et --sans-suite ne sont PAS dans _CLI_LONGOPTS : ajoutées à getopt, elles auraient rendu
+# ambiguës des abréviations d'options existantes (`--c` = --creux, `--sa`/`--sans` = --sans-ecraser). Reconnues avant getopt, en nom
+# complet ou en abréviation qui ne touche aucune option existante (`--co`, `--sans-s`) ; `--s` et les autres : inchangés.
+_CHAIN_LONG=('continuer','sans-suite')
+
+def _cli_flag_name(tok):
+    """Nom complet (`--continuer`, `--sans-suite`) d'un argument qui les désigne sans toucher une option longue existante, sinon None."""
+    if not tok.startswith('--') or '=' in tok or len(tok)<3: return None
+    p=tok[2:]
+    if any(o.rstrip('=').startswith(p) for o in _CLI_LONGOPTS): return None
+    for f in _CHAIN_LONG:
+        if f.startswith(p): return '--'+f
+    return None
+
+def _cli_getopt(argv):
+    """getopt.getopt de la CLI (_CLI_SHORTOPTS, _CLI_LONGOPTS) avec --continuer et --sans-suite (_cli_flag_name) ajoutées aux options lues.
+    Même lecture que getopt (et _cli_guess_cmd) : la valeur d'une option courte qui en prend une (« -f --co », « -P --sans-s », « -fx »
+    groupée ou non) n'est jamais lue comme un drapeau ; arrêt au premier argument qui n'est pas une option et à « -- »."""
+    takes={c for i,c in enumerate(_CLI_SHORTOPTS) if c!=':' and _CLI_SHORTOPTS[i+1:i+2]==':'}
+    rest=[]; flags=[]; i=0
+    while i<len(argv):
+        a=argv[i]
+        if a=='--' or not a.startswith('-') or a=='-': rest+=argv[i:]; break
+        i+=1
+        if a.startswith('--'):
+            n=_cli_flag_name(a)
+            if n: flags.append(n)
+            else: rest.append(a)
+            continue
+        rest.append(a)
+        for j in range(1,len(a)):
+            if a[j] in takes:
+                if j==len(a)-1 and i<len(argv): rest.append(argv[i]); i+=1   # valeur dans l'argument suivant
+                break
+    opts,args=getopt.getopt(rest,_CLI_SHORTOPTS,_CLI_LONGOPTS)
+    return opts+[(f,'') for f in flags],args
 
 class _CliArgError(Exception):
     """Erreur d'arguments d'une commande connue : message affiché par _usage_error."""
@@ -3959,11 +3997,14 @@ _HELP={
         (("crée le dépôt BORG_REPO du nick (borg init --encryption repokey)","borgHelper -c Init -n mon-serveur"),
          ("dépôt du nick qui porte le nom de la machine","borgHelper -c Init")),
         long=("Code de sortie : celui de borg init ; Code 2 aussi : erreur d'arguments.","Garder ensuite la clé : borgHelper -c Key")),
-    'bkp':_H('Bkp',0,"Lance une sauvegarde puis l'indexe (sauf -I)","-c Bkp [-n nick|a,b|ALL] [-I]",
-        (_HNALL,('-I',"sauvegarde seule : ni changements ni snapshot indexés, pas d'Index")),
+    'bkp':_H('Bkp',0,"Lance une sauvegarde puis l'indexe (sauf -I)",("-c Bkp [-n nick|a,b|ALL] [-I] [--sans-suite] [--continuer]","-c Bkp,Prune [-n nick|a,b|ALL] [--continuer]"),
+        (_HNALL,('-I',"sauvegarde seule : ni changements ni snapshot indexés, pas d'Index"),
+         ('--sans-suite',"ne lance pas la suite AFTER_BKP du nick (le Bkp seul)"),
+         ('--continuer',"suite ou chaîne : lance toutes les commandes même après un échec (code = le pire)")),
         (("sauvegarde + indexation automatique","borgHelper -c Bkp -n mon-serveur"),
          ("sauvegarde seule, sans indexation","borgHelper -c Bkp -n mon-serveur -I"),
-         ("tous les nicks du fichier de conf, l'un après l'autre","borgHelper -c Bkp -n ALL")),
+         ("tous les nicks du fichier de conf, l'un après l'autre","borgHelper -c Bkp -n ALL"),
+         ("sauvegarde puis élagage, nick par nick (chaîne)","borgHelper -c Bkp,Prune -n ALL")),
         long=("Paramètres du nick dans le fichier de conf ; nécessite EXCLUDE, SER_LOGIN, SER_NAME.",
               "stdout : JSON de borg create enrichi de borgHelper_file_counts {added,modified,removed}",
               "(et borgHelper_files avec -d) ; messages sur stderr.",
@@ -3976,13 +4017,20 @@ _HELP={
               "BKP_PULL = direct : Bkp tiré SANS tunnel -R, le borg du client joint SSH_REPO lui-même (SSH_REPO requis,",
               "SSH_REMFO interdit ; BORG_RSH du rc, ou épinglé si SSH_REPO_HOSTKEY) ; BKP_PULL = tunnel : SSH_REMFO requis.",
               "Bkp tiré, client injoignable (ssh en échec réseau avant borg) : « [ABSENT] », code 1, ni push ni",
-              "Sentry — pas un échec ; ssh du pull : BatchMode, ConnectTimeout=30, ServerAlive 30 s × 6.")),
+              "Sentry — pas un échec ; ssh du pull : BatchMode, ConnectTimeout=30, ServerAlive 30 s × 6.",
+              "Chaîne -c A,B : commandes l'une après l'autre, nick par nick ; la suivante ne part que si la précédente sort",
+              "en 0 (sinon « non lancé », dit ; code = celui de l'échec) ; --continuer : toutes lancées, code = le pire.",
+              "Refusées en chaîne : Login, Mount, Restore, DelBkp, IdxPurge, BorgCleanup, Key, Init, Db*, CodecSelfTest, PerfBench.",
+              "Options : chacune va aux commandes qui l'acceptent ; refus si aucune, ou -b/-f/-N de sens différent ; tranche d'Index refusée.",
+              "AFTER_BKP = Prune (rc, par nick ; liste a,b) : suite d'un Bkp seul sorti en 0, mêmes règles ; ignorée sous chaîne",
+              "explicite et sous --sans-suite ; valeur invalide : Bkp refusé avant lancement, code 2 ; valeur vide : annule.")),
     'prune':_H('Prune',0,"Supprime les vieilles archives selon les règles KEEP_*","-c Prune [-n nick|a,b|ALL]",(_HNALL,),
         (("élague le dépôt du nick (irréversible)","borgHelper -c Prune -n mon-serveur"),
          ("tous les nicks du fichier de conf","borgHelper -c Prune -n ALL")),
         long=("Refusé sans clé KEEP_*, ou sans GLOB_ARCH (sauf dépôt externe) : il porterait sur toutes les archives.",
               "Attend qu'un Index en cours se mette en pause, enchaîne borg compact, vide le cache du nick et",
-              "retire des bases les archives disparues."),danger=True),
+              "retire des bases les archives disparues.",
+              "Chaînable : -c Bkp,Prune (nick par nick) ou AFTER_BKP = Prune au rc ; détail : borgHelper -H Bkp."),danger=True),
     'delbkp':_H('DelBkp',0,"Supprime une archive précise du dépôt","-c DelBkp [-n nick] -b archive",
         (_HN,('-b <archive>',"nom exact de l'archive — obligatoire ; « last » seul refusé")),
         (("supprime cette archive (irréversible) ; noms : borgHelper -c LstBkp",
@@ -4359,6 +4407,7 @@ def _help_global_lines():
           "  -P <passphrase>  complète/supplante BORG_PASSPHRASE du fichier ; préférer la variable",
           "                   BORGHELPERC_RUNTIME_PASSPHRASE (même rôle, invisible dans ps)",
           "  -d               debug (cumulable : -dd)    -v  version    -h  cette aide",
+          "Chaîne : -c Bkp,Prune [--continuer] — commandes l'une après l'autre, nick par nick (détail : -H Bkp)",
           "Sentry : BORGHELPERC_SENTRY_DSN, BORGHELPERC_SENTRY_FILE ou /usr/local/etc/borghelper-sentry",
           "⚡ : supprime des données.  Erreur d'arguments, commande ou nick inconnu : code 2.",
           "Fiche détaillée avec exemples : borgHelper -H <commande>"]
@@ -4555,10 +4604,17 @@ def _help_example_error(cmd,line):
     try: a=shlex.split(line)
     except ValueError as e: return f"shlex : {e}"
     if not a or a[0]!='borgHelper': return "ne commence pas par borgHelper"
-    try: opts,args=getopt.getopt(a[1:],_CLI_SHORTOPTS,_CLI_LONGOPTS)
+    try: opts,args=_cli_getopt(a[1:])
     except getopt.GetoptError as e: return f"getopt : {e}"
     if args: return f"argument(s) non reconnu(s) : {args}"
     cs=[v.lower() for o,v in opts if o=='-c']
+    if cs and ',' in cs[-1] and cmd in cs[-1].replace(' ','').split(','):   # 1.0.230 (story 125a) : exemple de chaîne -c A,B
+        if any(o in ('-h','--help','-H','-v') for o,_v in opts): return "-h/-H/-v : la commande ne serait pas lancée"
+        try:
+            ch=_chain_parse(cs[-1],'-c'); byc,nick=_chain_options(ch,opts,fs=False)
+        except _ChainError as e: return e.msg
+        _me=_chain_multi_error(ch,byc,',' in nick or nick=='ALL' or _chain_implicit_all(ch,byc))
+        return _me[1] if _me else None
     if not cs or cs[-1]!=cmd: return f"-c {cs} au lieu de {cmd}"
     if any(o in ('-h','--help','-H','-v') for o,_v in opts): return "-h/-H/-v : la commande ne serait pas lancée"
     try: options,nick=_cli_options(cmd,opts)
@@ -9075,6 +9131,11 @@ def _proc_argv(pid):
 
 _BH_LAUNCHER_NAME='borgHelper-launch.py'   # revue 3 row 29 : nom du lanceur de bytecode de borgHelperWWW (_LAUNCHER_NAME de borgHelperWWW — à garder identique : contrôle de la matrice)
 
+def _argv_cmd_is_bkp(cmd):
+    """1.0.230 (story 125a) : valeur de `-c` d'un Bkp — « Bkp » sans casse, ou une chaîne `-c A,B` dont un élément l'est (le processus de
+    `-c Bkp,Prune` lance un Bkp : marqueur de run, verrous)."""
+    return 'bkp' in [x.strip().lower() for x in cmd.split(',')]
+
 def _argv_is_borghelper_bkp(a):
     """1.0.228 (story 122, revue 1 row 1 ; revue 2 R2-1 ; revue 3 row 29) : vrai si l'argv `a` (_proc_argv) est celui d'un borgHelper lancé pour un
     Bkp. Le PROGRAMME précède ses arguments : (1) sous le lanceur de bytecode de WWW (« borgHelper-launch.py », parmi les huit premiers
@@ -9089,12 +9150,12 @@ def _argv_is_borghelper_bkp(a):
     for i,x in enumerate(h):
         if os.path.basename(x).lower()==_BH_LAUNCHER_NAME.lower():
             cmd=_cli_guess_cmd(a[i+2:]) if i+1<len(a) else None   # a[i+1] : le programme, quel que soit son nom
-            return cmd is not None and cmd.lower()=='bkp'
+            return cmd is not None and _argv_cmd_is_bkp(cmd)
     for i,x in enumerate(h):
         bn=os.path.basename(x).lower()
         if bn.startswith('borghelper') and 'www' not in bn:
             cmd=_cli_guess_cmd(a[i+1:])
-            if cmd is not None: return cmd.lower()=='bkp'
+            if cmd is not None: return _argv_cmd_is_bkp(cmd)
     return False
 
 def _proc_environ(pid):
@@ -11925,13 +11986,11 @@ class BorgHelper:
 
     def prune(self,nick,dryrun=False,debug=0):
         cfg=self.borg.cfgreaded(nick,debug=debug)
-        if not (cfg.get('GLOB_ARCH') or '').strip() and not is_external(cfg):
-            # 1.0.142 : sans filtre, borg prune élaguerait toutes les archives du dépôt, celles des autres hôtes comprises.
-            # Retour (pas sys.exit) : Prune -n ALL continue avec les nicks suivants.
-            printer(f"{nick}: GLOB_ARCH absent — Prune refusé (il porterait sur toutes les archives du dépôt)")
-            return {'exitcode':3,'stdout':[],'stderr':[],'annonce':True}
-        if not any(k in cfg for k in ('KEEP_DAILY','KEEP_WEEKLY','KEEP_MONTHLY','KEEP_YEARLY','KEEP_HOURLY')):
-            printer(f"{nick}: aucune clé KEEP_* — Prune impossible (règles de rétention requises)")
+        # 1.0.142 : sans filtre, borg prune élaguerait toutes les archives du dépôt, celles des autres hôtes comprises.
+        # Retour (pas sys.exit) : Prune -n ALL continue avec les nicks suivants. 1.0.230 : même prédicat avant le lancement d'une chaîne.
+        _pp=_prune_rc_problem(cfg)
+        if _pp:
+            printer(f"{nick}: {_pp}")
             return {'exitcode':3,'stdout':[],'stderr':[],'annonce':True}
         if self.borg.repoLocalAbsent(nick):   # 1.0.172 (A60) : avant toute base créée ou verrou ; retour (Prune -n ALL continue)
             printer(self._borg_fail_msg(nick,'borg prune')); return {'exitcode':2,'stdout':[],'stderr':[],'annonce':True}
@@ -16964,7 +17023,7 @@ _FOG_WL={'borgHelper':{
     '_pull_hostkeys|open':(1,"clés publiques d'hôte /etc/ssh/ssh_host_*_key.pub (Bkp tiré, 1.0.216)")},
   'borgHelperWWW':{
     '_rc_parse_master|open':(1,'rc'), '_rc_cache_dir|open':(1,'rc'), '_rc_www_section_warn|open':(1,'rc'),
-    '_borghelper_disk_version|open':(1,'source de borgHelper'), '_bkp_markers_state|open':(1,'marques de Bkp (PID)'),
+    '_borghelper_disk_version|open':(1,'source de borgHelper'), '_bh_bin_sans_suite|open':(1,'Version= du programme lancé (story 125a)'), '_bkp_markers_state|open':(1,'marques de Bkp (PID)'),
     '_push_prefs_locked|os.open':(1,'préférences push : .lock'), '_push_prefs_load|open':(1,'préférences push (JSON)'),
     '_rc_files_check|os.open':(1,'liste des rc : .lock'), '_rc_files_check|open':(1,'liste des rc (JSON)'),
     '<module>|.read_text':(2,'UI et service worker'), '<module>|.read_bytes':(1,'Chart.js'), 'favicon|.read_bytes':(1,'icône'),
@@ -17353,7 +17412,7 @@ def codec_selftest(pattern=None,list_only=False):
             bad=[]
             for k,h in _HELP.items():
                 want=set(_CLI_EARLY[k]) if k in _CLI_EARLY else set(_CLI_OPTAB[k])-set('CcdP')
-                wantl={o for o,c in _CLI_LONG_OWNER.items() if c==k}
+                wantl={o for o,c in _CLI_LONG_OWNER.items() if c==k}|({'--continuer'} if k=='bkp' else set())   # 125a : --continuer sans propriétaire, listée dans la fiche de Bkp
                 got=[re.match(r'(--[a-z][a-z-]*|-[A-Za-z])( |$)',f) for f,_d in h['opts']]   # 1.0.214 : --liens-en-dossiers, --par-nom
                 if not all(got): bad.append((k,'forme')); continue
                 got=[m.group(1) for m in got]
@@ -17379,7 +17438,7 @@ def codec_selftest(pattern=None,list_only=False):
             neg=[('stats','borgHelper -c Stats -f x'),('restore','borgHelper -c Restore -n x -w /tmp/r'),
                  ('restore','borgHelper -c Restore -f a'),('delbkp','borgHelper -c DelBkp -b last'),('search','borgHelper -c Search'),
                  ('index','borgHelper -c Index -t 1m -S'),('index','borgHelper -c Index -T tout'),('login','borgHelper -c Login -r x'),
-                 ('report','borgHelper -c Report --rebuild'),('idxtop','borgHelper -c IdxTop -n ALL -j'),('stats','borgHelper -c Stats x'),
+                 ('report','borgHelper -c Report --rebuild'),('idxtop','borgHelper -c IdxTop -n ALL -j'),('idxtop','borgHelper -c IdxTop,DiffTop -j -n ALL'),('stats','borgHelper -c Stats,Prune -n ALL'),('bkp','borgHelper -c Bkp,Bkp'),('stats','borgHelper -c Stats x'),
                  ('stats','borgHelper -c Init'),('perfbench','borgHelper -c PerfBench -n x'),('codecselftest','borgHelper -c CodecSelfTest -j'),
                  ('report','borgHelper -c Report -N x'),('diffbkp','borgHelper -c DiffBkp -b a,b,c'),('codecselftest','borgHelper -c CodecSelfTest -f ['),
                  ('delbkp',"borgHelper -c DelBkp -b ''"),('delbkp',"borgHelper -c DelBkp -b '  '"),('delbkp',"borgHelper -c DelBkp -b 'a\nb'"),('delbkp',"borgHelper -c DelBkp -b 'a\tb'"),('login',"borgHelper -c Login -p x -r ''"),('login',"borgHelper -c Login -p x -r '  '"),('login','borgHelper -c Login -n ALL -p x -r y'),
@@ -27058,7 +27117,7 @@ def codec_selftest(pattern=None,list_only=False):
                     fj=cli(*ALL,'-o','-j'); sj=cli(*ALL,'--summary','-j'); fh=cli(*ALL,'-o','-l'); sh=cli(*ALL,'--summary','-l')
                     one=cli('-c','Report','-n','h1','--summary','-j'); oneo=cli('-c','Report','-n','h1','-o','-j')
                 st=cli('-c','Stats','-n','h1','--summary'); hp=cli('-H','Report')
-                amb=cli(*ALL,'--s'); su=cli(*ALL,'--su'); sa=cli(*ALL,'--sa')   # row 6 : --s refusé (ambigu), --su et --sa résolus
+                amb=cli(*ALL,'--s'); su=cli(*ALL,'--su'); sa=cli(*ALL,'--sa'); cr=cli(*ALL,'--c'); sn=cli(*ALL,'--sans'); co=cli(*ALL,'--co')   # row 6 : --s refusé (ambigu), --su et --sa résolus ; story 125a : --c, --sans résolus comme avant, --co = --continuer
             # processus NEUFS (row 10) : Report -o -j et --summary -j, chacun dans son processus, sans tour de chauffe ni décor simulé (horloge réelle :
             # « depuis », « reste » et la marque *** de « nom » — retard, elle dépend de l'heure — écartés de la comparaison) ; environnement de
             # _s104c_childenv, BORG_EXE = faux borg de l'rc : trace absente affirmée (jamais un vrai borg, même sous mutant)
@@ -27088,8 +27147,10 @@ def codec_selftest(pattern=None,list_only=False):
             res['refusée hors de Report']=(st[0]==2 and '[ERREUR] Stats : --summary réservé à Report' in st[2] and st[1]=='',st[0],st[2][-200:])
             res['processus neufs : code, stderr et summary identiques (Report -o -j, --summary -j)']=(fresh_ok,fo[0],fs[0],fo[2][-150:],fs[2][-150:])
             res['aucun borg lancé : BORG_EXE factice, trace absente (processus neufs et en processus)']=(not os.path.exists(e['trace']),open(e['trace']).read()[-200:] if os.path.exists(e['trace']) else '')
-            res['--s refusé (ambigu), --su = --summary, --sa résolu en --sans-ecraser (réservé à Restore)']=(amb[0]==2 and amb[1]=='' and 'option --s ambiguë' in amb[2]
-                and '--sans-ecraser ou --summary' in amb[2] and su==summ and sa[0]==2 and '--sans-ecraser réservé à Restore' in sa[2],amb[0],amb[2][-200:],sa[2][-120:])
+            res['--s refusé (ambigu), --su = --summary, --sa et --sans résolus en --sans-ecraser, --c en --creux (réservés à Restore), --co = --continuer (sans effet hors chaîne : refusé)']=(amb[0]==2 and amb[1]=='' and 'option --s ambiguë' in amb[2]
+                and '--sans-ecraser' in amb[2] and '--summary' in amb[2] and 'sans-suite' not in amb[2] and su==summ and sa[0]==2
+                and '--sans-ecraser réservé à Restore' in sa[2] and sn[0]==2 and '--sans-ecraser réservé à Restore' in sn[2]
+                and cr[0]==2 and '--creux réservé à Restore' in cr[2] and co[0]==2 and 'option --continuer non acceptée' in co[2],amb[0],amb[2][-200:],sa[2][-120:],sn[2][-100:],cr[2][-100:],co[2][-100:])
             hl=hp[1].splitlines()
             res['aide -H Report']=(hp[0]==0 and any(l.startswith('  --summary  ') and 'résumé seul' in l for l in hl) and any('toujours hors ligne' in l for l in hl)
                 and any(l.endswith('--summary -j') for l in hl) and any('--s seul est ambigu' in l for l in hl) and any('--su suffit (--sa = --sans-ecraser, Restore)' in l for l in hl),hp[0])
@@ -33635,15 +33696,21 @@ print(json.dumps(dict(pw=pw)))
                     bad.append("_clear_exc_frames sans clear_frames sur la chaîne __cause__/__context__")
                 if not calls_in(fns['_sentry_capture'],'_clear_exc_frames'): bad.append("_sentry_capture sans _clear_exc_frames (Dedupe garde l'exception)")
                 # revue 2 : chaque libération doit pouvoir s'exécuter — marque posée dans l'except de chaque boucle, test sur _c (Bkp)
-                cm=fns['_cli_main']
+                # story 125a : le dispatch (boucles Index et Bkp multi-nicks) est _cli_dispatch, extrait de _cli_main sans changement ; _cli_run (chaîne) a les siennes
+                cm=fns['_cli_dispatch']
                 if not any(sets_orph(h) and calls_in(h,'_clear_exc_frames') for h in ast.walk(cm) if isinstance(h,ast.ExceptHandler)):
-                    bad.append("_cli_main : except de l'Index sans _clear_exc_frames + _orph=True")
+                    bad.append("_cli_dispatch : except de l'Index sans _clear_exc_frames + _orph=True")
                 if not any(isinstance(i,ast.If) and isinstance(i.test,ast.Name) and i.test.id=='_c' and calls_in(i,'_release_orphan_connections')
-                           for i in ast.walk(cm)): bad.append("_cli_main : Bkp sans « if _c: _release_orphan_connections() »")
+                           for i in ast.walk(cm)): bad.append("_cli_dispatch : Bkp sans « if _c: _release_orphan_connections() »")
+                cr=fns['_cli_run']
+                if sum(1 for h in ast.walk(cr) if isinstance(h,ast.ExceptHandler) and calls_in(h,'_clear_exc_frames'))<4:
+                    bad.append("_cli_run : moins de quatre except (base, schéma, « % », défaut inattendu) avec _clear_exc_frames")
+                if not any(isinstance(i,ast.If) and isinstance(i.test,ast.Name) and i.test.id=='c' and calls_in(i,'_release_orphan_connections')
+                           for i in ast.walk(cr)): bad.append("_cli_run : sans « if c: _release_orphan_connections() » hors des except")
                 for m in ('__enter__','done'):
                     if m not in pn or not calls_in(pn[m],'_release_orphan_connections'): bad.append(f"_PerNick.{m} sans _release_orphan_connections")
-                if calls_in(fns['_cli_main'],'_release_orphan_connections')<3:
-                    bad.append("_cli_main : moins de trois _release_orphan_connections (Index : tour suivant + fin ; Bkp)")
+                if calls_in(fns['_cli_dispatch'],'_release_orphan_connections')<3:
+                    bad.append("_cli_dispatch : moins de trois _release_orphan_connections (Index : tour suivant + fin ; Bkp)")
                 for m in ('report','report_offline'):
                     if m not in fns or calls_in(fns[m],'_release_orphan_connections')<2 or not any(
                             sets_orph(h) for h in ast.walk(fns[m]) if isinstance(h,ast.ExceptHandler)):
@@ -36665,6 +36732,254 @@ print(json.dumps(dict(pw=pw)))
                              f"BORG_BASE_DIR du chemin {placed}")
             return ok
         _rbc("harnais vrai borg : BORG_* factices de l'utilisateur jamais écrits (sous-processus, wrapper, boex, CLI), dossier borg de l'utilisateur intact",_rb_isolation)
+        # 1.0.230 (story 125a) : chaîne -c A,B, --continuer, AFTER_BKP, --sans-suite — vrai borg (wrapper BORG_EXE qui journalise), CLI enfant
+        c125={}
+        def _c125_ctx():
+            if c125: return c125
+            d=os.path.join(tmp,'c125'); src=os.path.join(d,'src'); os.makedirs(src); bb=os.path.join(d,'bb'); os.makedirs(bb)
+            with open(os.path.join(src,'f'),'w') as f: f.write('x')
+            w=os.path.join(d,'borgw'); log=os.path.join(d,'borg.log')
+            _rb_wrapper(w,bb,f"echo \"$*\" >> {shlex.quote(log)}\n")
+            repo=os.path.join(d,'repo'); r=subprocess.run([shutil.which('borg'),'init','-e','repokey',repo],env=_rb_env(bb,BORG_PASSPHRASE='pw-c125'),
+                                                          capture_output=True,text=True,timeout=120)
+            if r.returncode!=0: raise RuntimeError(f"borg init : {r.stderr[-300:]}")
+            def mkrc(name,default_extra,sections,keep=True):
+                rc=os.path.join(d,name)
+                with open(rc,'w') as f:
+                    f.write(f"[DEFAULT]\nCACHE_DIR={os.path.join(d,name+'-cache')}\nBORG_EXE={w}\nBORG_PASSPHRASE=pw-c125\nSER_NAME=c\nSER_LOGIN=x\n"
+                            f"EXCLUDE=--exclude-caches\nDB_ENCRYPT=false\n{'KEEP_DAILY=7' if keep else ''}\nBORG_ROOTBKP={src}\nBORG_RELOCATED_REPO_ACCESS_IS_OK=yes\n{default_extra}\n")
+                    for nk,(arch,extra,rp) in sections.items():   # arch « !x » : nom x, sans GLOB_ARCH
+                        f.write(f"[{nk}]\nBORG_REPO={rp or repo}\nBORG_ARCHNAME={arch.lstrip('!')}\n"+("" if arch.startswith('!') else f"GLOB_ARCH=*-{arch}-*\n")+f"{extra}\n")
+                os.chmod(rc,0o600); return rc
+            miss=os.path.join(d,'absent')
+            c125['rc']=mkrc('rc',"",{'ca':('a','',None),'cb':('b','',miss),'cc':('c','AFTER_BKP = prune\n',None),
+                                       'cd':('d','AFTER_BKP = Prune,DelBkp\n',None),'ce':('e','After_Bkp = Prune\n',None),
+                                       'cg':('g','AFTER_BKP = Prune\n',miss),'cx':('x','EXTERNAL = true\n',None),
+                                       'ch':('h','AFTER_BKP = Prune,,Index\n',None),'ck':('k','AFTER_BKP = Bkp2\n',None),
+                                       'cm':('m','AFTER_BKP = Search\n',None),'cn':('n','AFTER_BKP = Prune\n  Index\n',None),
+                                       'cq':('q','AFTER_BKP = Prune,prune\n',None),'cr':('r','AFTER_BKP = Prune,Bkp\n',None),
+                                       'cp':('p','BORG_PASSPHRASE = a%b\n',None),'cs':('s','AFTER_BKP = Stats\n',None),
+                                       'ct':('t','AFTER_BKP = Prune%x\n',None)})
+            c125['rc2']=mkrc('rc2',"AFTER_BKP = Prune\n",{'ci':('i','AFTER_BKP =\n',None),'cj':('j','',None),'cb':('b','',miss),'cx':('x','EXTERNAL = true\n',None)})
+            c125['rc3']=mkrc('rc3',"",{'ca':('a','',None),'cx':('x','EXTERNAL = true\n',None)})   # refus seulement : son dossier de cache ne doit jamais naître
+            c125['rc0']=mkrc('rc0',"",{})   # aucun nick
+            c125['rc4']=mkrc('rc4',"AFTER_BKP = Prune\n",{'ca':('a','KEEP_DAILY = 7\n',None),'cz':('z','',None)},keep=False)   # cz sans KEEP_* : Prune impossible
+            c125['rc5']=mkrc('rc5',"",{'ca':('a','',None),'cy':('!y','',None)})   # cy sans GLOB_ARCH : Prune refusé
+            c125['rc6']=mkrc('rc6',"",{'ca':('a','',None),'cu':('u','AFTER_BKP = Prune\nEXTERNAL = %x\n',None),'cw':('w%x','AFTER_BKP = Prune\n',None)})   # « % » hors AFTER_BKP
+            c125.update(d=d,bb=bb,log=log,me=os.path.realpath(__file__))
+            return c125
+        def _c125_run(*a,rc='rc'):
+            c=_c125_ctx()
+            try: os.unlink(c['log'])
+            except OSError: pass
+            r=_rb_run([c['me'],'-C',c[rc],*a],240,env=_rb_cli_env(c['bb']))
+            ops=[]
+            try:
+                with open(c['log']) as f: lines=f.read().splitlines()
+            except OSError: lines=[]
+            for l in lines:
+                m=re.match(r'create .*::\{fqdn\}-(\w)-',l)
+                if m: ops.append('create '+m.group(1)); continue
+                m=re.match(r'prune .*--glob-archives=\*-(\w)-\*',l)
+                if m: ops.append('prune '+m.group(1)); continue
+                if l.startswith('list --format'): ops.append('index')
+            return r.returncode,r.stdout,r.stderr,ops,len(lines)
+        def _c125_chain():
+            bad=[]
+            def t(name,got,want):
+                if got!=want: bad.append((name,got,want))
+            def rej(name,args,frag,code=2,rc='rc'):   # refus avant tout lancement : code, aucun appel borg, cause dite
+                c,o,e,ops,n=_c125_run(*args,rc=rc); t(name,(c,n,frag in e),(code,0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','ca')   # chaîne nominale
+            t('nominal',(c,[x for x in ops if x!='index'],'Chaîne ca : Bkp ok ; Prune ok' in e),(0,['create a','prune a'],True))
+            c,o,e,ops,n=_c125_run('-c','bkp,PRUNE','-n','cb')   # échec au milieu : Prune non lancé, code du Bkp
+            t('échec',(c,'prune b' in ops,'Prune non lancé (Bkp sorti en 2)' in e),(2,False,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','--continuer','-n','cb')   # --continuer : Prune lancé, code = le pire
+            t('continuer',(c,'Prune non lancé' in e,'Prune en échec (code 2)' in e,'Chaîne cb :' in e),(2,False,True,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','cb,ca,cc')   # liste : l'échec de cb n'arrête que sa chaîne
+            t('liste',(c,[x for x in ops if x not in ('index','create b')],'Chaîne ca : Bkp ok ; Prune ok' in e,'Chaîne cc : Bkp ok ; Prune ok' in e),
+              (2,['create a','prune a','create c','prune c'],True,True))   # cb : borg create tenté (dépôt absent), jamais de Prune
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','ALL',rc='rc2')   # ALL : nick par nick, externe écarté (dit), échec de cb seul
+            t('ALL',(c,[x for x in ops if x not in ('index','create b')],'cx: dépôt externe — bkp non permis, chaîne écartée' in e,'Chaîne cb :' in e),
+              (2,['create i','prune i','create j','prune j'],True,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','cp,ca')   # « % » mal formé du rc de cp : ce nick seul, ca chaîné jusqu'au bout, code 2
+            t('rc %',(c,'[ERREUR] cp : rc illisible' in e,[x for x in ops if x!='index'],'Chaîne ca : Bkp ok ; Prune ok' in e),(2,True,['create a','prune a'],True))
+            rej('refusée',('-c','Bkp,DelBkp','-n','ca'),'DelBkp ne se chaîne pas')
+            rej('getopt d\'une chaîne',('-c','Bkp,Foo','--inconnue'),'commande inconnue : Foo')
+            rej('getopt d\'une chaîne connue',('-c','Bkp,Prune','--inconnue','-n','ca'),'inconnue')
+            rej('Prune sans KEEP_*',('-c','Bkp,Prune','-n','cz'),'aucune clé KEEP_*',rc='rc4')
+            rej('Prune sans GLOB_ARCH',('-c','Bkp,Prune','-n','cy'),'GLOB_ARCH absent',rc='rc5')
+            for rcn,bad_nk,frag,good in (('rc4','cz','aucune clé KEEP_*','ca'),('rc5','cy','GLOB_ARCH absent','ca')):   # liste / ALL : la chaîne du nick fautif seule est écartée, code 2
+                for sel in (('-n','ALL'),('-n',f'{good},{bad_nk}')):
+                    c,o,e,ops,n=_c125_run('-c','Bkp,Prune',*sel,rc=rcn)
+                    t(f'Prune précondition {rcn} {sel[1]}',(c,[x for x in ops if x!='index'],f'[ERREUR] {bad_nk}: {frag}' in e and 'chaîne écartée' in e,
+                                                             f'Chaîne {good} : Bkp ok ; Prune ok' in e),(2,['create a','prune a'],True,True))
+            c,o,e,ops,n=_c125_run('-c','Storage,Prune','-n','ALL',rc='rc0')   # aucun nick : Storage comme seul (ALL), sans bilan ni suivante
+            c2,o2,e2,ops2,n2=_c125_run('-c','Storage','-n','ALL',rc='rc0')
+            t('ALL sans nick, Storage',(c,'Chaîne' in e,'Prunning' in o),(c2,False,False))
+            for nk in ('cu','cw'):   # « % » hors AFTER_BKP (EXTERNAL, GLOB_ARCH) : l'ancien chemin le dit, sans [WARN] ni refus d'AFTER_BKP
+                for extra in ((),('--sans-suite',)):
+                    c,o,e,ops,n=_c125_run('-c','Bkp',*extra,'-n',nk,rc='rc6')
+                    t(f'« % » hors AFTER_BKP {nk} {extra}',(c,f'[ERREUR] {nk} : rc illisible' in e,'AFTER_BKP' in e,f'[WARN] {nk}:' in e,'prune' in ' '.join(ops)),(2,True,False,False,False))   # message et code de l'ancien chemin
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','--co','-n','cb')   # abréviation de --continuer
+            t('--co',(c,'Prune en échec (code 2)' in e),(2,True))
+            for bad_c,frag in (('Bkp,Foo','commande inconnue : Foo'),('Bkp,','commande vide'),('CodecSelfTest,Bkp','CodecSelfTest ne se chaîne pas'),
+                               ('Login,Bkp','Login ne se chaîne pas'),('Prune,Key','Key ne se chaîne pas'),('Bkp,Bkp','Bkp en double'),('Bkp,Prune,bkp','Bkp en double')):
+                rej('refus '+bad_c,('-c',bad_c,'-n','ca'),frag)
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-I','-n','ca')   # -I au Bkp seul : ni Index, Prune lancé
+            t('-I',(c,ops),(0,['create a','prune a']))
+            for name,a,frag in (('aucune',('-c','Prune,Stats','-I'),'non acceptée par aucune commande'),
+                                ('-b',('-c','Index,DiffBkp','-b','x'),'ambiguë'),('-b une archive / plage',('-c','LstBkpFls,Search','-b','x','-f','y'),'ambiguë'),
+                                ('-b DiffTop / Index',('-c','DiffTop,FileHist','-b','x','-f','y'),'ambiguë'),
+                                ('-N',('-c','Report,IdxTop','-N','3'),'ambiguë'),('tranche',('-c','Index,Stats','-t','1m'),'tranche'),
+                                ('long',('-c','Bkp,Prune','--rebuild'),'réservé à Index'),('-j',('-c','Bkp,Prune','-j'),'non acceptée par aucune commande'),
+                                ('continuer seul',('-c','Prune','--continuer'),'option --continuer non acceptée'),
+                                ('sans-suite sans Bkp',('-c','Prune,Stats','--sans-suite'),'réservé à Bkp'),
+                                ('Storage multi',('-c','Prune,Storage'),'sortie multi-nicks'),('Stats multi',('-c','Stats,Prune'),'sortie multi-nicks'),
+                                ('Stats implicite',('-c','Stats,Prune'),'sortie multi-nicks'),
+                                ('-b une archive / paire',('-c','LstBkpFls,DiffTop','-b','x'),'ambiguë'),('-b une archive / une ou deux',('-c','LstBkpFls,DiffBkp','-b','a,b'),'ambiguë'),
+                                ('-b paire / une ou deux',('-c','DiffTop,DiffBkp','-b','a,b'),'ambiguë'),('-b plage / archive',('-c','Search,LstBkpFls','-b','x','-f','y'),'ambiguë'),
+                                ('-f motif / chemin',('-c','Search,FileHist','-f','x'),'ambiguë'),('-f chemin / préfixe',('-c','FileHist,TreeHist','-f','x'),'ambiguë'),
+                                ('-f préfixe / filtre',('-c','TreeHist,DuIdx','-f','x'),'ambiguë'),('-f motif / filtre',('-c','Search,DuIdx','-f','x'),'ambiguë'),
+                                ('-j multi',('-c','IdxTop,DiffTop','-j'),'un seul nick'),('arguments en trop',('-c','Bkp,Prune','extra'),'argument(s) non reconnu(s) : extra')):
+                nn=('-n','ALL') if name in ('Storage multi','Stats multi','-j multi') else () if name=='Stats implicite' else ('-n','ca')
+                rej('refus '+name,(*a,*nn),frag)
+            c,o,e,ops,n=_c125_run('-c','Prune,Stats','-n','cx')   # externe nommé : Prune non permis -> 4 avant tout lancement
+            t('externe',(c,n,'cx: dépôt externe' in e),(4,0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','ca,cx')
+            t('externe liste',(c,n,'cx: dépôt externe' in e),(4,0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','-n','ALL',rc='rc0')   # aucun nick : même message et même code que la commande seule
+            c2,o2,e2,ops2,n2=_c125_run('-c','Bkp','-n','ALL',rc='rc0')
+            t('ALL sans nick',(c,c2,'Ce serveur est inconnu' in o+e,'Ce serveur est inconnu' in o2+e2),(3,3,True,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Prune','--continuer','-n','ALL',rc='rc0')   # la 1re commande seule : ni bilan ni commande suivante, même sous --continuer
+            t('ALL sans nick, --continuer',(c,'Chaîne' in e,'Prunning' in o),(3,False,False))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ca')   # commande seule inchangée : ni bilan ni suite
+            t('seule',(c,ops,'Chaîne' in e),(0,['create a','index'],False))
+            c,o,e,ops,n=_c125_run('-c','Prune','-n','ca')
+            t('prune seul',(c,ops,'Prunning ca...' in o,'Chaîne' in e),(0,['prune a'],True,False))
+            # refus : aucun dossier de cache ni base créés (rc3 n'a servi qu'à des refus)
+            for name,a,code in (('externe',('-c','Prune,Stats','-n','cx'),4),('refusée',('-c','Bkp,DelBkp','-n','ca'),2),('liste externe',('-c','Bkp,Prune','-n','ca,cx'),4)):
+                c,o,e,ops,n=_c125_run(*a,rc='rc3'); t('sans cache '+name,(c,n,os.path.exists(os.path.join(c125['d'],'rc3-cache'))),(code,0,False))
+            if bad: print(f"  {{'125a': {bad}}}")
+            return not bad
+        _rbc("chaîne -c A,B (vrai borg) : ordre nick par nick, arrêt au premier échec, --continuer, ALL, refus avant lancement (commande, option, tranche, externe), commande seule inchangée",_c125_chain)
+        def _c125_after():
+            bad=[]
+            def t(name,got,want):
+                if got!=want: bad.append((name,got,want))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','cc')   # AFTER_BKP = prune (casse de la valeur sans effet)
+            t('suite',(c,[x for x in ops if x!='index'],'Chaîne cc : Bkp ok ; Prune ok' in e),(0,['create c','prune c'],True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','--sans-suite','-n','cc')
+            t('sans-suite',(c,[x for x in ops if x!='index'],'Chaîne' in e),(0,['create c'],False))
+            c,o,e,ops,n=_c125_run('-c','Bkp,Stats','-n','cc')   # chaîne explicite : AFTER_BKP ignorée
+            t('chaîne explicite',(c,'prune c' in ops),(0,False))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','cg')   # Bkp en échec : suite non lancée
+            t('Bkp en échec',(c,'prune g' in ops,'Prune non lancé (Bkp sorti en 2)' in e),(2,False,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','--continuer','-n','cg')
+            t('continuer',(c,'Prune en échec (code 2)' in e),(2,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-I','-n','cc')   # -I va au Bkp seul
+            t('-I',(c,ops),(0,['create c','prune c']))
+            for nk,pat in (('cd','DelBkp'),('ce','After_Bkp'),('ch','vide'),('ck','inconnue'),('cm','obligatoire'),('cn','contrôle'),
+                           ('cq','Prune en double'),('cr','Bkp ne peut pas figurer')):   # suite invalide : Bkp refusé avant lancement
+                c,o,e,ops,n=_c125_run('-c','Bkp','-n',nk); t(f'invalide {nk}',(c,n,f'[ERREUR] {nk}:' in e and pat in e),(2,0,True))
+                c,o,e,ops,n=_c125_run('-c','Bkp','--sans-suite','-n',nk)   # sous --sans-suite : ni appliquée ni validée, [WARN], le Bkp part (borgHelperWWW)
+                t(f'sans-suite {nk}',(c,[x for x in ops if x!='index'],f'[WARN] {nk}:' in e,'[ERREUR]' in e),(0,[f'create {nk[1]}'],True,False))   # sous --sans-suite : tout problème est un [WARN] (cm : option obligatoire manquante)
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','cs,ca'); t('suite Stats sur plusieurs nicks',(c,[x for x in ops if x!='index'],'[ERREUR] cs:' in e and 'sortie multi-nicks' in e),(2,['create a'],True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','--sans-suite','-n','cs,ca'); t('suite Stats sous --sans-suite',(c,[x for x in ops if x!='index'],'[WARN] cs:' in e),(0,['create s','create a'],True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','cz',rc='rc4'); t('suite Prune sans KEEP_*',(c,n,'[ERREUR] cz:' in e and 'KEEP_' in e),(2,0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','--sans-suite','-n','cz',rc='rc4'); t('suite Prune sans KEEP_*, --sans-suite',(c,[x for x in ops if x!='index'],'[WARN] cz:' in e and 'KEEP_' in e),(0,['create z'],True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','--sans-s','-n','ct'); t('« % » de AFTER_BKP sous --sans-suite abrégé',(c,'[WARN] ct:' in e and 'rc illisible' in e),(0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ct'); t('« % » sans --sans-suite',(c,n,'[ERREUR] ct' in e),(2,0,True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ca,cd')   # liste : le nick refusé seul, les autres sauvegardés, code 2
+            t('liste refusée',(c,[x for x in ops if x!='index'],'[ERREUR] cd:' in e),(2,['create a'],True))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','cj',rc='rc2')   # [DEFAULT] AFTER_BKP = Prune
+            t('DEFAULT',(c,[x for x in ops if x!='index']),(0,['create j','prune j']))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ci',rc='rc2')   # valeur vide dans la section : annule
+            t('vide annule',(c,[x for x in ops if x!='index'],'Chaîne' in e),(0,['create i'],False))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ca,cc')
+            t('liste',(c,[x for x in ops if x!='index']),(0,['create a','create c','prune c']))
+            c,o,e,ops,n=_c125_run('-c','Bkp','-n','ALL',rc='rc2')   # un nick a une suite : les autres gardent les messages d'avant (externe : « nick écarté »)
+            t('mixte',(c,[x for x in ops if x not in ('index','create b')],'cx: dépôt externe — bkp non permis, nick écarté' in e,'chaîne écartée' in e),
+              (2,['create i','create j','prune j'],True,False))
+            if bad: print(f"  {{'125a': {bad}}}")
+            return not bad
+        _rbc("AFTER_BKP (vrai borg) : suite d'un Bkp seul en 0, --sans-suite, chaîne explicite, échec, [DEFAULT] et vide, valeur invalide = Bkp refusé avant lancement",_c125_after)
+        def _c125_unit():
+            """Rattrapages de _cli_run et de _chain_exec sans borg : dispatch simulé (code 1 du Bkp, deux échecs, _READER_FAILED), et
+            reconnaissance d'un Bkp par l'argv d'un processus (_argv_is_borghelper_bkp)."""
+            bad=[]; g=globals(); real=g['_cli_dispatch']; calls=[]
+            def t(name,got,want):
+                if got!=want: bad.append((name,got,want))
+            codes={}
+            def fake(cmd,options,nick,bh,debug):
+                calls.append((cmd,nick,_READER_FAILED[0]))
+                c=codes.get(cmd,0)
+                if c: sys.exit(c)
+            try:
+                g['_cli_dispatch']=fake
+                err=io.StringIO()
+                def run(cmds,cod,cont=False):
+                    calls.clear(); codes.clear(); codes.update(cod)
+                    with contextlib.redirect_stderr(err): rc=_chain_exec(None,[('n',cmds,{c:{} for c in cmds})],0,cont)
+                    return rc,[c[0] for c in calls]
+                t('Bkp en 1 (client absent) : Prune non lancé',run(['bkp','prune'],{'bkp':1}),(1,['bkp']))
+                t('--continuer, deux échecs : le pire',run(['bkp','prune'],{'bkp':1,'prune':2},True),(2,['bkp','prune']))
+                t('--continuer, deux échecs (ordre inverse) : le pire',run(['bkp','prune'],{'bkp':2,'prune':1},True),(2,['bkp','prune']))
+                t('sans --continuer : code du premier échec',run(['bkp','prune'],{'bkp':1,'prune':2}),(1,['bkp']))
+                _READER_FAILED[0]=1   # lecteur en erreur d'une commande précédente : remis à 0 avant la suivante
+                calls.clear(); codes.clear()
+                with contextlib.redirect_stderr(err): _cli_run('search',{},'n',None,0); _READER_FAILED[0]=1; _cli_run('filehist',{},'n',None,0)
+                t('_READER_FAILED remis à 0 avant chaque commande',[c[2] for c in calls],[0,0])
+            finally: g['_cli_dispatch']=real; _READER_FAILED[0]=0
+            # exceptions d'une commande : seul le nick fautif arrête sa chaîne (n1), n2 est chaîné jusqu'au bout ; verrou de priorité rendu
+            class _Db:
+                released=[]
+                def clear_priority_lock(self,n): _Db.released.append(n)
+            class _Bh: db=_Db()
+            def boom(exc):
+                def fk(cmd,options,nick,bh,debug):
+                    calls.append((cmd,nick,0))
+                    if cmd=='bkp' and nick=='n1': raise exc
+                return fk
+            for label,exc,want in (('Exception',RuntimeError('x'),1),('SchemaVersionError',SchemaVersionError('v'),1),('DbKeyError',DbKeyError('k'),2),
+                                   ('SystemExit texte',SystemExit('texte'),1)):
+                try:
+                    g['_cli_dispatch']=boom(exc); calls.clear(); _Db.released.clear(); err=io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc=_chain_exec(_Bh(),[('n1',['bkp','prune'],{'bkp':{},'prune':{}}),('n2',['bkp','prune'],{'bkp':{},'prune':{}})],0,False)
+                    t(f'{label} : seul n1 arrêté',(rc,[(c[0],c[1]) for c in calls],'Prune non lancé' in err.getvalue(),'Chaîne n2 : Bkp ok ; Prune ok' in err.getvalue()),
+                      (want,[('bkp','n1'),('bkp','n2'),('prune','n2')],True,True))
+                    t(f'{label} : verrou de priorité de n1 rendu (sauf sys.exit)',_Db.released,[] if label=='SystemExit texte' else ['n1'])
+                finally: g['_cli_dispatch']=real
+            # lecture des options : la valeur d'une option courte n'est jamais lue comme --continuer / --sans-suite ; « -- » arrête ; abréviations
+            def go(*a):
+                o,r=_cli_getopt(list(a)); return o,r
+            o,r=go('-f','--co','-c','Search'); t('-f --co',([x for x in o if x[0]=='-f'],[x for x in o if x[0]=='--continuer']),([('-f','--co')],[]))
+            o,r=go('-P','--sans-s','-c','Bkp'); t('-P --sans-s',([x for x in o if x[0]=='-P'],[x for x in o if x[0]=='--sans-suite']),([('-P','--sans-s')],[]))
+            o,r=go('-b','--continuer','-c','Index'); t('-b --continuer',([x for x in o if x[0]=='-b'],[x for x in o if x[0]=='--continuer']),([('-b','--continuer')],[]))
+            o,r=go('-fx','--co','-c','Search'); t('-fx (valeur collée) puis --co',([x for x in o if x[0]=='-f'],[x[0] for x in o if x[0].startswith('--')]),([('-f','x')],['--continuer']))
+            o,r=go('-c','Bkp','--','--co'); t('-- puis --co',([x[0] for x in o if x[0].startswith('--')],r),([],['--co']))
+            o,r=go('--co','--sans-s','-c','Bkp'); t('abréviations seules',sorted(x[0] for x in o if x[0].startswith('--')),['--continuer','--sans-suite'])
+            for ab,full in (('--c','--creux'),('--sa','--sans-ecraser'),('--sans','--sans-ecraser')):
+                o,r=go(ab,'-c','Restore'); t(f'{ab} = {full}',[x[0] for x in o if x[0].startswith('--')],[full])
+            # quiet (Bkp seul d'un nick sans suite, parmi des nicks dont l'un a une suite) : le texte d'un sys.exit n'est pas affiché (boucle 1.0.167) ; sinon il l'est
+            try:
+                g['_cli_dispatch']=boom(SystemExit('texte')); err=io.StringIO(); calls.clear()
+                with contextlib.redirect_stderr(err):
+                    rcq=_chain_exec(_Bh(),[('n1',['bkp'],{'bkp':{}}),('n2',['bkp','prune'],{'bkp':{}, 'prune':{}})],0,False)
+                    rcq2=_cli_run('bkp',{},'n1',_Bh(),0)
+                    rcq3=_cli_run('bkp',{},'n1',_Bh(),0,quiet=True)
+                t('quiet : texte de sys.exit',(rcq,rcq2,rcq3,err.getvalue().count('texte')),(1,1,1,1))   # une seule ligne : _cli_run non quiet
+            finally: g['_cli_dispatch']=real
+            L=_BH_LAUNCHER_NAME
+            for argv,want in ((['/usr/bin/python3','/opt/borgHelper','-C','/rc','-c','Bkp,Prune','-n','a'],True),
+                              (['/opt/borgHelper','-c','Prune,Bkp','-n','a'],True),(['/opt/borgHelper','-c','Bkp, Prune','-n','a'],True),
+                              (['/opt/borgHelper','-c','Index,Stats','-n','bkp'],False),(['/opt/borgHelper','-c','Bkp'],True),(['/opt/borgHelper','-c','BkpReconcile'],False),
+                              (['/usr/bin/python3','/x/'+L,'/opt/bh','-C','/rc','-c','Bkp,Prune'],True),(['/usr/bin/python3','/x/'+L,'/opt/bh','-c','Index,Stats'],False)):
+                t(f'argv {argv[-4:]}',_argv_is_borghelper_bkp(argv),want)
+            if bad: print(f"  {{'125a': {bad}}}")
+            return not bad
+        check("chaîne : _cli_run/_chain_exec (Bkp en code 1, deux échecs -> le pire, _READER_FAILED remis à 0) ; _argv_is_borghelper_bkp d'une chaîne (story 125a)",_c125_unit)
         # 1.0.204 (story 83, D132) : CLI enfant de CodecSelfTest chargé depuis CE fichier (SourceFileLoader), qui dit les fichiers du
         # dossier du run (S83FICHIERS, relevés juste avant son retrait) ; mode decor : le décor _pre « enc_header : première écriture »
         # rend False (base écrite quand même : aucun effet sur la suite)
@@ -43049,14 +43364,20 @@ def _cli_main():
     # -> 0 (stdout) ; -H inconnu, erreur d'arguments, -c absent ou inconnu -> 2 (stderr). Avant : usage() sortait toujours en
     # 1 (sys.exit(1) en fin de fonction), getopt invalide et argument parasite compris. -c inconnu : dit d'abord.
     try:
-        opts,args=getopt.getopt(sys.argv[1:],_CLI_SHORTOPTS,_CLI_LONGOPTS)
+        opts,args=_cli_getopt(sys.argv[1:])
     except getopt.GetoptError as err:
         _g=_cli_guess_cmd(sys.argv[1:])
+        if _g is not None and ',' in _g:   # 1.0.230 (story 125a) : chaîne -c A,B — un nom inconnu d'abord, sinon l'erreur sans fiche
+            if _chain_unknown(_g) is not None: _unknown_command(_chain_unknown(_g))
+            printer(f"[ERREUR] {_getopt_msg(err)}"); _help_global(2)
         if _g is not None and _g.lower() not in _HELP: _unknown_command(_g)
         if _g is not None: _usage_error(_g.lower(),_getopt_msg(err))
         printer(f"[ERREUR] {_getopt_msg(err)}"); _help_global(2)
     if args:
         _g=[a for o,a in opts if o=='-c']
+        if _g and ',' in _g[-1]:   # 1.0.230 : chaîne -c A,B
+            if _chain_unknown(_g[-1]) is not None: _unknown_command(_chain_unknown(_g[-1]))
+            printer(f"[ERREUR] argument(s) non reconnu(s) : {' '.join(args)}"); _help_global(2)
         if _g and _g[-1].lower() not in _HELP: _unknown_command(_g[-1])
         _msg=f"argument(s) non reconnu(s) : {' '.join(args)}"
         if _g:
@@ -43104,11 +43425,22 @@ def _cli_main():
     # toute écriture (Login réécrivait la section du nick avant de vérifier -p/-r) : commande, options (_cli_options), options
     # obligatoires, combinaisons et valeurs (_cli_required), -j d'un seul nick (ALL : nicks lus dans le rc, lecture seule).
     if cmd is None: _help_global(2)
-    if cmd not in _CLI_OPTAB: _unknown_command(cmd_name)
-    try: options,nick=_cli_options(cmd,opts)
-    except _CliArgError as e: _usage_error(cmd,str(e))
-    _e=_cli_required(cmd,options)
-    if _e: _usage_error(cmd,_e)
+    # 1.0.230 (story 125a) : `-c A,B` = chaîne ; --continuer : chaîne, ou Bkp seul (suite AFTER_BKP) — retiré avant _cli_options
+    chain=None; optsby=None; _opts1=opts
+    if ',' in cmd:
+        try:
+            chain=_chain_parse(cmd_name,f"-c {_chain_shown(cmd_name)}")
+            optsby,nick=_chain_options(chain,opts)
+        except _ChainError as e: _chain_fail(e)
+        options=optsby[chain[0]]
+    else:
+        if cmd not in _CLI_OPTAB: _unknown_command(cmd_name)
+        if cmd=='bkp': _opts1=[(o,a) for o,a in opts if o!=_CHAIN_CONTINUER]
+        try: options,nick=_cli_options(cmd,_opts1)
+        except _CliArgError as e: _usage_error(cmd,str(e))
+        _e=_cli_required(cmd,options)
+        if _e: _usage_error(cmd,_e)
+    _cmds=chain or [cmd]; _obc=optsby if chain else {cmd:options}
     # 1.0.212 (story 96, décisions Q96-1/Q96-2) : rc illisible (syntaxe, section/clé en double, encodage, droits) dit une fois, avant
     # toute lecture du rc (ALL de -j compris) : une ligne [ERREUR] avec le rc, le numéro de ligne et la nature — jamais le contenu de
     # la ligne —, code 2 (la commande n'a rien fait). Avant : trace Python dont la dernière ligne recopiait la ligne brute
@@ -43117,18 +43449,52 @@ def _cli_main():
     _CLI_RC[0]=cfgfile_arg or '~/.borghelperrc'; _CLI_RC_PATH[0]=cfgfile_arg or os.path.expanduser("~/.borghelperrc")
     _rce=_rc_check(cfgfile_arg or os.path.expanduser("~/.borghelperrc"))
     if _rce: _rc_unreadable_exit(_rce[1])
-    if cmd in _CLI_JSON_ONE_NICK and '-j' in options:
+    if any((len(_cmds)>1 and _c in _CHAIN_ALL_NICKS_CMDS) or (_c in _CLI_JSON_ONE_NICK and '-j' in _obc[_c]) for _c in _cmds):
         _nl=nick if nick!='ALL' else (BorgRunner(cfgfile=cfgfile_arg).cfgreadnicks(debug) or '')
-        if len(_nl.split(','))>1:
-            _usage_error(cmd,"-j : un seul nick à la fois (pas de liste a,b, ni ALL avec plusieurs nicks configurés)")
+        _me=_chain_multi_error(_cmds,_obc,len(_nl.split(','))>1 or (chain is not None and _chain_implicit_all(_cmds,_obc)))
+        if _me: _usage_error(*_me)
     # 1.0.227 (story 97, Q97-1/Q97-2/Q97-3) : nick de -n (ou nom de la machine) inconnu du rc -> UNE ligne par nick inconnu, code 2, rien fait
-    _unk=_unknown_nick_lines(cmd,options,nick,cfgfile_arg)
+    _unk=[]
+    for _c in _cmds:
+        for _l in _unknown_nick_lines(_c,_obc[_c],nick,cfgfile_arg):
+            if _l not in _unk: _unk.append(_l)
     if _unk:
         for _l in _unk: printer(_l)
         sys.exit(2)
+    # 1.0.230 : suite AFTER_BKP d'un Bkp seul — lue et validée AVANT tout lancement ; sous --sans-suite : ni appliquée ni validée ([WARN] si invalide)
+    _suites={}; _refused=[]
+    if chain is None and cmd=='bkp': _suites,_refused=_after_bkp_preflight(cfgfile_arg,nick,_opts1,debug,sans='--sans-suite' in options)
+
+    # 1.0.230 (story 125a, revue 1 g) : chaîne explicite — nicks et autorité PAR commande jugés AVANT BorgHelper() (aucun dossier de cache
+    # ni base créés sur un refus), puis nick par nick, commandes dans l'ordre
+    _cont=_CHAIN_CONTINUER in [o for o,_a in opts]
+    _plan=None; _empty=False; _chain_bad=0
+    if chain is not None:
+        _run=BorgRunner(cfgfile=cfgfile_arg)
+        _nl=[x for x in ((_run.cfgreadnicks(debug) or '') if nick=='ALL' else nick).split(',') if x]
+        _empty=nick=='ALL' and not _nl   # aucun nick au rc : la 1re commande seule le dit, comme seule (« Ce serveur est inconnu », code 3)
+        if not _empty:
+            _plan=_chain_gate(_run,[(n,chain,optsby) for n in _nl],nick=='ALL')
+            if not _plan: sys.exit(0)
+            # préconditions du rc de Prune (KEEP_*, GLOB_ARCH), avant tout lancement
+            # nick nommé seul : refus avant tout lancement ; -n ALL / liste : la chaîne du nick fautif est écartée (dit), les autres tournent, code >= 2
+            _keep=[]
+            for n,_cs,_b in _plan:
+                _pp=None
+                if 'prune' in _cs:
+                    try: _cf=_run.cfgread(n); _pp=_prune_rc_problem(_cf) if _cf is not None else None
+                    except configparser.InterpolationError: _pp=None   # « % » mal formé : dit par la commande, nick seul
+                if _pp:
+                    printer(f"[ERREUR] {n}: {_pp} — "+("chaîne écartée" if nick=='ALL' or ',' in nick else "rien lancé")); _chain_bad=2
+                else: _keep.append((n,_cs,_b))
+            if _chain_bad and not (nick=='ALL' or ',' in nick): sys.exit(2)
+            _plan=_keep
+            if not _plan: sys.exit(2)
 
     bh=BorgHelper(cfgfile=cfgfile_arg,passphrase=passphrase_arg)
 
+    if _empty: _cli_dispatch(chain[0],optsby[chain[0]],'ALL' if chain[0]=='storage' else '',bh,debug); sys.exit(0)   # la 1re commande seule : son message et son code, ni bilan ni suivante
+    if _plan is not None: sys.exit(max(_chain_exec(bh,_plan,debug,_cont),_chain_bad))
     if cmd=='login' and '-n' not in options:
         nick=options.get('-s',socket.gethostname())   # cible réelle de Login, contrôlée ci-dessous (1.0.142)
     _all_nicks=(nick=="ALL")
@@ -43149,6 +43515,22 @@ def _cli_main():
         if not _kept: sys.exit(0)
         nick=','.join(_kept)
 
+    # Bkp seul dont un nick a une suite AFTER_BKP (ou dont un nick est refusé par sa validation) : par nick, Bkp puis sa suite — les nicks
+    # sans suite gardent la porte d'autorité et les messages d'avant (celle ci-dessus), la suite n'est jamais appliquée sous --sans-suite
+    if cmd=='bkp' and (_refused or _suites):
+        _nl=[x for x in (nick or '').split(',') if x and x not in _refused]
+        _bad=2 if _refused else 0
+        if not _nl: sys.exit(_bad)
+        _plan=[(n,['bkp']+_suites[n][0],_suites[n][1]) if n in _suites else (n,['bkp'],{'bkp':options}) for n in _nl]
+        sys.exit(max(_chain_exec(bh,_plan,debug,_cont),_bad))
+
+    _cli_dispatch(cmd,options,nick,bh,debug)
+
+
+def _cli_dispatch(cmd,options,nick,bh,debug):
+    """1.0.230 (story 125a) : exécution d'UNE commande de _CLI_OPTAB sur `nick` (liste a,b comprise) — corps du dispatch de
+    _cli_main, extrait sans changement. Sorties par retour (code 0) ou sys.exit(code), exceptions non rattrapées ici ; la chaîne
+    (_cli_run) les rattrape."""
     if debug!=0:
         printer(f'La commande fume {cmd}')
 
@@ -43393,6 +43775,231 @@ def _cli_main():
     # plusieurs, chemin illisible) -> code 1 ; ses données (autres nicks, lignes partielles) restent affichées. Avant : code 0.
     if cmd in _READER_CODE_CMDS and _READER_FAILED[0]: sys.exit(1)
 
+
+# ── Chaîne de commandes (1.0.230, story 125a) ───────────────────────────────────────────────────────────────────────────
+# `-c A,B` : commandes lancées l'une après l'autre, nick par nick (Bkp a, Prune a, Bkp b, Prune b…) ; la suivante ne part que si
+# la précédente sort en 0, sauf --continuer (code = le pire). Tout est validé AVANT le premier lancement (commandes, options,
+# autorité, nicks) ; aucun verrou n'est tenu d'une commande à l'autre (chacune prend et rend les siens). `AFTER_BKP = Prune` (rc,
+# par nick) : suite d'un Bkp seul sorti en 0 — mêmes règles ; ignorée sous chaîne explicite et sous --sans-suite.
+# Refusées dans une chaîne (décision 10 de l'utilisateur) : interactives (Login, Mount, Restore), destructrices (DelBkp, IdxPurge,
+# BorgCleanup, Key, Init), bases (DbEncrypt/DbDecrypt/DbRekey) et outils de test (CodecSelfTest, PerfBench).
+_CHAIN_REFUSED=('borgcleanup','codecselftest','perfbench','restore','login','mount','dbencrypt','dbdecrypt','dbrekey','delbkp',
+                'idxpurge','key','init')
+# Lettres à deux sens dans une chaîne VALIDÉE (décision 11, revue 2 i) : pour chaque lettre, des groupes de commandes de même sens ; les
+# commandes qui l'acceptent sans être dans un groupe forment un dernier sens. Ambiguë si la chaîne en mêle deux. -b : une archive
+# (LstBkpFls), une paire (DiffTop), une ou deux (DiffBkp), début de plage ou de période (Index, Search, FileHist, TreeHist, DuIdx) ;
+# -f : motif (Search), chemin exact (FileHist), préfixe (TreeHist, TreeFind), filtre de résumé (DuIdx) ; -N : Report / IdxTop, DiffTop.
+_CHAIN_AMBIG={'b':({'lstbkpfls'},{'difftop'},{'diffbkp'}),'f':({'search'},{'filehist'},{'treehist','treefind'},{'duidx'}),'N':({'report'},)}
+_CHAIN_CONTINUER='--continuer'
+_CHAIN_LOWPRIO=('-t','-T','-b','-B','--rebuild')   # tranche d'Index : _lower_priority() touche tout le processus, irréversible
+
+class _ChainError(Exception):
+    """Chaîne ou suite invalide : msg ; cmd = commande dont la fiche accompagne l'erreur ; unknown = nom de commande inconnu."""
+    def __init__(self,msg,cmd=None,unknown=None):
+        Exception.__init__(self,msg); self.msg=msg; self.cmd=cmd; self.unknown=unknown
+
+def _chain_fail(e):
+    """Sortie de _cli_main sur une chaîne invalide : code 2, rien lancé."""
+    if e.unknown is not None: _unknown_command(e.unknown)
+    if e.cmd: _usage_error(e.cmd,e.msg)
+    printer(f"[ERREUR] {e.msg} — rien lancé"); sys.exit(2)
+
+def _chain_shown(v):
+    """Texte cité dans un message : une seule ligne, 40 caractères."""
+    return re.sub(r'[\x00-\x1f\x7f]',' ',v)[:40]
+
+def _chain_unknown(value):
+    """Premier nom inconnu d'une liste `-c a,b` (None : tous connus, ou élément vide — dit plus loin)."""
+    for x in value.split(','):
+        x=x.strip()
+        if x and x.lower() not in _HELP: return x
+    return None
+
+def _chain_parse(value,what):
+    """`a,b` -> commandes en minuscules, dans l'ordre. Élément vide, commande inconnue ou refusée en chaîne : _ChainError (`what` :
+    début du message — « -c Bkp,DelBkp » ou « AFTER_BKP »)."""
+    cmds=[]
+    for x in value.split(','):
+        x=x.strip()
+        if not x: raise _ChainError(f"{what} : commande vide dans la liste")
+        k=x.lower()
+        if k not in _HELP: raise _ChainError(f"{what} : commande inconnue « {_chain_shown(x)} »",unknown=x)
+        if k in cmds: raise _ChainError(f"{what} : {_HELP[k]['name']} en double dans la liste (une commande une seule fois)")
+        if k in _CHAIN_REFUSED:
+            raise _ChainError(f"{what} : {_HELP[k]['name']} ne se chaîne pas (interactive, destructrice ou propre aux bases)")
+        cmds.append(k)
+    return cmds
+
+def _chain_options(cmds,opts,fs=True):
+    """Options d'une chaîne validée (décisions 5 et 11) : chaque option va aux commandes qui l'acceptent (même sens) ; refus si AUCUNE
+    ne l'accepte, ou si la lettre a deux sens dans la chaîne (_CHAIN_AMBIG). Puis _cli_options et _cli_required de CHAQUE commande,
+    avec ses seules options. Tranche d'Index refusée (priorité basse du processus entier). -> ({cmd: options}, nick) ou _ChainError."""
+    names=lambda cs: ', '.join(_HELP[c]['name'] for c in cs)
+    per={c:[] for c in cmds}
+    for opt,arg in opts:
+        if opt==_CHAIN_CONTINUER: continue
+        if opt in _CLI_LONG_OWNER:
+            o=_CLI_LONG_OWNER[opt]
+            if o not in per: raise _ChainError(f"{opt} réservé à {_HELP[o]['name']}, absente de la chaîne")
+            acc=[o]
+        else:
+            acc=[c for c in per if opt[1] in _CLI_OPTAB[c]]
+            if not acc: raise _ChainError(f"option {opt} non acceptée par aucune commande de la chaîne ({names(per)})")
+            groups=_CHAIN_AMBIG.get(opt[1],())
+            sens={}
+            for c in acc: sens.setdefault(next((k for k,g in enumerate(groups) if c in g),-1),[]).append(c)
+            if len(sens)>1:
+                raise _ChainError(f"option {opt} ambiguë dans la chaîne : sens différent pour "+' et '.join(names(v) for v in sens.values())+
+                                  " — lancer ces commandes séparément")
+        for c in acc: per[c].append((opt,arg))
+    byc={}; nick=socket.gethostname()
+    for c,o in per.items():
+        try: byc[c],nick=_cli_options(c,o)
+        except _CliArgError as e: raise _ChainError(str(e),cmd=c) from None
+        e=_cli_required(c,byc[c],fs)
+        if e: raise _ChainError(e,cmd=c)
+    if len(cmds)>1 and 'index' in byc and any(o in byc['index'] for o in _CHAIN_LOWPRIO):
+        raise _ChainError("-t/-T/-b/-B/--rebuild (tranche, priorité basse du processus entier) refusés dans une chaîne de "
+                          "plusieurs commandes — lancer l'Index seul",cmd='index')
+    return byc,nick
+
+def _prune_rc_problem(cfg):
+    """Préconditions du rc de Prune (celles de BorgHelper.prune, code 3) -> texte du refus ou None : GLOB_ARCH (sauf dépôt externe), une clé KEEP_*."""
+    if not (cfg.get('GLOB_ARCH') or '').strip() and not is_external(cfg):
+        return "GLOB_ARCH absent — Prune refusé (il porterait sur toutes les archives du dépôt)"
+    if not any(k in cfg for k in ('KEEP_DAILY','KEEP_WEEKLY','KEEP_MONTHLY','KEEP_YEARLY','KEEP_HOURLY')):
+        return "aucune clé KEEP_* — Prune impossible (règles de rétention requises)"
+    return None
+
+def _chain_implicit_all(cmds,byc):
+    """Chaîne de plusieurs commandes dont Stats ou Storage sans -n : ces commandes visent alors TOUS les nicks (nick implicite)."""
+    return len(cmds)>1 and any(c in _CHAIN_ALL_NICKS_CMDS and '-n' not in byc[c] for c in cmds)
+
+# Commandes à sortie multi-nicks propre (Storage : un seul relevé, Stats : tous les nicks) : refusées dans une chaîne à plusieurs nicks
+_CHAIN_ALL_NICKS_CMDS=('storage','stats')
+
+def _chain_multi_error(cmds,byc,multi):
+    """(commande, message) si la chaîne `cmds` (options `byc`) ne peut pas viser plusieurs nicks (`multi` : -n ALL à plusieurs nicks ou liste), sinon None :
+    Storage et Stats (sortie multi-nicks, découpée par nick dans une chaîne), -j d'IdxTop/DiffTop/RepoHistory/ArchiveHistory (un seul nick)."""
+    if not multi: return None
+    for c in cmds:
+        if len(cmds)>1 and c in _CHAIN_ALL_NICKS_CMDS:
+            return c,f"{_HELP[c]['name']} : sortie multi-nicks, refusée dans une chaîne à plusieurs nicks (-n ALL ou liste) — la lancer seule"
+        if c in _CLI_JSON_ONE_NICK and '-j' in byc[c]:
+            return c,"-j : un seul nick à la fois (pas de liste a,b, ni ALL avec plusieurs nicks configurés)"
+    return None
+
+def _after_bkp(cfg):
+    """1.0.230 (story 125a) : clé AFTER_BKP du nick -> (commandes en minuscules, refus). Liste séparée par des virgules, mêmes
+    règles que `-c` ; absente ou vide dans la section : aucune (le vide annule celle de [DEFAULT]). Refus (texte sur une ligne, sans
+    secret) : commande inconnue ou refusée en chaîne, élément vide, caractère de contrôle, clé de même nom d'une autre casse (les
+    clés du rc sont sensibles à la casse : sinon ignorée en silence). « % » mal formé : _RcValueError."""
+    bad=sorted(k for k in cfg.keys() if k!='AFTER_BKP' and k.upper()=='AFTER_BKP')
+    if bad: return [],f"clé « {_chain_shown(bad[0])} » : s'écrit AFTER_BKP (majuscules — sinon ignorée)"
+    try: v=(cfg.get('AFTER_BKP') or '').strip()
+    except configparser.InterpolationError as e: raise _RcValueError(e) from None
+    if not v: return [],None
+    if _has_control_char(v): return [],"AFTER_BKP : caractère de contrôle dans la valeur (commandes séparées par des virgules, sur une ligne)"
+    try: lst=_chain_parse(v,'AFTER_BKP')
+    except _ChainError as e: return [],e.msg
+    if 'bkp' in lst: return [],"AFTER_BKP : Bkp ne peut pas figurer dans AFTER_BKP (une deuxième sauvegarde enchaînée à chaque Bkp)"
+    return lst,None
+
+def _after_bkp_preflight(cfgfile,nick,opts,debug,sans=False):
+    """Avant tout lancement d'un Bkp seul : AFTER_BKP de chaque nick visé (rc lu, rien écrit), validée comme une chaîne avec les options
+    données (commandes, options, multi-nicks, préconditions du rc de Prune) -> ({nick: (suite, options par commande)}, [nicks refusés]).
+    Nick refusé : `[ERREUR] <nick>: … — Bkp refusé, rien lancé` (comme BKP_PULL), les autres nicks continuent ; le code final est au moins 2.
+    Nick externe : sauté (jamais de Bkp). `sans` (--sans-suite, donc tout Bkp de borgHelperWWW) : la suite n'est ni appliquée ni refusée —
+    tout problème (valeur, « % », option obligatoire, multi-nicks, précondition de Prune) : `[WARN]`, le Bkp part."""
+    run=BorgRunner(cfgfile=cfgfile)
+    names=[n for n in ((run.cfgreadnicks(debug) or '') if nick=='ALL' else nick).split(',') if n]
+    suites={}; refused=[]
+    for n in names:
+        lst=[]; byc=None; err=None; rcerr=None
+        try:
+            cfg=run.cfgread(n)
+            try:
+                if cfg is None or not op_allowed(cfg,'bkp',n): continue
+            except configparser.InterpolationError: continue   # « % » dans EXTERNAL & co : l'ancienne porte le dit, comme avant (jamais ici)
+            lst,err=_after_bkp(cfg)
+            if not err and lst:
+                try: byc,_n=_chain_options(['bkp']+lst,opts)
+                except _ChainError as e: err=f"AFTER_BKP : {e.msg}"
+                else:
+                    _me=_chain_multi_error(['bkp']+lst,byc,len(names)>1 or _chain_implicit_all(['bkp']+lst,byc))
+                    if _me: err=f"AFTER_BKP : {_me[1]}"
+                    elif 'prune' in lst:
+                        try: _pp=_prune_rc_problem(cfg)
+                        except configparser.InterpolationError: _pp=None   # « % » dans GLOB_ARCH : dit par Prune lui-même, nick seul
+                        if _pp: err=f"AFTER_BKP : {_pp}"
+        except configparser.InterpolationError as e: rcerr=e
+        if sans:
+            if rcerr is not None: printer(f"[WARN] {n}: rc illisible : {_rc_err_text(rcerr)} — AFTER_BKP ignorée (--sans-suite), Bkp lancé")
+            elif err: printer(f"[WARN] {n}: {err} — ignorée (--sans-suite), Bkp lancé")
+            continue
+        if rcerr is not None: _rc_nick_err(n,rcerr); refused.append(n); continue
+        if err:
+            printer(f"[ERREUR] {n}: {err} — Bkp refusé, rien lancé"); refused.append(n); continue
+        if lst: suites[n]=(lst,byc)
+    return suites,refused
+
+def _cli_run(cmd,options,nick,bh,debug,quiet=False):
+    """Une commande d'une chaîne sur UN nick -> son code de sortie. Mêmes rattrapages que la boucle multi-nicks de Bkp (1.0.167) :
+    sys.exit -> son code (130, Ctrl-C : relancé), erreurs de base 2, schéma 1, « % » du rc 2, défaut inattendu 1 (dit, envoyé à Sentry) ;
+    verrou de priorité du nick rendu. Lecteur en erreur (_READER_FAILED) : 1, remis à 0 avant chaque commande."""
+    _READER_FAILED[0]=0
+    try:
+        _cli_dispatch(cmd,options,nick,bh,debug); c=0
+    except SystemExit as e:
+        if e.code==130: raise
+        c=e.code if isinstance(e.code,int) else (0 if e.code is None else 1)
+        if c and not isinstance(e.code,int) and not quiet: printer(f"[ERREUR] {nick}: {e.code}")   # quiet : boucle de Bkp de 1.0.167, texte jamais affiché
+    except (DbKeyError,DbModeError,DbTamperError,DbCodecError) as e:
+        printer(f"[ERREUR] {type(e).__name__} : {e}"); c=2; bh.db.clear_priority_lock(nick); _clear_exc_frames(e)
+    except SchemaVersionError as e:
+        printer(f"Erreur schéma DB : {e}"); c=1; bh.db.clear_priority_lock(nick); _clear_exc_frames(e)
+    except configparser.InterpolationError as e:
+        c=_rc_nick_err(nick,e); bh.db.clear_priority_lock(nick); _clear_exc_frames(e)
+    except configparser.Error: raise   # tout le fichier illisible en cours -> _cli_entry, une ligne, code 2
+    except Exception as e:
+        printer(f"[ERREUR] {nick}: {_HELP[cmd]['name']} interrompu — {type(e).__name__}: {e}"); c=1
+        _sentry_capture(e,nick)
+        bh.db.clear_priority_lock(nick); _clear_exc_frames(e)   # cadres effacés : les connexions retenues par la trace sont libérées ci-dessous
+    if c: _release_orphan_connections()
+    return c
+
+def _chain_gate(run,plan,all_nicks):
+    """Autorité (AD-12) PAR commande et par nick, avant tout lancement : [(nick, commandes, options)] -> ceux qui restent. Nick
+    nommé dont une commande n'est pas permise : code 4 ; sous ALL, la chaîne de ce nick est écartée (dit). Plus rien : []."""
+    kept=[]
+    for n,cmds,byc in plan:
+        c0=run.cfgread(n); ok=True
+        for c in cmds:
+            op=command_op(c)
+            if op=='read' or c0 is None or op_allowed(c0,op,n): continue
+            if all_nicks: printer(f"{n}: dépôt externe — {c} non permis, chaîne écartée"); ok=False; break
+            try: require_op(c0,op,n)
+            except OpNotAllowed as e: printer(str(e)); sys.exit(4)
+        if ok: kept.append((n,cmds,byc))
+    return kept
+
+def _chain_exec(bh,plan,debug,continuer):
+    """Exécute [(nick, commandes, options par commande)] : nick par nick, commandes dans l'ordre ; la suivante ne part que si la
+    précédente sort en 0 (sauf `continuer`) ; l'échec d'un nick n'arrête que sa chaîne. Bilan par nick de plus d'une commande sur
+    stderr. -> le pire code."""
+    worst=0
+    for n,cmds,byc in plan:
+        res=[]; stop=None
+        for c in cmds:
+            name=_HELP[c]['name']
+            if stop is not None and not continuer:
+                res.append(f"{name} non lancé ({stop[0]} sorti en {stop[1]})"); continue
+            rc=_cli_run(c,byc[c],n,bh,debug,quiet=cmds==['bkp'])   # Bkp seul d'un nick sans suite : sortie de la boucle multi-nicks d'avant
+            res.append(f"{name} {'ok' if not rc else f'en échec (code {rc})'}")
+            if rc and stop is None: stop=(name,rc)
+            worst=max(worst,rc)
+        if len(cmds)>1: printer(f"Chaîne {n} : "+' ; '.join(res))
+    return worst
 
 _CLI_RC=[None]   # rc de la CLI tel qu'affiché (-C donné, sinon ~/.borghelperrc) — posé par _cli_main avant toute lecture du rc
 _CLI_RC_PATH=[None]   # revue 96, 2 : son chemin réel (relu par _cli_entry sur une UnicodeDecodeError)

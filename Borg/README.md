@@ -1431,6 +1431,48 @@ nicks (un client absent vaut 1 : `-n ALL` avec un client absent et des Bkp réus
 de chaque nick, à la suite (même forme qu'un nick seul). Avant 1.0.167, plusieurs
 nicks internes donnaient « Ce serveur est inconnu » (code 3) sans aucune sauvegarde.
 
+**Chaîner des commandes (1.0.230, story 125a).** `-c A,B` lance plusieurs commandes l'une après l'autre, **nick par nick** (`Bkp a`, `Prune a`,
+`Bkp b`, `Prune b`…) ; chaque commande prend et rend ses verrous comme si elle était seule (aucun verrou n'est tenu d'une commande à l'autre).
+
+```bash
+borgHelper -c Bkp,Prune -n mon-serveur            # sauvegarde puis élagage
+borgHelper -c Bkp,Prune -n ALL                    # a : Bkp puis Prune ; b : Bkp puis Prune…
+borgHelper -c Bkp,Prune --continuer -n ALL        # Prune lancé même si le Bkp a échoué
+borgHelper -c Bkp,Prune,Stats -I -n mon-serveur   # -I va au Bkp seul (Prune et Stats ne l'acceptent pas)
+```
+
+- **Arrêt** : la commande suivante ne part que si la précédente sort en 0 (un Bkp en 1 — client absent — ou en 2 laisse le Prune « non lancé », dit) ;
+  `--continuer` les lance toutes. Code de sortie : celui de la commande en échec ; avec `--continuer`, le pire. `-n ALL` / liste : l'échec d'un nick n'arrête
+  que la chaîne de ce nick, le code final est le pire des nicks.
+- **Sortie** : celle de chaque commande, à la suite (le JSON du Bkp, puis `Prunning a...` du Prune sur stdout) : stdout d'une chaîne, ou d'un Bkp dont `AFTER_BKP` est posée,
+  n'est plus un objet JSON unique (`--sans-suite` ou `-c Bkp` sans suite : inchangé). `-I` va au Bkp seul : il ne retire pas un Index placé dans la chaîne, et `-c Bkp,Index`
+  indexe deux fois (l'Index de fin du Bkp, puis celui de la chaîne ; avec `-I` : une fois).
+- **Bilan** sur stderr, une ligne par nick : `Chaîne a : Bkp ok ; Prune non lancé (Bkp sorti en 2)`. Chaque commande garde sa sortie (JSON du Bkp, `Prunning a...`).
+- **Validation complète AVANT le premier lancement** (aucun borg, aucune base ouverte en écriture ; code 2) : commandes connues ; refusées dans une chaîne :
+  Login, Mount, Restore, DelBkp, IdxPurge, BorgCleanup, Key, Init, DbEncrypt, DbDecrypt, DbRekey, CodecSelfTest, PerfBench ; options (ci-dessous) ;
+  options obligatoires de chaque commande ; nick inconnu du rc ; autorité PAR commande et par nick, jugée avant `BorgHelper()` (aucun dossier de cache ni base
+  créés sur un refus ; dépôt externe : nick nommé -> code 4, sous `-n ALL` la chaîne de ce nick est écartée, dit) ; une commande n'apparaît qu'une fois
+  (`-c Bkp,Bkp` refusé) ; `Storage` et `Stats` (sortie multi-nicks) refusés dans une chaîne à plusieurs nicks (`-n ALL` à plusieurs nicks, liste) — les lancer seuls ;
+  `-j` d'IdxTop/DiffTop/RepoHistory/ArchiveHistory : un seul nick, par commande ; même règle pour une suite `AFTER_BKP` et pour une chaîne sans `-n` qui contient Stats ou
+  Storage (ils viseraient alors tous les nicks) ; préconditions du rc de Prune (`GLOB_ARCH` sauf dépôt externe, une clé `KEEP_*`) vérifiées avant tout lancement, en chaîne
+  et pour `AFTER_BKP` (sinon Prune échouerait en code 3 après le Bkp, à chaque passage) : nick nommé seul = refus avant lancement (code 2) ; sous `-n ALL` ou liste,
+  seule la chaîne du nick fautif est écartée (dit), les autres tournent, code final >= 2. Sous `-n ALL` sans aucun nick au rc : le message et le code de la 1re commande seule.
+- **Options** : chacune va aux commandes de la chaîne qui l'acceptent ; refusée si aucune ne l'accepte, ou si la lettre a deux sens dans la chaîne
+  (`-b` : une archive — LstBkpFls —, une paire — DiffTop —, une ou deux — DiffBkp — ou un début de plage / de période — Index, Search, FileHist, TreeHist, DuIdx ; `-f` : motif — Search —,
+  chemin exact — FileHist —, préfixe de dossier — TreeHist, TreeFind — ou filtre de résumé — DuIdx ; `-N` : Report / IdxTop, DiffTop ; deux sens différents dans la même chaîne = refus). Tranche d'Index (`-t`, `-T`, `-b`, `-B`, `--rebuild`) refusée dans une chaîne
+  de plusieurs commandes (priorité basse du processus entier, irréversible). `--sans-suite` sans Bkp dans la chaîne : refusé ; `--sans-suite` dans une chaîne qui contient un Bkp, ou `--continuer` avec un Bkp seul sans `AFTER_BKP` :
+  acceptés, sans effet (aucun refus de plus). Abréviations : `--continuer` et `--sans-suite` ne s'abrègent qu'au-delà de ce qui touche une option existante
+  (`--co`, `--sans-s`) ; `--c` (= `--creux`), `--sa`, `--sans` (= `--sans-ecraser`) et `--s` (ambigu) sont inchangées.
+- **`AFTER_BKP`** (clé du rc, section du nick ou `[DEFAULT]`) : `AFTER_BKP = Prune` (liste, ex. `Prune,Index`) — commandes enchaînées après un Bkp **seul**
+  sorti en 0, mêmes règles que la chaîne (arrêt au premier échec, `--continuer`, bilan, options du Bkp réparties). Ignorée sous une chaîne explicite et sous
+  **`--sans-suite`** ; valeur vide dans la section = annule celle de `[DEFAULT]`. Valeur invalide (commande inconnue ou refusée en chaîne, élément vide,
+  caractère de contrôle, doublon, `Bkp` dans la liste, suite dont une option obligatoire manque, clé écrite `After_Bkp`) : `[ERREUR] <nick>: AFTER_BKP … — Bkp refusé,
+  rien lancé`, code 2 (ce nick seul, les autres nicks d'une liste sont sauvegardés). **Sous `--sans-suite`** (donc tout Bkp de borgHelperWWW) `AFTER_BKP` n'est ni appliquée
+  ni refusée : tout problème (valeur, « % » mal formé, option obligatoire manquante, Stats/Storage, précondition de Prune) = `[WARN]`, le Bkp part. Un nick sans suite garde, même si un autre nick en a une, le chemin et les messages d'un Bkp seul.
+- **borgHelperWWW** passe `--sans-suite` à tout Bkp qu'il lance (1.40.0), seulement si le programme qu'il lance (`BORGHELPER_BIN`) est >= 1.0.230 (suffixe `rc1` toléré ; version illisible : journal une fois, option passée si `-H Bkp` la cite, sinon le Bkp est refusé, code 503) : la suite n'est jamais enchaînée depuis HTTP tant que la case « puis Prune » (story 125c)
+  n'existe pas. Mélange de versions : un borgHelperWWW < 1.40.0 avec un borgHelper >= 1.0.230 appliquerait `AFTER_BKP` aux Bkp lancés par WWW (Prune invisible) ;
+  un borgHelperWWW 1.40.0 avec un borgHelper < 1.0.230 n'ajoute pas l'option (inconnue des anciens : code 2) et se comporte comme avant.
+
 > `-I` désactive toute écriture de changements/snapshot et l'appel automatique à `Index` — utile si l'indexation est gérée séparément (les statistiques de l'archive et la taille du dépôt restent enregistrées).
 
 > **Priorité sur Index :** `Bkp` est prioritaire sur `Index` à tout moment — même si `Index` est en cours à n'importe quelle étape :
@@ -1499,7 +1541,7 @@ borgHelper -c Prune -n mon-serveur
 borgHelper -c Prune -n ALL
 ```
 
-Requiert au moins une clef `KEEP_*` dans la conf.  
+Requiert au moins une clef `KEEP_*` dans la conf. Chaînable après un Bkp : `-c Bkp,Prune` ou `AFTER_BKP = Prune` (voir [`Bkp`](#bkp)).  
 Attend qu'un `Index` en cours se mette en pause (1.0.141), enchaîne automatiquement `borg compact`, invalide le cache SQLite, et retire des bases les archives disparues
 (rapprochement, voir `Index`) — leurs lignes de graphique restent affichées pendant `STATS_RETENTION_MONTHS`.
 Met aussi à jour le schéma de `cache.db`/`diff.db` si nécessaire avant toute opération (comme `Bkp`/`Index`)

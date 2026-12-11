@@ -28,6 +28,26 @@ longue facultative, exemples, ⚡ si la commande supprime des données), d'où s
 fiche s'écrivent sur stdout (décision 5) ; erreurs et aide globale d'une erreur (sans `-c`, getopt sans `-c`) sur stderr.
 Nom vide (`-H ''`, `-c ''`) affiché `''` (`_shown`).
 
+**Chaîne de commandes (1.0.230, story 125a).** `_cli_main` : `-c` contenant une virgule -> `_chain_parse` (commandes minuscules ; inconnue -> `_unknown_command`,
+refusée -> `_CHAIN_REFUSED`) puis `_chain_options` (options réparties par commande selon `_CLI_OPTAB`/`_CLI_LONG_OWNER`, lettres ambiguës `_CHAIN_AMBIG`, `_cli_options` +
+`_cli_required` PAR commande, tranche d'Index refusée) ; `--continuer` n'a pas de propriétaire (`_CHAIN_CONTINUER`, retiré avant `_cli_options` d'un Bkp seul), `--sans-suite`
+appartient à Bkp. Le dispatch `if/elif cmd==` est `_cli_dispatch(cmd, options, nick, bh, debug)` (extrait sans changement ; la commande seule l'appelle directement,
+exceptions non rattrapées -> `_cli_entry`, sorties et codes inchangés). La chaîne : `_chain_gate` (autorité PAR commande et par nick, `command_op` jamais sur la liste ;
+externe nommé -> code 4, ALL -> chaîne écartée) puis `_chain_exec` (nick par nick, commandes dans l'ordre ; arrêt au premier code != 0 sauf `--continuer` ; code = le pire ;
+bilan `Chaîne <nick> : …` par `printer`) qui appelle `_cli_run` : `_cli_dispatch` + rattrapages de la boucle multi-nicks de Bkp (SystemExit -> code, 130 relancé, erreurs de base 2,
+schéma 1, « % » du rc 2, défaut inattendu 1 + Sentry, verrou de priorité du nick rendu, connexions orphelines libérées) et `_READER_FAILED` remis à 0 avant chaque commande.
+`AFTER_BKP` : `_after_bkp(cfg)` (modèle `_bkp_pull_mode` : clé d'une autre casse refusée, caractères de contrôle, liste validée par `_chain_parse`, vide = annule) ;
+`_after_bkp_preflight` la lit et la valide (`_chain_options(['bkp']+suite, options)`) AVANT `BorgHelper()` et tout lancement, nick par nick (externes sautés) ; un Bkp seul
+dont un nick a une suite (et sans `--sans-suite`), ou dont un nick est refusé, passe par `_chain_exec` (plan par nick) au lieu du dispatch direct ; sinon chemin d'avant.
+Une chaîne qui contient Bkp est reconnue comme un Bkp pour toute sa vie (`_argv_cmd_is_bkp` : marqueur de run, Status, détection d'un Bkp vivant) — y compris pendant le
+Prune qui suit. Options longues : `--continuer` et `--sans-suite` ne sont pas dans `_CLI_LONGOPTS` (elles rendraient ambiguës `--c`, `--sa`, `--sans`) : `_cli_getopt` les
+extrait avant getopt (`_cli_flag_name` : nom complet ou abréviation qui ne touche aucune option existante). Porte d'autorité d'une chaîne (`_chain_gate(BorgRunner, …)`) avant
+`BorgHelper()`. `_chain_multi_error` : Storage/Stats et `-j` à un nick. Aucun verrou tenu sur la chaîne : chaque commande prend et rend les siens (`index-running.lock`, verrou de priorité par PID). Avertissements « une fois par processus »
+(`_GLOB_WARNED`, `_EXT_OPS_WARNED`, `_BKP_TIMEOUT_WARNED`, `_PLAIN_WARNED`) : dits par la première commande seulement. borgHelperWWW 1.40.0 : `_build_borghelper_argv_env`
+ajoute `--sans-suite` à tout `-c Bkp` selon `_bh_bin_sans_suite` : `Version=` lue dans `BORGHELPER_BIN` (le programme lancé ; suffixe `rc1`/`-dev` toléré ; pas trois nombres =
+ancien ; >= 1.0.230 : option passée, plus ancien : rien) ; aucune ligne `Version=` : journal une fois, option passée si `-H Bkp` la cite, sinon HTTP 503 (jamais gardé en cache,
+seuls les booléens le sont, par chemin/mtime/taille) ; binaire absent : 503. Liste blanche AST de borgHelper (`_FOG_WL`) : `_bh_bin_sans_suite|open` ajoutée.
+
 Analyse des arguments, sortie de `_cli_main` (règles des options inchangées ; ajouts 1.0.206 dits ci-dessous) : `_CLI_SHORTOPTS`/`_CLI_LONGOPTS` (getopt),
 `_CLI_OPTAB` (options par commande, seule source), `_CLI_LONG_OWNER` (`--rebuild` : Index ; `--keys`/`--history` :
 BorgCleanup), `_cli_options` (option refusée -> `_CliArgError`), `_cli_required` (options obligatoires et combinaisons :

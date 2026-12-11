@@ -116,6 +116,14 @@ BORG_PASSPHRASE = change-moi-une-vraie-passphrase-longue
 ; BORG_EXE = UN mot, chemin absolu, le même sur ce serveur et sur le client et dans BORG_CMD du garde (« sudo -n borg » en plusieurs
 ; mots casse les lectures locales). Côté client, la clé du pull
 ; porte une commande forcée (garde donné dans TECHNICAL.md) et un sshd à AcceptEnv restreint.
+;
+; Suite d'un Bkp seul sorti en 0 (borgHelper >= 1.0.230) : commandes séparées par des virgules, enchaînées nick par nick, mêmes règles
+; que `-c Bkp,Prune` : la suite n'est lancée que si le Bkp sort en 0 (pas en 1 — client absent —, ni en 2), sauf --continuer. Ignorée
+; sous une chaîne explicite et sous `--sans-suite` (borgHelperWWW le passe toujours : tout problème de la suite = [WARN], le Bkp part).
+; Refusées : Login, Mount, Restore, DelBkp, IdxPurge, BorgCleanup, Key, Init, DbEncrypt, DbDecrypt, DbRekey, CodecSelfTest, PerfBench ;
+; Bkp et les doublons aussi ; Stats et Storage (tous les nicks) ; Prune exige GLOB_ARCH et une clé KEEP_*. Valeur invalide ou clé écrite autrement (After_Bkp) : Bkp refusé avant lancement, code 2 ;
+; vide dans une section : annule celle de [DEFAULT] :
+;AFTER_BKP = Prune
 
 ; ── Identification et sélection des archives ───────────────────────────────
 ; Nom court affiché/utilisé (sert aussi à dériver GLOB_ARCH si absent) :

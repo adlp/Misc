@@ -1,5 +1,31 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.230, borgHelperWWW 1.40.0 — Chaîner des commandes (story 125a) : `-c A,B`, `--continuer`, `AFTER_BKP`, `--sans-suite` — 2026-12-11
+
+Première des trois stories de la note « chaîner Bkp et Prune » (125a CLI ; 125b Prune visible ; 125c case « puis Prune » de WWW).
+
+- **`-c A,B`** : commandes lancées l'une après l'autre, nick par nick (`-n ALL` : Bkp a, Prune a, Bkp b, Prune b…) ; la suivante ne part que si la précédente sort en 0
+  (« non lancé », dit), `--continuer` les lance toutes ; code = celui de la commande en échec (le pire avec `--continuer` ou plusieurs nicks) ; bilan `Chaîne <nick> : …` sur stderr.
+  Validation complète avant tout lancement (code 2, aucun borg, aucune base écrite) : commandes (refusées en chaîne : Login, Mount, Restore, DelBkp, IdxPurge, BorgCleanup,
+  Key, Init, Db*, CodecSelfTest, PerfBench), options réparties par commande (refus si aucune ne l'accepte, ou `-b` (une archive LstBkpFls / paire DiffTop / une ou deux DiffBkp / plage Index, Search, FileHist, TreeHist, DuIdx), `-f` (motif Search / chemin FileHist / préfixe TreeHist, TreeFind / filtre DuIdx), `-N` Report/IdxTop-DiffTop ; tranche d'Index
+  refusée), options obligatoires, nick inconnu, autorité par commande et par nick (externe : code 4, ou chaîne écartée sous ALL).
+- **`AFTER_BKP = Prune`** (rc, nick ou `[DEFAULT]`, liste) : suite d'un Bkp seul sorti en 0, mêmes règles ; ignorée sous chaîne explicite et `--sans-suite` ; vide = annule ; valeur
+  invalide (inconnue, refusée, élément vide, contrôle, option obligatoire manquante, casse de clé) : Bkp de ce nick refusé avant lancement, code 2. Commande seule sans `AFTER_BKP` :
+  sorties, codes et refus inchangés.
+- **`--sans-suite`** (Bkp) ; `--continuer`. Aide : fiche Bkp, aide globale. Les deux options longues sont lues avant getopt : les abréviations existantes (`--c`, `--sa`, `--sans`, `--s`) sont inchangées.
+- Revue 3 : `-n ALL`/liste : un nick qui ne remplit pas les préconditions de Prune n'écarte que SA chaîne (dit, code >= 2), un nick nommé seul est refusé avant lancement ; chaîne `-n ALL` sans
+  nick dont la 1re commande est Storage : `ALL` comme seule ; `AFTER_BKP` : seules les erreurs de la clé et de sa suite sont traitées (un « % » dans EXTERNAL ou GLOB_ARCH suit l'ancien chemin).
+- Revue 2 : `--continuer`/`--sans-suite` ne volent plus la valeur d'une option (`-f --co`) ; `-b` à quatre sens et `-f` à quatre sens refusés ; Stats/Storage/`-j` : règle multi-nicks aussi pour `AFTER_BKP` et une chaîne sans `-n` ;
+  préconditions du rc de Prune vérifiées avant lancement ; chaîne `-n ALL` sans nick : la 1re commande seule ; sous `--sans-suite` tout problème d'`AFTER_BKP` est un `[WARN]` ; WWW lit la version de `BORGHELPER_BIN`
+  (suffixe toléré, illisible : aide du programme sinon Bkp refusé) ; stdout d'une chaîne = sorties successives, `-I` ne retire pas un Index explicite.
+- Revue 1 : sous `--sans-suite`, `AFTER_BKP` n'est ni appliquée ni validée (`[WARN]` si invalide, le Bkp part) ; doublons refusés (`-c Bkp,Bkp`, `AFTER_BKP = Prune,Prune`) et `Bkp` interdit dans
+  `AFTER_BKP` ; Storage et Stats refusés dans une chaîne à plusieurs nicks ; Bkp seul : un nick sans suite garde le chemin et les messages d'avant ; autorité de la chaîne jugée avant
+  `BorgHelper()` ; `-b` à deux sens (LstBkpFls, DiffTop, DiffBkp / Index, Search, FileHist, TreeHist, DuIdx) refusé ; `-c A,B` sous `-n ALL` sans nick : message et code de la commande seule.
+- Interne : le dispatch devient `_cli_dispatch` (extrait sans changement), `_cli_run`/`_chain_exec`/`_chain_gate` pour la chaîne.
+- **borgHelperWWW 1.40.0** : `--sans-suite` ajouté à tout Bkp lancé (la suite n'est jamais enchaînée depuis HTTP avant la story 125c), seulement si le programme lancé (`BORGHELPER_BIN`) est
+  >= 1.0.230 (`Version=` lue sur lui, suffixe `rc1` toléré, pas trois nombres = ancien : rien passé) ; version introuvable : journal, option passée si `-H Bkp` la cite, sinon
+  Bkp refusé (503, jamais gardé en cache) ; binaire absent : 503. Un borgHelperWWW < 1.40.0 avec borgHelper 1.0.230 appliquerait `AFTER_BKP` aux Bkp lancés par WWW (Prune invisible, droits non contrôlés).
+
 ## borgHelper 1.0.229 — Vue par dépôt, données (story 123a) : commentaire d'archive, relevé du dépôt entier à l'Index, `repo_key` de `Storage -j` — 2026-12-10
 
 Première des trois stories de la vue par dépôt de borgHelperWWW (123a données, 123b page `/depot/<id>`, 123c suppression multiple) ; aucune page,
