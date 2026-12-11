@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## dump2dump 1.0.9 — CREATE TABLE IF NOT EXISTS et base.table reconnus — 2026-12-11
+
+- Noms de table reconnus aussi dans `CREATE TABLE IF NOT EXISTS`, sous la forme ``base`.`table`` (le préfixe de base est ignoré pour le filtre) et avec un backtick échappé (````).
+
 ## dump2dump 1.0.8 — --size en octets, découpage du filtre — 2026-12-11
 
 - `--size` compte des octets (et non des caractères), avec le même découpage par table que le filtre : la ligne `CREATE TABLE` est comptée, le `DROP` et les commentaires d'une table ne sont plus comptés dans la précédente, les lignes globales (`USE`, routines, pied) ne sont comptées dans aucune table. Les vues ont leur ligne.

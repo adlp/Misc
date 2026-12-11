@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et en fournit les lignes une à une."""
@@ -39,15 +39,16 @@ GLOBAL_RE = re.compile(
     r"|/\*!\d+ SET \w+\s*=\s*@OLD_)"
 )
 # Lignes qui ouvrent (ou poursuivent) le bloc d'une table ou d'une vue.
+# Nom : `table` ou `base`.`table` (le préfixe de base est ignoré), `` = ` échappé.
 TABLE_RE = re.compile(
     r"^(?:-- (?:Table structure|Dumping data|Temporary (?:view|table) structure|Final view structure)"
     r" for (?:table|view) "
     r"|DROP TABLE IF EXISTS "
     r"|/\*!50001 DROP (?:VIEW|TABLE) IF EXISTS "
-    r"|CREATE TABLE "
+    r"|CREATE TABLE (?:IF NOT EXISTS )?"
     r"|LOCK TABLES "
     r"|(?:INSERT|REPLACE)(?:\s+(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE))*\s+INTO\s+"
-    r")`([^`]+)`"
+    r")(?:`(?:[^`]|``)+`\.)?`((?:[^`]|``)+)`"
 )
 
 def classify(sql_lines):
@@ -69,7 +70,7 @@ def classify(sql_lines):
         else:
             match = TABLE_RE.match(stripped)
             if match:
-                current = match.group(1)
+                current = match.group(1).replace("``", "`")
         for p in pending:
             yield current, p
         pending = []
