@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+
+import getopt,sys,os
+import gzip
+import datetime
+import configparser
+import json
+import configparser
+from collections import defaultdict
+from pathlib import Path
+#import shutil
+
+cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
+Version=1.08
+
+def version():
+    print(f"Version {Version}")
+    sys.exit(0)
+
+def lire_configuration(fichier_ini,uknIsDefault=0):
+    """ Lit le fichier INI et retourne un dictionnaire avec gestion des valeurs par défaut et générales. """
+    config = configparser.ConfigParser()
+    config.read(fichier_ini, encoding="utf-8")
+
+    # Charger les chapitres DEFAULT et *
+    default_values = config["DEFAULT"] if "DEFAULT" in config else {}
+
+    if uknIsDefault:
+        config_hash = defaultdict(lambda: { **default_values})
+    else:
+        config_hash = {}
+
+    # Remplir les chapitres existants
+    for section in config.sections():
+        config_hash[section] = { **default_values, **config[section]}
+
+    return config_hash
+
+
+def extraire_date_dump(fichier):
+    """ Extrait la date de la dernière ligne du fichier .sql.gz """
+    try:
+        with gzip.open(fichier, 'rt', encoding='utf-8', errors="ignore") as f:
+            lignes = f.readlines()
+            if lignes:
+                derniere_ligne = lignes[-1].strip()
+                if "-- Dump completed on" in derniere_ligne:
+                    date_str = derniere_ligne.replace("-- Dump completed on ", "")
+                    return datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+    except Exception as e:
+        print(f"⚠️ Erreur lors de la lecture du fichier {fichier}: {e}")
+    return None
+
+
+def infos_repertoire(nom_repertoire,debug=0):
+    """Retourne le nombre de fichiers et la taille totale cumulée dans un répertoire."""
+    nombre_fichiers = 0
+    taille_totale = 0
+    
+    if debug:
+        print(f'👿infos repertoire{nom_repertoire}')
+    try:
+        for dossier, _, fichiers in os.walk(nom_repertoire,followlinks=True):
+            nombre_fichiers += len(fichiers)
+            for fichier in fichiers:
+                chemin_fichier = os.path.join(dossier, fichier)
+                taille_totale += os.path.getsize(chemin_fichier)
+        
+        return nombre_fichiers, taille_totale
+    except FileNotFoundError:
+        return f"Le répertoire '{nom_repertoire}' n'existe pas."
+
+def infos_stockage(path,debug=0):
+    # 🔁 Résout tous les symlinks
+    real_path = Path(path).resolve()
+
+    # 🔍 Trouve le point de montage
+    mount_point = real_path
+    while not os.path.ismount(mount_point):
+        mount_point = mount_point.parent
+
+    # 📦 Récupère l’espace libre
+    #usage = shutil.disk_usage(mount_point)
+    #espace_libre = usage.free  # en octets
+    stats = os.statvfs(real_path)
+    espace_libre = stats.f_bavail * stats.f_frsize
+
+    # 🔍 Trouve le périphérique via /proc/mounts
+    device = None
+    with open("/proc/mounts", "r") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == str(mount_point):
+                device = parts[0]
+                break
+
+    return device, espace_libre
+
+def format_taille(octets):
+    """Convertit une taille en octets en une unité plus lisible."""
+    tailles = ["o", "Ko", "Mo", "Go", "To"]
+    facteur = 1024
+    index = 0
+    
+    while octets >= facteur and index < len(tailles) - 1:
+        octets /= facteur
+        index += 1
+    
+    #return f"{octets:.2f} {tailles[index]}"
+    return f"{octets:.0f} {tailles[index]}"
+
+def parcourir_arborescence(cfg,debug=0):
+    """ Parcourt l'arborescence et affiche la date du dernier dump par répertoire """
+    maintenant = datetime.datetime.now()
+
+    repertoire=cfg['root']['root']
+    cache=charger_cache(cfg['root']['cachefile'])
+    cachecleaning=list(cache.keys())
+
+    status={}
+    ret=0
+    
+    for racine, sous_repertoires, fichiers in os.walk(repertoire,followlinks=True):
+        if 'ignore' in cfg[racine]:
+            if debug:
+                print(f' PAN {racine}')
+        else:
+         
+            dates_dumps = []
+            fichiers_sql = [f for f in fichiers if f.endswith(".sql.gz")]
+
+            # Vérifier s'il y a des sous-répertoires
+            contient_sous_repertoires = bool(sous_repertoires)
+
+            if not contient_sous_repertoires and debug:
+                print(f"Racine {racine}")
+
+            # 🚨 Aucun fichier `.sql.gz` trouvé et aucun sous-répertoire
+            if not fichiers_sql and not contient_sous_repertoires:
+                if debug:
+                    print(f"❌ Aucun fichier .sql.gz trouvé dans {racine} (et aucun sous-répertoire)")
+                #status['NoDump'].append(racine)
+                status[racine]={}
+                status[racine]["Nom"]=racine
+                status[racine]["Status"]="NoDump"
+                status[racine]["Last"]="*****"
+                status[racine]['Mount'],status[racine]['left']=infos_stockage(racine)
+                #status[racine]['left']=format_taille(status[racine]['left'])
+                status[racine]['left']=status[racine]['left']
+                status[racine]['host']=racine.split("/")[-3]
+                status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
+                status[racine]['SizeMedium']=0
+                status[racine]['LastFileSize']=0
+                ret+=1
+                continue
+
+            # Lectures des dates
+            lastFileSize=0
+            for fichier in fichiers_sql:
+                chemin_fichier = os.path.join(racine, fichier)
+                if chemin_fichier in cache.keys():
+                    #print(f"  Loading ${chemin_fichier}") if debug
+                    date_dump=cache[chemin_fichier]
+                    cachecleaning.remove(chemin_fichier)
+                else:
+                    if debug:
+                        print(f"  Computing ${chemin_fichier}")
+                    date_dump=extraire_date_dump(chemin_fichier)
+                if date_dump:
+                    dates_dumps.append(date_dump)
+                    cache[chemin_fichier]=date_dump
+                    lastFileSize=os.path.getsize(chemin_fichier)
+
+            # 🚨 Aucun fichier avec une date trouvée, mais uniquement si le répertoire n'a **pas** de sous-répertoires
+            if not dates_dumps and not contient_sous_repertoires:
+                if debug:
+                    print(f"⚠️ Aucun fichier valide contenant une date dans {racine}")
+                #status['Invalid'].append(racine)
+                status[racine]={}
+                status[racine]["Nom"]=racine
+                status[racine]["Status"]="Invalid"
+                status[racine]["Last"]="*****"
+                status[racine]['Mount'],status[racine]['left']=infos_stockage(racine)
+                #status[racine]['left']=format_taille(status[racine]['left'])
+                status[racine]['left']=status[racine]['left']
+                status[racine]['host']=racine.split("/")[-3]
+                status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
+                status[racine]['SizeMedium']=0
+                status[racine]['LastFileSize']=0
+                ret+=1
+                continue
+
+            if dates_dumps:
+                # Détermination du dump le plus récent
+                derniere_date_dump = max(dates_dumps)
+                delta = maintenant - derniere_date_dump
+                #prefixe = "🛑" if delta.total_seconds() > 86400 else ""  # 86400 sec = 24h
+                prefixe=""
+                status[racine]={}
+                status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
+                #status[racine]['LastFileSize']=format_taille(lastFileSize)
+                status[racine]['LastFileSize']=lastFileSize
+                if status[racine]['NbFile'] > 0:
+                    #status[racine]['SizeMedium']=format_taille(status[racine]['SizeRep']/status[racine]['NbFile'])
+                    status[racine]['SizeMedium']=status[racine]['SizeRep']/status[racine]['NbFile']
+                else:
+                    status[racine]['SizeMedium']=status[racine]['LastFileSize']
+                #status[racine]['SizeRep']=format_taille(status[racine]['SizeRep'])
+                status[racine]['SizeRep']=status[racine]['SizeRep']
+                #status[racine]['Mount'],status[racine]['left']=infos_stockage(racine)
+                status[racine]['Mount'],status[racine]['left']=infos_stockage(racine,debug)
+                #status[racine]['left']=format_taille(status[racine]['left'])
+                status[racine]['left']=status[racine]['left']
+                status[racine]['host']=racine.split("/")[-3]
+                max_age=int(cfg[status[racine]["host"]]["max_age_hours"])
+                if delta.total_seconds() > max_age*60*60:
+                    prefixe = "🛑"
+                    #status['TooOld'].append(f"{racine} : {derniere_date_dump}")
+                    status[racine]["Nom"]=racine
+                    status[racine]['Status']=' tooOld'
+                    status[racine]["Last"]=derniere_date_dump
+                    ret+=1
+                else:
+                    #status['OK'].append(f"{racine} : {derniere_date_dump}")
+                    status[racine]["Nom"]=racine
+                    status[racine]['Status']='OK'
+                    status[racine]["Last"]=derniere_date_dump
+                if debug:
+                    print(f"{prefixe} Dernier dump pour {racine} : {derniere_date_dump}")
+
+        sauvegarder_cache(cfg['root']['cachefile'],cache)
+
+    if debug:
+        print(status)
+    for ke2ki in cachecleaning:
+        del(cache[ke2ki])
+    sauvegarder_cache(cfg['root']['cachefile'],cache)
+
+    return(ret,status)
+
+def compte_span(status,marge=1.05):
+    ### Comptage des spans :)
+    lasthost=''
+    lastlv=''
+    lasthostracine=''
+    lastlvracine=''
+    err=0
+    for racine in status.keys():
+        if lasthost != status[racine]['host']:
+            lasthost=status[racine]['host']
+            lasthostracine=racine
+            status[lasthostracine]['hostspan']=1
+        else:
+            status[lasthostracine]['hostspan']+=1
+        if lastlv != status[racine]['Mount']:
+            lastlv=status[racine]['Mount']
+            lastlvracine=racine
+            status[lastlvracine]['mountspan']=1
+            status[lastlvracine]['mountCumUs']=status[racine]['LastFileSize']
+            if status[lastlvracine]['mountCumUs']*marge > status[racine]['left']:
+                status[lastlvracine]['errlv']=1
+                err=1
+        else:
+            status[lastlvracine]['mountspan']+=1
+            status[lastlvracine]['mountCumUs']+=status[racine]['LastFileSize']
+            if status[lastlvracine]['mountCumUs']*marge > status[racine]['left']:
+                status[lastlvracine]['errlv']=1
+                err=1
+
+    return(err,status)
+
+def sauvegarder_cache(cachefile,cache):
+    """ Sauvegarde le dictionnaire cache dans un fichier JSON """
+    def custom_serializer(obj):
+        if isinstance(obj,datetime.datetime):
+            return(obj.isoformat())
+        raise TypeError(f"Type non pris en charge: {type(obj)}")
+    with open(cachefile, 'w', encoding='utf-8') as f:
+        json.dump(cache, f, indent=4,default=custom_serializer)
+
+def charger_cache(cachefile):
+    """ Charge le cache depuis JSON et reconvertit les dates en datetime. """
+    if not os.path.exists(cachefile) or os.path.getsize(cachefile) == 0:
+        return {}  # Retourne un dictionnaire vide si le fichier n'existe pas ou est vide
+
+    try:
+        with open(cachefile, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # Reconversion des chaînes ISO en datetime
+        for key, value in data.items():
+            if isinstance(value, str) and value.startswith("202"):  # Vérification basique
+                try:
+                    data[key] = datetime.datetime.fromisoformat(value)  # Convertit ISO en datetime
+                except ValueError:
+                    pass  # Laisse la valeur inchangée si ce n'est pas une date valide
+
+        return data
+    except json.JSONDecodeError:
+        return {}
+
+def prettyTabelise(tab):
+    from prettytable import PrettyTable
+    # https://pypi.org/project/prettytable/
+
+    clefs={}
+    serrure=0
+    for i in tab.keys():
+        for j in tab[i].keys():
+            if j not in clefs.keys():
+                clefs[j]=serrure
+                serrure+=1
+    t=PrettyTable(clefs.keys())
+    for i in tab.keys():
+        liste=[]
+        for j in clefs:
+            if j not in tab[i]:
+                liste.append("")
+            else:
+                liste.append(tab[i][j])
+        t.add_row(liste)
+    return(t)
+
+#    print(htmlTabeliseSpec(tableau,colnames=['Nom',"Status","Last"],errhost=[' tooOld','Invalid','NoDump']))
+def htmlTabeliseSpec(tabl,border=0,colnames=None,errhost=[]):
+    #Entete
+    ret="<html>\n"
+    ret+="    <head>\n"
+    ret+="        <style>\n"
+    ret+="            body {background: #ffffff;}\n"
+    ret+="            body, th, td {font-size: 12px;font-family: Helvetica;}\n"
+    ret+="            table{border: 1px solid #00a4e6;}\n"
+    ret+="            th {color:#ffffff;background: #00a4e6;}\n"
+    ret+="            th, td {padding:2px 20px;vertical-align:middle;}\n"
+    ret+="            td.error {color:#ffffff;background: #ff6161;font-weight: bold;}\n"
+    ret+="\n"
+    ret+="            .odd {background:#beedff;}\n"
+    ret+="            .border-top {border-top: 3px solid #00a4e6;}\n"
+    ret+="\n"
+    ret+="            .left {text-align:left;}\n"
+    ret+="            .center {text-align:center;}\n"
+    ret+="            .right {text-align:right;}\n"
+    ret+="            .middle {vertical-align:middle;}\n"
+    ret+="            .bottom {vertical-align:bottom;}\n"
+    ret+="        </style>\n"
+    ret+="    </head>\n"
+    ret+="<body>\n"
+    #Debut des hostilites
+    ret+="<br/>\n"
+    ret+="<table cellspacing='0' cellpadding='0'>\n"
+    #On se paye la tete du tableau
+    ret+="<tr>\n"
+    ret+="<th>Nom</th>\n"
+    ret+="<th>Status</th>\n"
+    ret+="<th>Last</th>\n"
+    ret+="<th>Nb backups</th>\n"
+    ret+="<th>Taille moyenne</th>\n"
+    ret+="<th>Taille dernier</th>\n"
+    ret+="<th>LV<br/>(Espace libre)</th>\n"
+    ret+="</tr>\n"
+    #Et laaaa ca bouuuclleeuuuu
+    odev="odd "
+    for racine in tabl:
+        border=""
+        if 'mountspan' in tabl[racine].keys() or 'hostspan' in tabl[racine].keys():
+            border="border-top "
+        if len(odev):
+            odev=""
+        else:
+            odev="odd "
+        ret+="<tr>\n"
+        ret+=f"<td class='{odev}{border}left'>{tabl[racine]['Nom']}</td>\n"
+        if tabl[racine]['Status'] != 'OK':
+            ret+=f"<td class='error {odev}{border}center'>{tabl[racine]['Status']}</td>\n"
+        else:
+            ret+=f"<td class='{odev}{border}center'>{tabl[racine]['Status']}</td>\n"
+        ret+=f"<td class='{odev}{border}center'>{tabl[racine]['Last']}</td>\n"
+        ret+=f"<td class='{odev}{border}center'>{tabl[racine]['NbFile']}</td>\n"
+        ret+=f"<td class='{odev}{border}right'>{tabl[racine]['SizeMedium']}</td>\n"
+        ret+=f"<td class='{odev}{border}right'>{tabl[racine]['LastFileSize']}</td>\n"
+        if 'mountspan' in tabl[racine].keys() and 'errlv' in tabl[racine].keys():
+            ret+=f"<td rowspan='{tabl[racine]['mountspan']}' class='{border}center middle error'>{tabl[racine]['Mount']}<br/>{tabl[racine]['left']}<br/>used: {tabl[racine]['mountCumUs']}</td>\n"
+        elif 'mountspan' in tabl[racine].keys():
+            ret+=f"<td rowspan='{tabl[racine]['mountspan']}' class='{border}center middle'>{tabl[racine]['Mount']}<br/>{tabl[racine]['left']}<br/>used: {tabl[racine]['mountCumUs']}</td>\n"
+        ret+="</tr>\n"
+ 
+    ret+="</table>\n"
+    ret+="</body>\n"
+    ret+="</html>\n"
+
+    return(ret)
+
+
+def htmlTabelise(tabl,border=0,colnames=None,errhost=[]):
+    ret=""
+    ret+="<table border='0'>\n  <tr>\n"
+    # Generation du tableau pour les titres
+    if colnames == None:
+        colnames=[]
+        for y in tabl.keys(): # On cherche ds tout les elements
+            for x in tabl[y].keys():   # On pecho la clef, car ca c'est de la bonne
+                colnames.append(x)
+    for x in colnames:
+        if x in errhost:
+            ret+=f"    <th colspan=1 style='background:#FF6161;'>{x}</th><td style='width:20px;background:#FF6161;'></td>\n"
+        else:
+            ret+=f"    <th colspan=1 style='background:#BEEDFF;'>{x}</th><td style='width:20px;background:#BEEDFF;'></td>\n"
+    ret+="    </tr>\n"
+    blue=0
+    for y in tabl.keys():
+        ret+='  <tr>\n'
+        for x in colnames:
+            val=""
+            if x in tabl[y].keys():
+                val=tabl[y][x]
+            if val in errhost:
+                ret+=f"    <td colspan=1 style='background:#FF6161;'>{val}</td><td style='width:20px;background:#FF6161;'></td>\n"
+            elif blue:
+                ret+=f"    <td colspan=1 style='background:#BEEDFF;'>{val}</td><td style='width:20px;background:#BEEDFF;'></td>\n"
+            else:
+                ret+=f"    <td colspan=1>{val}</td><td style='width:20px;'></td>\n"
+        ret+='    </tr>\n'
+        if blue:
+            blue=0
+        else:
+            blue=1
+    ret+='</table>\n'
+    return(ret)
+
+def usage():
+    sys.exit(1)
+
+# Fonction de tri prenant en compte 'Status' puis 'Last'
+def convert_last(val):
+    """ Convertit 'Last' en datetime pour assurer un tri correct. Les valeurs non convertibles sont mises à une valeur extrême. """
+    if isinstance(val, datetime.datetime):
+        return val
+    return datetime.datetime.min  # Valeur minimale pour les dates non définies
+
+
+try:
+    opts, args = getopt.getopt(sys.argv[1:],"dhvl", ["help"])
+except getopt.GetoptError as err:
+    print(err)  # will print something like "option -a not recognized"
+    usage()
+    sys.exit(2)
+
+debug=0
+html=0
+
+for opt,arg in opts:
+    if   opt in '-h':
+        usage()
+    elif opt in '-d':
+        debug+=1
+    elif opt in '-v':
+        version()
+    elif opt in '-l':
+        html=1
+
+
+cfg = lire_configuration(cfgfile,uknIsDefault=1)
+
+repertoire_base=cfg['root']['root']
+cache_file=cfg['root']['cachefile']
+
+(erc,tabl)=parcourir_arborescence(cfg,debug=debug)
+
+#print(prettyTabelise(tabl))
+#tableau = dict(sorted(tabl.items(), key=lambda x: (x[1]["Status"], convert_last(x[1]["Last"]))))
+#tableau = dict(sorted(tabl.items(), key=lambda x: (x[1]["host"], convert_last(x[1]["Last"]))))
+#tableau = dict(sorted(tabl.items(), key=lambda item: tuple(item[1][col] for col in ['Mount','host','Status','Last'])))
+#tableau = dict(sorted(tabl.items(), key=lambda item: tuple(item[1][col] for col in ['Mount','host','Status','Last'])))
+tableau = dict(sorted(tabl.items(), key=lambda item: (item[1]["Mount"], item[1]["host"], item[1]["Status"], item[1]["Last"])))
+(erclv,tabl2)=compte_span(tableau,marge=1.05)
+
+for racine in tabl2:
+    #for i in ['SizeRep','LastFileSize','SizeMedium',"mountCumUs"]:
+    for i in ['SizeRep','LastFileSize','SizeMedium','left','mountCumUs']:
+        if i in tabl2[racine].keys():
+            tabl2[racine][i]=format_taille(tabl2[racine][i])
+
+
+if html:
+#        print(htmlTabelise(reshos,colnames=['nom','duree','depuis','derniere','taille','recuperable','reste'],errhost=errhost))
+    print(htmlTabeliseSpec(tabl2,colnames=['Nom',"Status","Last"],errhost=[' tooOld','Invalid','NoDump']))
+else:
+    print(prettyTabelise(tabl2))
+
+if erc or erclv:
+    sys.exit(2)
+else:
+    sys.exit(0)
