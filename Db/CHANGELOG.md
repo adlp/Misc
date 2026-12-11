@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## dump2dump 1.0.4 — schéma seul : REPLACE et INSERT IGNORE retirés — 2026-12-11
+
+- `--exclude-schema` / `--include-schema` ne retiraient que `INSERT INTO` : les données de `mysqldump --replace` (`REPLACE INTO`) et `--insert-ignore` (`INSERT IGNORE INTO`) restaient. Toutes les formes INSERT/REPLACE sont désormais reconnues.
+
 ## dump2dump 1.0.3 — chaque ligne rattachée à sa table — 2026-12-11
 
 - Les lignes d'en-tête d'une table (`-- Table structure…`, `DROP TABLE IF EXISTS`) étaient rattachées à la table précédente : exclure une table laissait son `DROP` (table supprimée à la restauration sans être recréée) et retirait celui de la suivante.
