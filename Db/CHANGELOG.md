@@ -1,5 +1,10 @@
 # Changelog — Db
 
+## dump2dump 1.0.8 — --size en octets, découpage du filtre — 2026-12-11
+
+- `--size` compte des octets (et non des caractères), avec le même découpage par table que le filtre : la ligne `CREATE TABLE` est comptée, le `DROP` et les commentaires d'une table ne sont plus comptés dans la précédente, les lignes globales (`USE`, routines, pied) ne sont comptées dans aucune table. Les vues ont leur ligne.
+- Format inchangé : `table:octets` puis `TOTAL:somme`.
+
 ## dump2dump 1.0.7 — lecture en flux — 2026-12-11
 
 - Le dump n'est plus chargé en mémoire (`readlines()`) : lecture, filtrage et écriture ligne à ligne ; `--size` relit le fichier.
