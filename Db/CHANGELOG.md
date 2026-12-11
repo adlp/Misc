@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## dump2dump 1.0.6 — octets non UTF-8 conservés — 2026-12-11
+
+- Lecture et écriture en `errors="surrogateescape"` : un dump contenant du binaire ou du latin1 (BLOB sans `--hex-blob`) faisait planter le script en `UnicodeDecodeError` ; ces octets sont désormais recopiés à l'identique.
+
 ## dump2dump 1.0.5 — --include exclut tout le reste — 2026-12-11
 
 - `--include` combiné à `--exclude` gardait toutes les tables non exclues (conditions liées par un OU) ; combiné à `--include-schema`, il gardait le schéma des tables non incluses. Désormais : `--include` exclut toute table non listée, `--exclude` retire en plus, puis `--include-schema` / `--exclude-schema` retirent les données des tables gardées.
