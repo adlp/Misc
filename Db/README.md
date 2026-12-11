@@ -1,0 +1,24 @@
+# Db
+
+Outils autour des bases de données MySQL/MariaDB.
+
+## dump2dump
+
+Analyse et filtre un dump SQL produit par `mysqldump` (`.sql` ou `.sql.gz`).
+
+```
+dump2dump DUMP [--size] [--include T…] [--exclude T…]
+               [--exclude-schema T…] [--include-schema T…]
+               [--output FICHIER] [--debug] [--version]
+```
+
+- `--size` : taille de chaque table et total.
+- `--include T…` : seules ces tables sont gardées, toutes les autres sont exclues.
+- `--exclude T…` : ces tables sont retirées du dump.
+- `--exclude-schema T…` : ces tables gardent leur schéma, sans données.
+- `--include-schema T…` : seules ces tables gardent leurs données, les autres n'ont que leur schéma.
+- `--output` : fichier produit (défaut `filtered_dump.sql`, ou `filtered_dump.sql.gz` si l'entrée est compressée). Compression selon l'extension `.gz` de la sortie.
+
+## mysql-bkpSupervisor
+
+Supervision des sauvegardes MySQL (configuration `~/.mysql-bkpSupervisorrc`).

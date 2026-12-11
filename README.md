@@ -21,6 +21,11 @@ Fiches de référence rapide.
   * Détails : README.md dans le répertoire tiling-scripts/
 
 
+## Db
+  * `dump2dump` : analyse (`--size`) et filtre (`--include`, `--exclude`, `--exclude-schema`, `--include-schema`) un dump mysqldump `.sql`/`.sql.gz`
+  * `mysql-bkpSupervisor` : supervision des sauvegardes MySQL
+  * Détails : README.md dans le répertoire Db/
+
 ## Git
 
 ### gitoune
