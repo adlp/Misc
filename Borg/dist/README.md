@@ -29,7 +29,7 @@ transformation textuelle, voir plus bas), précédé d'une couche de compatibili
 Copier le fichier généré **à la place** de `borgHelperWWW`, dans le dossier qui contient déjà `borgHelper`,
 `borgHelper.py`, `borgHelperWWW_ui.html`, `borgHelperWWW_sw.js` et `vendor/chartjs/` :
 
-    cp Borg/dist/borgHelperWWW-1.39.0 /opt/borg/borgHelperWWW
+    cp Borg/dist/borgHelperWWW-1.40.0 /opt/borg/borgHelperWWW
 
 La version autonome n'embarque ni l'UI ni le service worker : les fichiers déposés à côté doivent être ceux de la même
 release. **Avec 1.35.0**, déposer aussi `borgHelperWWW_sw.js` 1.5.0 et `borgHelperWWW_ui.html` 1.28.0 (sinon l'ancien
@@ -49,6 +49,11 @@ inutilisable : `borgHelper` est lancé normalement, sans cache.
 **Avec 1.39.0** : déposer aussi `borgHelperWWW_sw.js` 1.6.0 et `borgHelperWWW_ui.html` 1.31.1, et **borgHelper ≥ 1.0.228**. Avec un
 `borgHelper` plus ancien, le serveur démarre et sert comme avant, mais l'alerte « Bkp anormalement long » (push et Sentry) reste muette
 (`[watcher]` le dit au journal), et Report pendant un Bkp ou sur un dépôt occupé garde l'ancien comportement de ce `borgHelper`.
+
+**Avec 1.40.0** : UI et service worker inchangés (1.31.1, 1.6.0) ; **borgHelper ≥ 1.0.230** conseillé. Le serveur lit `Version=` du
+`borgHelper` qu'il lance (`BORGHELPER_BIN`) : à partir de 1.0.230, il ajoute `--sans-suite` à chaque Bkp (la clé rc `AFTER_BKP` ne
+s'applique jamais à un Bkp lancé depuis l'interface) ; plus ancien, il lance le Bkp comme avant. Version illisible et aide muette sur
+`--sans-suite` : Bkp refusé (503) plutôt qu'un Prune enchaîné sans contrôle des droits.
 
 Mêmes options CLI, mêmes variables `BORGHELPERWWW_*`, mêmes routes, mêmes codes HTTP, mêmes en-têtes, même journal
 `[req]` que l'original. Les fichiers sont cherchés relativement à l'emplacement du fichier (liens symboliques résolus),
