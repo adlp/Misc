@@ -17,6 +17,7 @@ dump2dump DUMP [--size] [--include T…] [--exclude T…]
 - `--exclude T…` : ces tables sont retirées du dump.
 - `--exclude-schema T…` : ces tables gardent leur schéma, sans données.
 - `--include-schema T…` : seules ces tables gardent leurs données, les autres n'ont que leur schéma.
+- Combinaisons : `--include` puis `--exclude` choisissent les tables gardées ; sur celles-ci, `--include-schema` et `--exclude-schema` retirent les données. Les vues se filtrent par leur nom comme les tables (une vue non listée dans `--include` est exclue).
 - `--output` : fichier produit (défaut `filtered_dump.sql`, ou `filtered_dump.sql.gz` si l'entrée est compressée). Compression selon l'extension `.gz` de la sortie.
 
 ## mysql-bkpSupervisor

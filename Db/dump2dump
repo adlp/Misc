@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et le lit ligne par ligne."""
@@ -85,21 +85,20 @@ def is_data_line(line):
 
 def filter_tables(sql_lines, included_tables=None, excluded_tables=None, exclude_schema=None, include_schema=None,debug=False):
     """Filtre les tables en fonction des paramètres."""
-    include_mode = bool(included_tables)
-    exclude_mode = bool(excluded_tables)
-
     def decide(table):
-        """'all' (schéma + données), 'schema' (sans données) ou 'none'."""
-        keep_table = (
-            (include_mode and table in included_tables) or
-            (exclude_mode and table not in excluded_tables) or
-            (not include_mode and not exclude_mode)
-        )
-        schema_only_excluded = bool(exclude_schema) and table in exclude_schema
-        schema_only_non_included = bool(include_schema) and table not in include_schema
-        if not (keep_table or schema_only_non_included):
+        """'all' (schéma + données), 'schema' (sans données) ou 'none'.
+
+        --include : toute table non listée est exclue ; --exclude retire en plus.
+        Sur les tables gardées, --include-schema (non listées) et
+        --exclude-schema (listées) ne gardent que le schéma.
+        """
+        if included_tables and table not in included_tables:
             return "none"
-        if schema_only_excluded or schema_only_non_included:
+        if excluded_tables and table in excluded_tables:
+            return "none"
+        if include_schema and table not in include_schema:
+            return "schema"
+        if exclude_schema and table in exclude_schema:
             return "schema"
         return "all"
 

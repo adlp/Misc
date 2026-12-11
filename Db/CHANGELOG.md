@@ -1,5 +1,10 @@
 # Changelog — Db
 
+## dump2dump 1.0.5 — --include exclut tout le reste — 2026-12-11
+
+- `--include` combiné à `--exclude` gardait toutes les tables non exclues (conditions liées par un OU) ; combiné à `--include-schema`, il gardait le schéma des tables non incluses. Désormais : `--include` exclut toute table non listée, `--exclude` retire en plus, puis `--include-schema` / `--exclude-schema` retirent les données des tables gardées.
+- README : règle des combinaisons.
+
 ## dump2dump 1.0.4 — schéma seul : REPLACE et INSERT IGNORE retirés — 2026-12-11
 
 - `--exclude-schema` / `--include-schema` ne retiraient que `INSERT INTO` : les données de `mysqldump --replace` (`REPLACE INTO`) et `--insert-ignore` (`INSERT IGNORE INTO`) restaient. Toutes les formes INSERT/REPLACE sont désormais reconnues.
