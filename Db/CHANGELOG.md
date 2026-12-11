@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## dump2dump 1.0.3 — chaque ligne rattachée à sa table — 2026-12-11
+
+- Les lignes d'en-tête d'une table (`-- Table structure…`, `DROP TABLE IF EXISTS`) étaient rattachées à la table précédente : exclure une table laissait son `DROP` (table supprimée à la restauration sans être recréée) et retirait celui de la suivante.
+- `USE`, `CREATE DATABASE`, `-- Current Database`, routines, événements et pied du dump (`SET …=@OLD_…`) sont toujours conservés, quelle que soit la table qui les précède.
+- Vues (`Temporary/Final view structure`) filtrées par leur nom comme les tables.
+
 ## dump2dump 1.0.2 — fichier absent : arrêt — 2026-12-11
 
 - Fichier d'entrée absent : le message part sur stderr et le script s'arrête en code 1 (il plantait ensuite sur `FileNotFoundError`).

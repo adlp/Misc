@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 def read_sql_dump(file_path):
     """Ouvre un dump SQL (compressé ou non) et le lit ligne par ligne."""
@@ -31,36 +31,84 @@ def get_table_sizes(sql_lines):
 
     return tables, total_size
 
+# Lignes qui n'appartiennent à aucune table : toujours conservées.
+GLOBAL_RE = re.compile(
+    r"^(-- Current Database: |CREATE DATABASE |USE `"
+    r"|-- Dumping (routines|events) for database "
+    r"|-- Dump completed"
+    r"|/\*!\d+ SET \w+\s*=\s*@OLD_)"
+)
+# Lignes qui ouvrent (ou poursuivent) le bloc d'une table ou d'une vue.
+TABLE_RE = re.compile(
+    r"^(?:-- (?:Table structure|Dumping data|Temporary (?:view|table) structure|Final view structure)"
+    r" for (?:table|view) "
+    r"|DROP TABLE IF EXISTS "
+    r"|/\*!50001 DROP (?:VIEW|TABLE) IF EXISTS "
+    r"|CREATE TABLE "
+    r"|LOCK TABLES "
+    r"|INSERT INTO "
+    r")`([^`]+)`"
+)
+
+def classify(sql_lines):
+    """Rattache chaque ligne à sa table (ou à None pour les lignes globales).
+
+    Les lignes vides et les commentaires sans nom de table sont rattachés
+    à la ligne significative qui les suit (en-tête de bloc mysqldump).
+    """
+    current = None
+    pending = []
+    for line in sql_lines:
+        stripped = line.strip()
+        if not stripped or (stripped.startswith("--") and not TABLE_RE.match(stripped)
+                            and not GLOBAL_RE.match(stripped)):
+            pending.append(line)
+            continue
+        if GLOBAL_RE.match(stripped):
+            current = None
+        else:
+            match = TABLE_RE.match(stripped)
+            if match:
+                current = match.group(1)
+        for p in pending:
+            yield current, p
+        pending = []
+        yield current, line
+    for p in pending:
+        yield None, p
+
+def is_data_line(line):
+    return line.lstrip().startswith("INSERT INTO")
+
 def filter_tables(sql_lines, included_tables=None, excluded_tables=None, exclude_schema=None, include_schema=None,debug=False):
     """Filtre les tables en fonction des paramètres."""
-    filtered_sql = []
     include_mode = bool(included_tables)
     exclude_mode = bool(excluded_tables)
-    exclude_schema_mode = bool(exclude_schema)
-    include_schema_mode = bool(include_schema)
-    
-    current_table = None
-    keep_table = True
-    keeping_schema_only = False
-    keeping_only_schema_of_non_included = False
 
-    for line in sql_lines:
-        match = re.match(r"CREATE TABLE `(.+?)`", line)
-        if match:
-            current_table = match.group(1)
-            keep_table = (
-                (include_mode and current_table in included_tables) or
-                (exclude_mode and current_table not in excluded_tables) or
-                (not include_mode and not exclude_mode)
-            )
-            keeping_schema_only = exclude_schema_mode and current_table in exclude_schema
-            keeping_only_schema_of_non_included = include_schema_mode and current_table not in include_schema
+    def decide(table):
+        """'all' (schéma + données), 'schema' (sans données) ou 'none'."""
+        keep_table = (
+            (include_mode and table in included_tables) or
+            (exclude_mode and table not in excluded_tables) or
+            (not include_mode and not exclude_mode)
+        )
+        schema_only_excluded = bool(exclude_schema) and table in exclude_schema
+        schema_only_non_included = bool(include_schema) and table not in include_schema
+        if not (keep_table or schema_only_non_included):
+            return "none"
+        if schema_only_excluded or schema_only_non_included:
+            return "schema"
+        return "all"
 
-        if keep_table or keeping_only_schema_of_non_included:
-            if keeping_schema_only or keeping_only_schema_of_non_included:
-                if line.strip().startswith("INSERT INTO"):
-                    continue  # Exclut uniquement les données
+    filtered_sql = []
+    for table, line in classify(sql_lines):
+        if table is None:
             filtered_sql.append(line)
+            continue
+        mode = decide(table)
+        if mode == "none" or (mode == "schema" and is_data_line(line)):
+            continue
+        filtered_sql.append(line)
 
     return filtered_sql
 
