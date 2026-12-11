@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## dump2dump 1.0.10 — --debug utile, aide sans action — 2026-12-11
+
+- `--debug` affiche sur stderr le sort de chaque table (`all`, `schema`, `none`) ; le paramètre n'était pas utilisé.
+- Sans `--size` ni option de filtre, le script ne faisait rien en silence : message + aide sur stderr, code 2.
+- README : `--debug` et cas sans action.
+
 ## dump2dump 1.0.9 — CREATE TABLE IF NOT EXISTS et base.table reconnus — 2026-12-11
 
 - Noms de table reconnus aussi dans `CREATE TABLE IF NOT EXISTS`, sous la forme ``base`.`table`` (le préfixe de base est ignoré pour le filtre) et avec un backtick échappé (````).
