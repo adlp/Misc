@@ -55,6 +55,12 @@ inutilisable : `borgHelper` est lancé normalement, sans cache.
 s'applique jamais à un Bkp lancé depuis l'interface) ; plus ancien, il lance le Bkp comme avant. Version illisible et aide muette sur
 `--sans-suite` : Bkp refusé (503) plutôt qu'un Prune enchaîné sans contrôle des droits.
 
+**UI 1.32.0** (sans nouvelle version de `borgHelperWWW`, version autonome 1.40.0 inchangée) : déposer `borgHelperWWW_ui.html` 1.32.0
+avec **borgHelper ≥ 1.0.231** conseillé. Le gain d'un Prune y est calculé depuis la mesure prise juste avant `borg prune`
+(`before_unique_csize` de `RepoHistory -j`) ; avec un `borgHelper` plus ancien, ce champ manque et l'UI garde l'ancien calcul
+(taille de la mesure précédente moins taille après le Prune), faux sur un dépôt partagé : un gain négatif y devient une croix
+« gain inconnu » au lieu d'une barre négative.
+
 Mêmes options CLI, mêmes variables `BORGHELPERWWW_*`, mêmes routes, mêmes codes HTTP, mêmes en-têtes, même journal
 `[req]` que l'original. Les fichiers sont cherchés relativement à l'emplacement du fichier (liens symboliques résolus),
 exactement comme avant. Lancé depuis `Borg/dist/` du dépôt (sans `borgHelper` à côté), le fichier retombe sur
