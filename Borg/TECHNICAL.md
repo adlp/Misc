@@ -374,7 +374,10 @@ Peuplée par `IndexSnap` (`-S`) et en fin d'`Index` normal.
 Statistiques globales du dépôt borg dans le temps (niveau cache, pas par archive) — historique, une
 ligne par événement (`id INTEGER PRIMARY KEY AUTOINCREMENT`, jamais écrasée).  
 Colonnes : `id`, `nick`, `op` (`'bkp'|'prune'|'index'`), `unique_csize` (taille dédupliquée totale du dépôt),
-`total_size`, `total_csize`, `updated_at`.  
+`total_size`, `total_csize`, `updated_at`, `before_unique_csize` (1.0.231, story 101 : `unique_csize` du dépôt mesuré par `borg info --json` **avant**
+`borg prune`, sous le verrou de priorité, sur la ligne `op='prune'` seulement ; NULL = inconnu — autres opérations, lignes d'avant, mesure d'avant en échec
+(`[WARN]`, Prune inchangé) ; gain du Prune = `before_unique_csize − unique_csize`). Ajout pur par introspection (`_REPO_STATS_ADDED_COLS`, `ensure_history_db`, sous verrou
+`BEGIN IMMEDIATE`) : `HISTORY_DB_SCHEMA_VERSION` inchangée ; un binaire d'avant sur une base neuve n'insère que les colonnes qu'il connaît.  
 Peuplée par `Bkp` (`op='bkp'`, depuis `cache.stats` du JSON `borg create --json`, zéro appel borg
 supplémentaire) et par `Prune` réel (`op='prune'`, appel léger `borg info --json` fait **après**
 `compact --cleanup-commits` — l'étape qui libère réellement l'espace, jamais juste après `prune --stats`,
@@ -572,6 +575,7 @@ erDiagram
         INTEGER total_size
         INTEGER total_csize
         TEXT updated_at
+        INTEGER before_unique_csize "1.0.231 : mesure avant borg prune (op=prune)"
     }
 
     repo_archive {
@@ -4344,7 +4348,7 @@ rien appelé, laissée absente — `clear_cache_nick` (`_db_absent`) et `_cleanu
 pas. Limites : base supprimée entre la sonde et l'écrivain -> recréée (même fenêtre que `_cleanup_index_after_prune`) ;
 migrer une ancienne `diff.db` existante peut créer `history.db` avant borg (`_migrate_to_history`). Gain
 (`store_repo_stats`, crée `history.db`) seulement si `_borg_ok(rp)` et `_borg_ok(rb)` (prune et compact) — sinon `borg info`
-n'est pas lancé (avant : gain enregistré après un échec si `borg info` répondait).
+n'est pas lancé (avant : gain enregistré après un échec si `borg info` répondait). Depuis 1.0.231 deux `borg info --json` par Prune réel : « avant » (`_prune_measure_before`, sous le verrou de priorité, après `wait_index_idle`, jamais en `--dry-run`, lancé même si `borg prune` échoue ensuite, sans effet écrit) et « après » compact (inchangé). Limites : le verrou de priorité est par nick — un Bkp d'un autre nick du dépôt peut passer entre les deux mesures (avant < après : l'UI affiche une croix « gain inconnu (Bkp concurrent ?) », jamais une barre négative ; données brutes rangées telles que mesurées) ; le gain inclut ce que libère le `compact` de ce passage (segments laissés par un autre nick, p. ex. un Prune d'un autre nick sans compact) ; coût sur dépôt distant (ssh) et après désynchronisation du cache borg : non mesuré.
 **Dépôt absent / borg en échec (1.0.172, A60)** : `BorgHelper._borg_fail_msg` (dépôt local introuvable `repoLocalAbsent` ->
 « ⚠ dépôt absent (BORG_REPO) », sinon « borg <cmd> a échoué : … »), `_borg_stop` (message ou `{'error'}` en `-j`, code 2),
 `_lastbkp_or_stop` (appelants stricts de `getlastbkp` : DiffBkp, Restore/`listperms`, Mount) ; `getlastbkp` garde son

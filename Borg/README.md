@@ -1550,8 +1550,13 @@ illisible : arrêt avant tout appel borg, comme avant. Depuis 1.0.200, un nick s
 (avant : créées vides avant le premier appel borg, même en échec) ; une base existante est traitée comme avant (sa
 migration peut créer `history.db`) ; une base supprimée pendant le court instant entre le test et la mise à jour peut être
 recréée. Le gain n'est enregistré dans `history.db` qu'après un `borg prune` et un `borg compact` réussis (code 0 ou 1) :
-borg en échec -> ni `borg info`, ni base créée (avant : gain « prune » enregistré, et `history.db` créée, si `borg info`
-répondait encore).
+borg en échec -> aucune mesure d'après, aucune ligne `prune`, aucune base créée (avant : gain « prune » enregistré, et `history.db` créée, si `borg info`
+répondait encore). Depuis 1.0.231, le `borg info` d'**avant** est lancé même si `borg prune` échoue ensuite (il précède `borg prune`) : sans effet écrit, au plus un `[WARN]`.  
+**Gain du Prune** (1.0.231, story 101) : un `borg info --json` du dépôt est aussi lancé **avant** `borg prune` (sous le verrou de priorité, jamais en `--dry-run`) ;
+son `unique_csize` est rangé sur la même ligne `repo_stats` `op='prune'` (colonne `before_unique_csize`) — gain = avant − après, propre au Prune
+(avant : « mesure précédente du nick − mesure du Prune », négative sur un dépôt partagé par plusieurs nicks, pour un nick externe ou après un Bkp non mesuré).
+Mesure d'avant en échec : `[WARN]` sur stderr, `before_unique_csize` NULL (gain inconnu), le Prune continue et son code est inchangé.
+**Coût** : un `borg info --json` de plus par Prune réel — mesuré 0,88 s (médiane de 7 essais, dépôt local du bac, borg 1.2.6) pour un Prune complet de 3,9 s ; dépôt distant (ssh) : non mesuré (un aller-retour de plus). Limites : le verrou de priorité est par nick — un Bkp d'un autre nick du dépôt peut passer entre les deux mesures (avant < après : l'UI affiche une croix « gain inconnu (Bkp concurrent ?) », jamais une barre négative ; données brutes rangées telles que mesurées) ; le gain inclut ce que libère le `compact` de ce passage (segments laissés par un autre nick, p. ex. un Prune d'un autre nick sans compact) ; coût sur dépôt distant (ssh) et après désynchronisation du cache borg : non mesuré. Un Bkp concurrent d'un autre nick plus petit que ce que le Prune libère n'est pas détecté : le gain est alors sous-estimé, sans croix (seul avant < après est signalé). Un `borg info` qui sort en code 1 (avertissement) ajoute une ligne `[WARN]`, avant et/ou après le Prune.
 
 ---
 
@@ -2671,7 +2676,9 @@ borgHelper -c ArchiveHistory -n mon-serveur -j    # historique archive_stats (pa
 SQLite), contrairement à `archive_date` d'`ArchiveHistory` (heure locale de borg). `history.db` sans table `repo_stats` (fichier vide,
 en-tête seul, vue seule) : `rows: []` (1.0.176 ; avant : `{"error": … no such table}`).
 Depuis 1.0.192 : `baseline` — dernière mesure d'avant la fenêtre `STATS_RETENTION_MONTHS` (la plus récente par `updated_at`, `id` en départage — story 106), même forme
-qu'une ligne de `rows`, **hors** `rows` ; `null` s'il n'y en a pas (aucune mesure, ou toutes dans la fenêtre). La purge à
+qu'une ligne de `rows`, **hors** `rows` ; `null` s'il n'y en a pas (aucune mesure, ou toutes dans la fenêtre). Depuis 1.0.231 chaque ligne porte aussi
+`before_unique_csize` : `unique_csize` du dépôt mesuré **avant** `borg prune` (ligne `op='prune'` faite par 1.0.231 ou plus) ; `null` partout ailleurs (autres opérations, Prune
+d'avant, mesure d'avant en échec) — gain du Prune = `before_unique_csize − unique_csize` quand elle existe. La purge à
 l'écriture la garde (une seule par nick). Elle sert à chiffrer le gain d'un Prune qui ouvre la fenêtre (l'UI ne la dessine
 jamais) ; rien n'est calculé côté serveur.
 
@@ -4183,6 +4190,8 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
      **Premier Prune** (UI ≥ 1.24.0, borgHelper ≥ 1.0.192) : un Prune sans mesure précédente dans la fenêtre a désormais son
      gain, tiré de `baseline` de `RepoHistory` ; sans aucune mesure antérieure (`baseline` nulle, ou borgHelper plus ancien),
      il est marqué d'une croix sans barre, infobulle et ligne sous le graphique « gain inconnu : aucune mesure précédente ».
+     **Gain d'un Prune** (UI ≥ 1.32.0, story 101) : `before_unique_csize − unique_csize` quand la ligne porte la mesure d'avant (borgHelper ≥ 1.0.231 : jamais négatif sur un
+     dépôt partagé) ; avant < après (Bkp concurrent d'un autre nick entre les deux mesures) : croix sans barre « gain inconnu (Bkp concurrent ?) » ; ligne ancienne : calcul d'avant (mesure précédente − Prune), mais un résultat négatif devient une croix sans barre « gain inconnu (Bkp d'un autre nick ?) ». La légende des croix est générique (« gain inconnu »), la cause précise est dans l'infobulle et la ligne sous le graphique.
 
 **Icône du site** (borgHelperWWW ≥ 1.22.0) : un fichier `favicon.ico` posé à côté de
 `borgHelperWWW_ui.html` (sinon à côté de `borgHelperWWW`) est servi sur `/favicon.ico`, sans clé API —

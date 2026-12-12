@@ -567,6 +567,7 @@ ${grab('_safeRender')}
 ${grab('_errLine')}
 ${grab('respError')}
 ${grab('_parseHistoryResponse')}
+${grab('_pruneGain')}
 ${grab('_renderRepoSizeAndPruneGainCharts')}
 ${grab('_fadeFor')}
 ${grab('_renderArchiveSizeChart')}
@@ -742,6 +743,43 @@ ${grab('_renderArchiveExtraChart')}
   }
   resp={'/repohistory':ok(repoRows),'/archivehistory':ok(archRows(1))}; built.length=0; await tryLoad();
   eq('note « gain inconnu » retirée au rechargement suivant (Prune précédé d\'une mesure)',[pgNote(),cfgOf('chartPruneGain').data.datasets.length],[null,1]);
+  // Story 101 : gain d'un Prune = before_unique_csize - unique_csize (mesure d'avant borg prune) ; ligne ancienne : calcul d'avant, mais
+  // un résultat négatif devient un point « gain inconnu (Bkp d'un autre nick ?) », jamais une barre négative.
+  {
+    const mk=(prune)=>[{id:1,op:'bkp',unique_csize:1080,total_size:1,total_csize:1,updated_at:'2026-09-01 08:00:00'},
+                       Object.assign({id:2,op:'prune',total_size:1,total_csize:1,updated_at:'2026-09-02 08:30:00'},prune)];
+    const run101=async(prune)=>{ resp={'/repohistory':ok(mk(prune)),'/archivehistory':ok(archRows(1))}; built.length=0;
+      const e=await tryLoad(); const g=cfgOf('chartPruneGain'); return [e,g.data.datasets.map(d=>[d.type||'bar',d.data.map(p=>p.y)]),pgNote()]; };
+    eq('101 : dépôt partagé, Prune sans suppression (avant = après, Bkp d\'un autre nick entre-temps) : barre de gain 0, jamais négative',
+       await run101({unique_csize:3002446,before_unique_csize:3002446}),[null,[['bar',[0]]],null]);
+    eq('101 : Prune qui libère 3 Mo propres au nick : gain = avant - après, même si la ligne précédente du nick est plus petite',
+       await run101({unique_csize:3000,before_unique_csize:3003000}),[null,[['bar',[3000000]]],null]);
+    eq('101 : ligne ancienne (sans mesure d\'avant), calcul négatif : point « gain inconnu (Bkp d\'un autre nick ?) », aucune barre',
+       await run101({unique_csize:3002446}),[null,[['bar',[]],['line',[0]]],'Prune du '+fmtLocal(globalThis.Date.UTC(2026,8,2,8,30))+' : gain inconnu (Bkp d\'un autre nick ?).']);
+    // #1/#2/#8 : avant < après (Bkp concurrent d'un autre nick) = croix, jamais de barre négative ; légende générique, cause dans l'infobulle et la note
+    const tips=async(rowsX)=>{ resp={'/repohistory':ok(rowsX),'/archivehistory':ok(archRows(1))}; built.length=0;
+      const e=await tryLoad(); const g=cfgOf('chartPruneGain'), cb=g.options.plugins.tooltip.callbacks, ds=g.data.datasets;
+      return [e,ds.map(d=>[d.type||'bar',d.data.map(p=>p.y)]),ds[1]?ds[1].label:null,
+              ds[1]?ds[1].data.map((_p,i)=>cb.label({datasetIndex:1,dataIndex:i,parsed:{y:0}})):[],pgNote()]; };
+    const N1='Prune : gain inconnu (Bkp concurrent ?)', N2='Prune : gain inconnu (Bkp d\'un autre nick ?)', N3='Prune : gain inconnu : aucune mesure précédente';
+    const tm=t=>fmtLocal(globalThis.Date.UTC(2026,8,t,8,30));
+    eq('101 : before < after (Bkp concurrent) : croix, légende générique, infobulle et note « Bkp concurrent ? », aucune barre',
+       await tips(mk({unique_csize:3002446,before_unique_csize:1000})),
+       [null,[['bar',[]],['line',[0]]],'Prune (gain inconnu)',[N1],'Prune du '+tm(2)+' : gain inconnu (Bkp concurrent ?).']);
+    eq('101 : cause « ligne ancienne négative » : légende générique, infobulle « autre nick »',
+       await tips(mk({unique_csize:3002446})),[null,[['bar',[]],['line',[0]]],'Prune (gain inconnu)',[N2],'Prune du '+tm(2)+' : gain inconnu (Bkp d\'un autre nick ?).']);
+    // fenêtre mêlée : sans mesure précédente (baseline absente), ancienne négative, concurrent, puis une barre
+    const mixed=[{id:1,op:'prune',unique_csize:10,total_size:1,total_csize:1,updated_at:'2026-09-01 08:30:00'},
+                 {id:2,op:'bkp',unique_csize:5,total_size:1,total_csize:1,updated_at:'2026-09-02 08:30:00'},
+                 {id:3,op:'prune',unique_csize:50,total_size:1,total_csize:1,updated_at:'2026-09-03 08:30:00'},
+                 {id:4,op:'prune',unique_csize:60,before_unique_csize:20,total_size:1,total_csize:1,updated_at:'2026-09-04 08:30:00'},
+                 {id:5,op:'prune',unique_csize:30,before_unique_csize:90,total_size:1,total_csize:1,updated_at:'2026-09-05 08:30:00'}];
+    eq('101 : fenêtre mêlée (aucune mesure, négative ancienne, concurrent, barre) : légende générique, trois infobulles de causes, une barre',
+       await tips(mixed),[null,[['bar',[60]],['line',[0,0,0]]],'Prune (gain inconnu)',[N3,N2,N1],
+        'Prune du '+tm(1)+' : gain inconnu : aucune mesure précédente. Prune du '+tm(3)+' : gain inconnu (Bkp d\'un autre nick ?). Prune du '+tm(4)+' : gain inconnu (Bkp concurrent ?).']);
+    eq('101 : ligne ancienne, calcul positif : barre comme avant',await run101({unique_csize:80}),[null,[['bar',[1000]]],null]);
+    eq('101 : before_unique_csize null (mesure d\'avant en échec) = ligne ancienne',await run101({unique_csize:80,before_unique_csize:null}),[null,[['bar',[1000]]],null]);
+  }
   // Date illisible : ligne hors de l'axe, graphique dessiné, jamais d'exception ; même updated_at : deux points.
   const badRepo=[{op:'bkp',unique_csize:1,updated_at:''},{op:'bkp',unique_csize:2,updated_at:'2026-09-01 08:00:00'},
                  {op:'index',unique_csize:3,updated_at:'2026-09-01 08:00:00'},{op:'bkp',unique_csize:4,updated_at:'pas une date'},
@@ -902,6 +940,7 @@ ${grab('_hideChartMsg')}
 ${grab('_errLine')}
 ${grab('respError')}
 ${grab('_parseHistoryResponse')}
+${grab('_pruneGain')}
 ${grab('_renderRepoSizeAndPruneGainCharts')}
 ${grab('_fadeFor')}
 ${grab('_renderArchiveSizeChart')}

@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.230"
+Version="1.0.231"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -4651,7 +4651,8 @@ _HISTORY_SCHEMA="""
         unique_csize   INTEGER,
         total_size     INTEGER,
         total_csize    INTEGER,
-        updated_at     TEXT DEFAULT (datetime('now'))
+        updated_at     TEXT DEFAULT (datetime('now')),
+        before_unique_csize INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_rstats_nick ON repo_stats(nick, id);
     CREATE TABLE IF NOT EXISTS bkp_status (
@@ -4772,6 +4773,9 @@ _CHART_FIELDS=('duration','original_size','compressed_size','deduplicated_size',
 # (_CHART_ADDED_COLS) à une base d'avant ; ajout pur, HISTORY_DB_SCHEMA_VERSION inchangée
 _CHART_ADDED_COLS={'files_approx':'INTEGER'}
 _REPO_ARCHIVE_ADDED_COLS={'archive_end':'TEXT','measure_failed_at':'TEXT','covered_at':'TEXT'}   # 1.0.229 (revue 2) : ajoutées à un repo_archive d'une version de travail d'avant
+# before_unique_csize (1.0.231, story 101) : unique_csize du dépôt mesuré AVANT `borg prune` (ligne op='prune' seulement ; NULL = inconnu :
+# ligne d'avant, mesure en échec, autres opérations) — gain du Prune = before_unique_csize - unique_csize ; ajout pur, schéma inchangé
+_REPO_STATS_ADDED_COLS={'before_unique_csize':'INTEGER'}
 _REPO_MEASURE_MAX=20   # 1.0.229 (story 123a, revue 1) : `borg info` des archives étrangères au plus par appel d'index() (reprise à l'Index suivant)
 
 # ── Dépôts externes (1.0.142, story 5, spine AD-11/AD-12) ────────────────────────────────────────────────────────
@@ -7369,6 +7373,20 @@ class BorgHelperDB:
                     except BaseException:
                         if conn.in_transaction: conn.rollback()
                         raise
+                # 1.0.231 (story 101) : repo_stats d'avant -> before_unique_csize ajoutée sous verrou (un seul l'ajoute)
+                if not set(_REPO_STATS_ADDED_COLS)<={r[1] for r in conn.execute("PRAGMA table_info(repo_stats)")}:
+                    if conn.in_transaction: conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row=conn.execute("SELECT value FROM db_meta WHERE key='schema_version'").fetchone()
+                        if not (row and str(row[0]).isdigit() and int(row[0])>HISTORY_DB_SCHEMA_VERSION):
+                            cols=[r[1] for r in conn.execute("PRAGMA table_info(repo_stats)").fetchall()]
+                            for col,typ in _REPO_STATS_ADDED_COLS.items():
+                                if col not in cols: conn.execute(f"ALTER TABLE repo_stats ADD COLUMN {col} {typ}")
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction: conn.rollback()
+                        raise
                 self._check_set_meta(conn,HISTORY_DB_SCHEMA_VERSION,path)
                 conn.commit()
             finally: conn.close()
@@ -8494,7 +8512,7 @@ class BorgHelperDB:
             return months if months>=1 else 13
         except (TypeError,ValueError): return 13
 
-    def store_repo_stats(self,nick,op,unique_csize,total_size,total_csize,db_path=None):
+    def store_repo_stats(self,nick,op,unique_csize,total_size,total_csize,db_path=None,before_unique_csize=None):
         """Ajoute une mesure repo_stats (Bkp/Prune/Index) puis purge les mesures d'avant STATS_RETENTION_MONTHS.
         1.0.192 (story 67, D034) : la purge épargne la plus récente d'avant la fenêtre (story 106 : par updated_at, id en départage) — mesure de base
         que RepoHistory -j rend à part (`baseline`) pour chiffrer le gain d'un premier Prune ; jamais plus d'une par nick."""
@@ -8503,8 +8521,12 @@ class BorgHelperDB:
         def _do():
             conn=_open_db(db_path,nick=None,role='write')
             try:
-                conn.execute("INSERT INTO repo_stats (nick,op,unique_csize,total_size,total_csize,updated_at) VALUES (?,?,?,?,?,datetime('now'))",
-                             (nick,op,unique_csize,total_size,total_csize))
+                if before_unique_csize is None:
+                    conn.execute("INSERT INTO repo_stats (nick,op,unique_csize,total_size,total_csize,updated_at) VALUES (?,?,?,?,?,datetime('now'))",
+                                 (nick,op,unique_csize,total_size,total_csize))
+                else:   # 1.0.231 (story 101) : mesure d'avant `borg prune` (op='prune'), rangée sur la même ligne
+                    conn.execute("INSERT INTO repo_stats (nick,op,unique_csize,total_size,total_csize,updated_at,before_unique_csize) VALUES (?,?,?,?,?,datetime('now'),?)",
+                                 (nick,op,unique_csize,total_size,total_csize,before_unique_csize))
                 # un seul 'now' pour la purge et la base épargnée (même instruction) ; cette base est celle que lit repo_history
                 old=f"nick=? AND updated_at < datetime('now','-{int(months)} months')"
                 conn.execute(f"DELETE FROM repo_stats WHERE {old} AND id <> (SELECT id FROM repo_stats WHERE {old} ORDER BY updated_at DESC, id DESC LIMIT 1)",
@@ -11984,6 +12006,18 @@ class BorgHelper:
             try: self.db.store_bkp_status_safety_net(nick,run_id,bkp_status_db)
             finally: self.db.clear_bkp_marker(nick,run_id)   # 1.0.183 (story 50, revue 2) : en dernier, la ligne est close
 
+    def _prune_measure_before(self,nick,debug=0):
+        """1.0.231 (story 101) : unique_csize du dépôt (borg info --json) avant borg prune, ou None (échec dit en [WARN], Prune inchangé)."""
+        try:
+            rbi=self.borg.boex(nick,['info','--json'],debug=debug)
+            self.borg._boex_check_stdout(rbi,nick,'borg info')
+            v=rbi['stdout'][0].get('cache',{}).get('stats',{}).get('unique_csize')
+            if v is None: raise ValueError("unique_csize absent")
+            return v
+        except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError) as e:
+            printer(f"[WARN] {nick}: mesure du dépôt avant borg prune impossible ({_etn(e,' : ')}) — gain du Prune inconnu")
+            return None
+
     def prune(self,nick,dryrun=False,debug=0):
         cfg=self.borg.cfgreaded(nick,debug=debug)
         # 1.0.142 : sans filtre, borg prune élaguerait toutes les archives du dépôt, celles des autres hôtes comprises.
@@ -12009,6 +12043,10 @@ class BorgHelper:
         try:
             # 1.0.141 (AD-4 amendé) : comme Bkp/Restore, attend qu'un Index en cours se mette en pause.
             self.db.wait_index_idle(nick)
+            # 1.0.231 (story 101) : unique_csize du dépôt AVANT borg prune, sous le verrou de priorité — le gain du Prune est avant - après
+            # (jamais « après - mesure précédente du nick », faux sur un dépôt partagé ou Bkp non mesuré). Échec : NULL (gain inconnu),
+            # [WARN], le Prune continue. Jamais en --dry-run (rien n'est supprimé, rien n'est mesuré après).
+            before=None if dryrun else self._prune_measure_before(nick,debug=debug)
             cmd=['prune']
             for i in list(cfg.keys()):
                 if 'KEEP_DAILY'==i: cmd.extend(['--keep-daily',cfg[i]])
@@ -12036,7 +12074,7 @@ class BorgHelper:
                             self.borg._boex_check_stdout(rbi,nick,'borg info')
                             cst=rbi['stdout'][0].get('cache',{}).get('stats',{})
                             if cst.get('unique_csize') is not None:
-                                self.db.store_repo_stats(nick,'prune',cst['unique_csize'],cst.get('total_size'),cst.get('total_csize'))
+                                self.db.store_repo_stats(nick,'prune',cst['unique_csize'],cst.get('total_size'),cst.get('total_csize'),before_unique_csize=before)
                         except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError): pass
                     # 1.0.172 (revue story 35) : borg prune en échec (>= 2, ou tué : < 0) -> SON résultat (avant : celui de compact,
                     # code 0 si compact réussissait) ; « cmd » : commande citée par le message de main
@@ -14443,8 +14481,10 @@ class BorgHelper:
                 try:
                     # 1.0.192 (story 67) : borne calculée une fois — rows (>=) et baseline (<) jamais d'accord sur une même ligne
                     cut=conn.execute(f"SELECT datetime('now','-{int(months)} months')").fetchone()[0]
-                    sel="SELECT id,op,unique_csize,total_size,total_csize,updated_at FROM repo_stats WHERE nick=? "
-                    row=lambda r: {'id':r[0],'op':r[1],'unique_csize':r[2],'total_size':r[3],'total_csize':r[4],'updated_at':r[5]}
+                    # 1.0.231 (story 101) : before_unique_csize (mesure d'avant borg prune) ; history.db d'avant sans la colonne -> null
+                    hb='before_unique_csize' in [r[1] for r in conn.execute("PRAGMA table_info(repo_stats)")]
+                    sel="SELECT id,op,unique_csize,total_size,total_csize,updated_at,"+('before_unique_csize' if hb else 'NULL')+" FROM repo_stats WHERE nick=? "
+                    row=lambda r: {'id':r[0],'op':r[1],'unique_csize':r[2],'total_size':r[3],'total_csize':r[4],'updated_at':r[5],'before_unique_csize':r[6]}
                     rows=[row(r) for r in conn.execute(sel+"AND updated_at >= ? ORDER BY updated_at, id",(nick,cut)).fetchall()]
                     b=conn.execute(sel+"AND updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT 1",(nick,cut)).fetchone()
                     baseline=row(b) if b else None
@@ -35962,7 +36002,7 @@ print(json.dumps(dict(pw=pw)))
                 with mock.patch.object(b.borg,'boex',fake): r=_wk_run(lambda: b.prune('pn'))
                 ret=r[2] if isinstance(r[2],dict) else {}
                 left=sorted(os.listdir(os.path.join(d2,'cache')))
-                res[lbl]=(ret.get('exitcode')==2 and ret.get('cmd')==cmd and 'compact' in seen and 'info' not in seen and left==[],ret.get('exitcode'),seen,left)
+                res[lbl]=(ret.get('exitcode')==2 and ret.get('cmd')==cmd and seen==['info','prune','compact'] and left==[],ret.get('exitcode'),seen,left)
             ok=all(v[0] for v in res.values())
             if not ok: print(f"  {res}")
             return ok
@@ -35989,10 +36029,10 @@ print(json.dumps(dict(pw=pw)))
                  'stats':sorted(r[0] for r in _q(p,"SELECT archive FROM archive_stats WHERE nick='pe'")),
                  'cache':_q(cp,"SELECT count(*) FROM cachejsonboexlm",one=True),
                  'cache_ver':_q(cp,"SELECT value FROM db_meta WHERE key='borghelper_version'",one=True),
-                 'gain':_q(b.db.get_history_db('pe'),"SELECT op,unique_csize FROM repo_stats WHERE nick='pe'"),'borg':seen}
+                 'gain':_q(b.db.get_history_db('pe'),"SELECT op,unique_csize,before_unique_csize FROM repo_stats WHERE nick='pe'"),'borg':seen}
             want={'code':(None,0),'version':(str(DIFF_DB_SCHEMA_VERSION),),'stats':['b'],'cache':(0,),'cache_ver':(Version,),
-                  'gain':[('prune',111)]}
-            ok=all(res[k]==v for k,v in want.items()) and seen[:2]==['prune','compact'] and 'info' in seen
+                  'gain':[('prune',111,111)]}
+            ok=all(res[k]==v for k,v in want.items()) and seen[:3]==['info','prune','compact'] and seen[-1]=='info'
             bad={}
             absent=lambda x: not any(os.path.exists(x+sfx) for sfx in ('','-wal','-shm'))
             for kind,path,sib in (('cache',b.db.get_cache_db('pk'),b.db.get_diff_db('pk')),('diff',b.db.get_diff_db('pk'),b.db.get_cache_db('pk'))):
@@ -36036,9 +36076,10 @@ print(json.dumps(dict(pw=pw)))
                 ret=o[2] if isinstance(o[2],dict) else {}
                 made=[x+s for x in (p,cp) for s in ('','-wal','-shm') if os.path.exists(x+s)]
                 runs.append((o[1],ret.get('exitcode'),made,had_hist,list(seen),o[0][-200:]))
-            gain=_q(h,"SELECT op,unique_csize FROM repo_stats WHERE nick='pn'") if os.path.exists(h) else None
-            ok=(all(r[0] is None and r[1]==0 and r[2]==[] and r[4][:2]==['prune','compact'] and 'info' in r[4] for r in runs)
-                and runs[0][3] is False and runs[1][3] is True and 'list' in runs[1][4] and gain==[('prune',111)]*4
+            gain=_q(h,"SELECT op,unique_csize,before_unique_csize FROM repo_stats WHERE nick='pn'") if os.path.exists(h) else None
+            # 1.0.231 (story 101) : borg info AVANT borg prune (1er appel), puis celui d'après compact (dernier)
+            ok=(all(r[0] is None and r[1]==0 and r[2]==[] and r[4][:3]==['info','prune','compact'] and r[4][-1]=='info' for r in runs)
+                and runs[0][3] is False and runs[1][3] is True and 'list' in runs[1][4] and gain==[('prune',111,111)]*4
                 and dry==([],None,['prune']))
             if not ok: print(f"  {runs} ; gain {gain} ; dry-run {dry}")
             return ok
@@ -41711,6 +41752,112 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data,env=env).returncode)
             ops=[o for o,_u,_t in rows]
             if ops!=['bkp','bkp','prune']: print(f"  repo_stats : {rows}")
             return ops==['bkp','bkp','prune'] and all(u and t for _o,u,t in rows) and meas_ok
+        def _s101_gain_prune():
+            """1.0.231 (story 101) : gain du Prune sur un VRAI dépôt borg (wrapper BORG_EXE). Dépôt partagé repo-ab (sa, sb) : Bkp sa, Bkp sb (+3 Mo
+            aléatoires), Prune sa qui ne supprime rien -> ligne prune avec before_unique_csize == unique_csize (gain 0) alors que « mesure
+            précédente du nick − Prune » (calcul d'avant) est négative ; RepoHistory -j expose la colonne. Dépôt propre sc : Bkp (3 Mo), fichier
+            retiré, Bkp, Prune qui supprime la 1re archive -> gain ≈ 3 Mo ; dépôt sd/se partagé : Prune qui supprime 3 Mo propres à sd pendant que se
+            existe -> gain ≈ 3 Mo. Mesure d'avant en échec (borg info -> code 2, 1er appel) : [WARN], before NULL, Prune réussi (code 0), ligne écrite.
+            Ancienne history.db (repo_stats sans la colonne) : colonne ajoutée, ancienne ligne NULL, RepoHistory -j null ; INSERT « d'ancien binaire »
+            sans la colonne accepté. --dry-run : aucune mesure ni ligne."""
+            d=os.path.join(tmp,'s101'); os.makedirs(d); errs=[]
+            bb=os.path.join(d,'borgbase'); w=os.path.join(d,'borgw'); _rb_wrapper(w,bb); fq=socket.getfqdn()
+            rc=os.path.join(d,'rc'); nicks={'sa':'repo-ab','sb':'repo-ab','sc':'repo-c','sd':'repo-de','se':'repo-de','sf':'repo-f'}
+            txt=f"[DEFAULT]\nCACHE_DIR={os.path.join(d,'cache')}\nSTORAGE_ALERT=off\nSTORAGE_ALERT_DAYS=0\nBORG_EXE={w}\nBORG_PASSPHRASE=pw-101\nSER_NAME=h\nSER_LOGIN=x\nDB_ENCRYPT=false\nEXCLUDE=--exclude-caches\nKEEP_DAILY=1\n"
+            for n,r in nicks.items():
+                os.makedirs(os.path.join(d,'src'+n)); txt+=f"\n[{n}]\nBORG_REPO={os.path.join(d,r)}\nGLOB_ARCH={fq}-{n}-*\nBORG_ARCHNAME={n}\nBORG_ROOTBKP={os.path.join(d,'src'+n)}\n"
+            with open(rc,'w') as f: f.write(txt)
+            os.chmod(rc,0o600); env=_rb_env(bb,BORG_PASSPHRASE='pw-101')
+            for r in sorted(set(nicks.values())):
+                p=_rb_run([shutil.which('borg'),'init','-e','repokey',os.path.join(d,r)],120,env=env)
+                if p.returncode!=0: print(f"  borg init : {p.stderr[-300:]}"); return False
+            b=BorgHelper(cfgfile=rc,cache_dir=os.path.join(d,'cache'))
+            def wr(n,name,size):
+                with open(os.path.join(d,'src'+n,name),'wb') as f: f.write(os.urandom(size) if size else b'petit '+n.encode())
+            def bkp(n): _q_run(b.backup,n,no_index=True); time.sleep(1.1)
+            def rows(n):
+                c=sqlite3.connect(b.db.get_history_db(n))
+                try: return c.execute("SELECT op,unique_csize,before_unique_csize FROM repo_stats WHERE nick=? ORDER BY id",(n,)).fetchall()
+                finally: c.close()
+            def prune(n,**k):
+                o=io.StringIO(); e=io.StringIO(); ret=None
+                with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e): ret=b.prune(n,**k)
+                prune.err=e.getvalue(); return ret,o.getvalue()+prune.err
+            def hist(n):
+                o=io.StringIO()
+                with contextlib.redirect_stdout(o): b.repo_history(n,as_json=True)
+                return json.loads(o.getvalue())
+            # A : dépôt partagé, Prune qui ne supprime rien
+            wr('sa','petit',0); bkp('sa'); wr('sb','gros',3_000_000); bkp('sb')
+            ret,out=prune('sa'); r=rows('sa')
+            if not (ret.get('exitcode')==0 and [x[0] for x in r]==['bkp','prune'] and r[1][2]==r[1][1] and r[1][1]-r[0][1]>2_500_000):
+                errs.append(f"A dépôt partagé : lignes {r} sortie {out[-200:]!r}")
+            pr=[x for x in hist('sa')['rows'] if x['op']=='prune']
+            if not (len(pr)==1 and pr[0]['before_unique_csize']==pr[0]['unique_csize'] and 'before_unique_csize' in hist('sa')['rows'][0] and hist('sa')['rows'][0]['before_unique_csize'] is None):
+                errs.append(f"A RepoHistory -j : {pr}")
+            # --dry-run : rien mesuré, rien écrit
+            calls=[]; real=b.borg.boex
+            def spy(nick,args,debug=0,**k): calls.append(args[0]); return real(nick,args,debug=debug,**k)
+            with mock.patch.object(b.borg,'boex',spy): prune('sa',dryrun=True)
+            if 'info' in calls or len(rows('sa'))!=2: errs.append(f"A --dry-run : appels {calls} lignes {rows('sa')}")
+            # B : dépôt propre, Prune qui supprime 3 Mo
+            wr('sc','gros',3_000_000); bkp('sc'); os.unlink(os.path.join(d,'srcsc','gros')); wr('sc','petit',0); bkp('sc')
+            ret,out=prune('sc'); r=rows('sc'); g=(r[-1][2]-r[-1][1]) if r and r[-1][2] is not None else None
+            if not (ret.get('exitcode')==0 and r[-1][0]=='prune' and g is not None and 2_500_000<g<3_500_000): errs.append(f"B dépôt propre : lignes {r} gain {g} sortie {out[-200:]!r}")
+            # C : dépôt partagé, Prune qui supprime 3 Mo propres au nick (se garde les siens)
+            wr('sd','gros',3_000_000); bkp('sd'); os.unlink(os.path.join(d,'srcsd','gros')); wr('sd','petit',0); bkp('sd'); wr('se','gros2',3_000_000); bkp('se')
+            ret,out=prune('sd'); r=rows('sd'); g=(r[-1][2]-r[-1][1]) if r and r[-1][2] is not None else None
+            if not (ret.get('exitcode')==0 and g is not None and 2_500_000<g<3_500_000): errs.append(f"C dépôt partagé avec suppression : lignes {r} gain {g} sortie {out[-200:]!r}")
+            # D : mesure d'avant en échec -> NULL, [WARN], Prune réussi
+            wr('sf','petit',0); bkp('sf'); first=[True]
+            def failfirst(nick,args,debug=0,**k):
+                if args[0]=='info' and first[0]: first[0]=False; return {'exitcode':2,'stdout':[],'stderr':['info simulé en échec']}
+                return real(nick,args,debug=debug,**k)
+            with mock.patch.object(b.borg,'boex',failfirst): ret,out=prune('sf')
+            r=rows('sf')
+            if not (ret.get('exitcode')==0 and not first[0] and [x[0] for x in r]==['bkp','prune'] and r[1][2] is None and r[1][1]
+                    and '[WARN] sf: mesure du dépôt avant borg prune impossible' in prune.err and 'gain du Prune inconnu' in prune.err
+                    and 'mesure du dépôt avant' not in out[:len(out)-len(prune.err)]):
+                errs.append(f"D mesure d'avant en échec : lignes {r} code {ret.get('exitcode')} stderr {prune.err[-300:]!r} sortie {out[-300:]!r}")
+            # F : le dépôt grossit entre la mesure d'avant et celle d'après (Bkp d'un autre nick) : les deux valeurs brutes sont rangées telles que mesurées
+            sizes=iter((1000,5000)); infos=[]
+            def spy2(nick,args,debug=0,**k):
+                if args[0]=='info':
+                    v=next(sizes); infos.append(v)
+                    return {'exitcode':0,'stdout':[{'cache':{'stats':{'unique_csize':v,'total_size':v,'total_csize':v}}}],'stderr':[]}
+                return real(nick,args,debug=debug,**k)
+            bkp('sa')
+            with mock.patch.object(b.borg,'boex',spy2): ret,out=prune('sa')
+            r=rows('sa')
+            if not (ret.get('exitcode')==0 and infos==[1000,5000] and r[-1]==('prune',5000,1000)):
+                errs.append(f"F avant/après bruts : mesures {infos} dernière ligne {r[-1:]} code {ret.get('exitcode')}")
+            # E : history.db d'avant (repo_stats sans la colonne) -> colonne ajoutée, ancienne ligne NULL ; INSERT d'ancien binaire accepté
+            hp=b.db.get_history_db('sf'); c=sqlite3.connect(hp)
+            try:
+                # reconstruction (DROP COLUMN exige SQLite >= 3.35) : repo_stats d'une version d'avant, sans la colonne
+                c.executescript("CREATE TABLE rs_old AS SELECT id,nick,op,unique_csize,total_size,total_csize,updated_at FROM repo_stats; DROP TABLE repo_stats; ALTER TABLE rs_old RENAME TO repo_stats;")
+                cols=[x[1] for x in c.execute("PRAGMA table_info(repo_stats)")]
+            finally: c.close()
+            b.db._hist_ready.discard(hp)
+            h0=hist('sf')   # lecteur tolérant : colonne absente -> null
+            tol=all(x.get('before_unique_csize') is None and 'before_unique_csize' in x for x in h0.get('rows',[])) and bool(h0.get('rows'))
+            b.db.ensure_history_db(hp)
+            c=sqlite3.connect(hp)
+            try:
+                cols2=[x[1] for x in c.execute("PRAGMA table_info(repo_stats)")]
+                c.execute("INSERT INTO repo_stats (nick,op,unique_csize,total_size,total_csize,updated_at) VALUES ('sf','bkp',1,2,3,datetime('now'))"); c.commit()
+                olds=c.execute("SELECT before_unique_csize FROM repo_stats WHERE nick='sf' AND op='bkp'").fetchall()
+                pold=c.execute("SELECT before_unique_csize FROM repo_stats WHERE nick='sf' AND op='prune'").fetchall()
+            finally: c.close()
+            b.db.store_repo_stats('sf','prune',9,9,9,before_unique_csize=7); c=sqlite3.connect(hp)
+            try: last=c.execute("SELECT op,unique_csize,before_unique_csize FROM repo_stats WHERE unique_csize=9").fetchone()
+            finally: c.close()
+            # la colonne ajoutée porte une vraie valeur
+            if not ('before_unique_csize' not in cols and 'before_unique_csize' in cols2 and tol and olds==[(None,)]*2 and pold==[(None,)]
+                    and last==('prune',9,7)):
+                errs.append(f"E ancien schéma : colonnes {cols} -> {cols2}, lecteur tolérant {tol}, bkp {olds}, prune {pold}, ajout {last}")
+            if errs: print("  "+repr({'101':errs}))   # forme dict : mutrun_lib compare `vise` aux FAIL et aux lignes « { » (A125)
+            return not errs
         def _bkp_paths_real_borg():
             """1.0.163 (story 26, A36) : BORG_ROOTBKP en liste (découpage shell) sur un VRAI dépôt. Deux chemins (dont un avec
             espace) + un absent : [WARN] nommant l'absent, archive = les deux arbres, pas le troisième dossier. Tous absents :
@@ -41832,6 +41979,7 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data,env=env).returncode)
             return ok1 and ok2
         _rbc("rapprochement réel : borg delete du milieu puis de la plus ancienne + Index -> paires/FileHist sans archive absente, graphiques gardés (pruned)",_reconcile_real_borg)
         _rbc("repo_stats + mesures par archive : Bkp (avec et sans Index) puis Prune réels -> points bkp/bkp/prune, mesures écrites puis purgées",_repo_stats_real_borg)
+        _rbc("gain Prune (story 101) : mesure d'avant borg prune sur un vrai dépôt — partagé sans suppression (gain 0), propre et partagé avec 3 Mo supprimés, mesure d'avant en échec (NULL, [WARN]), history.db d'avant, --dry-run",_s101_gain_prune)
         _rbc("dépôt (story 123a) : relevé du dépôt entier à l'Index — 3 familles d'archives, tailles des étrangères mesurées une fois, commentaires (Bkp, NULL rempli), disparue retirée, relevé en échec sans retrait, 2e nick, Storage -j repo_key",_s123_depot_reel)
         _rbc("dépôt (story 123a) : périmètre des mesures — motifs à marqueur et sh:, autre dépôt, nick sans filtre, plafond, tailles reprises, Index ciblé, relevé tué puis repris, nettoyage après Prune",_s123_perimetre)
         _rbc("dépôt (story 123a) : _glob_matcher comparé à ce que borg 1.2 sélectionne avec --glob-archives (marqueur, préfixes sh:/fm:/re: littéraux, crochets, casse)",_s123_glob_borg)

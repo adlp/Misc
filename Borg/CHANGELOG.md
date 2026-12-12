@@ -1,5 +1,14 @@
 # Changelog — borgHelper
 
+## borgHelper 1.0.231, UI 1.32.0 — Gain Prune juste sur un dépôt partagé (story 101) — 2026-12-12
+
+Un « gain Prune » négatif n'existait que parce que l'UI soustrayait la mesure précédente DU NICK : sur un dépôt partagé par plusieurs nicks (ou un nick externe, ou après un Bkp non mesuré), les Bkp des autres nicks gonflaient le dépôt entre-temps (mesuré : Bkp sa, Bkp sb +3 Mo, Prune sa qui ne supprime rien -> gain −3 Mo).
+
+- **Prune** mesure `borg info --json` AVANT `borg prune` (sous le verrou de priorité, jamais en `--dry-run`) et range l'`unique_csize` d'avant sur la ligne `repo_stats` `op='prune'` (colonne **`before_unique_csize`**, ajout pur par introspection ; `HISTORY_DB_SCHEMA_VERSION` inchangée ; `unique_csize` des lignes existantes jamais modifié). Gain = avant − après, propre au Prune. Mesure d'avant en échec : `[WARN]` sur stderr, `before_unique_csize` NULL, Prune et code inchangés. Coût : un `borg info --json` de plus (0,88 s de médiane sur le dépôt local du bac, pour un Prune de 3,9 s ; ssh non mesuré).
+- **`RepoHistory -j`** expose `before_unique_csize` sur chaque ligne (`null` ailleurs ; `history.db` d'avant sans la colonne : `null`) — champs existants inchangés ; `borgHelperWWW` relaie `/repohistory` tel quel (inchangé).
+- **UI 1.32.0** : gain = avant − après quand la mesure d'avant existe ; ligne ancienne : calcul d'avant, mais un gain négatif devient une croix sans barre « gain inconnu (Bkp d'un autre nick ?) » (jamais une barre négative). Avant < après (un Bkp d'un autre nick est passé entre les deux mesures : le verrou de priorité est par nick) : croix « gain inconnu (Bkp concurrent ?) », données brutes rangées telles que mesurées. Légende des croix générique (« gain inconnu »), cause précise dans l'infobulle et la note.
+- **Limites dites** : le gain inclut ce que libère le `compact` de ce passage (segments laissés par un autre nick) ; coût sur dépôt distant et cache désynchronisé non mesuré. Un Bkp concurrent d'un autre nick plus petit que ce que le Prune libère n'est pas détecté : le gain est alors sous-estimé, sans croix (seul avant < après est signalé). Un `borg info` qui sort en code 1 (avertissement) ajoute une ligne `[WARN]`, avant et/ou après le Prune.
+
 ## borgHelper 1.0.230, borgHelperWWW 1.40.0 — Chaîner des commandes (story 125a) : `-c A,B`, `--continuer`, `AFTER_BKP`, `--sans-suite` — 2026-12-11
 
 Première des trois stories de la note « chaîner Bkp et Prune » (125a CLI ; 125b Prune visible ; 125c case « puis Prune » de WWW).

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.31.1 -->
+<!-- UI_VERSION: 1.32.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -1603,6 +1603,20 @@ function _parseHistoryResponse(r){
   return {rows:parsed.rows,baseline};
 }
 
+// UI 1.32.0 (story 101, Q101-1/Q101-2) : gain d'un Prune. Mesure d'avant `borg prune` (before_unique_csize, borgHelper ≥ 1.0.231) :
+// gain = avant - après, propre au Prune (jamais négatif sur un dépôt partagé). Ligne ancienne (sans mesure d'avant) : mesure précédente
+// du nick - après comme avant, mais un résultat négatif (Bkp d'un autre nick, nick externe) n'est pas un gain : null = « gain inconnu »,
+// point sans barre. Retour : {delta} ou {unknown:'prev'} (aucune mesure précédente) / {unknown:'neg'} (calcul négatif d'une ligne ancienne) / {unknown:'concurrent'} (avant < après : Bkp concurrent).
+function _pruneGain(row,prev){
+  if(typeof row.before_unique_csize==='number'){
+    // avant < après : un Bkp d'un autre nick est passé entre les deux mesures (le verrou de priorité est par nick) — jamais une barre négative
+    const d=row.before_unique_csize-row.unique_csize;
+    return d<0?{unknown:'concurrent'}:{delta:d};
+  }
+  if(!prev) return {unknown:'prev'};
+  const d=prev.unique_csize-row.unique_csize;
+  return d<0?{unknown:'neg'}:{delta:d};
+}
 function _renderRepoSizeAndPruneGainCharts(r,range){
   if(chartRepoSizeInstance){ chartRepoSizeInstance.destroy(); chartRepoSizeInstance=null; }
   if(chartPruneGainInstance){ chartPruneGainInstance.destroy(); chartPruneGainInstance=null; }
@@ -1663,17 +1677,19 @@ function _renderRepoSizeAndPruneGainCharts(r,range){
     anyPrune=true;
     const t=_parseTs(row.updated_at,true);
     if(t===null) return;   // date illisible : hors de l'axe
-    const prev=i>0?rows[i-1]:baseline;
-    if(prev) gains.push({t,row,delta:prev.unique_csize-row.unique_csize});
-    else unknown.push({t,row});
+    const g=_pruneGain(row,i>0?rows[i-1]:baseline);
+    if(g.unknown===undefined) gains.push({t,row,delta:g.delta});
+    else unknown.push({t,row,why:g.unknown});
   });
   if(!anyPrune){
     _showChartMsg('chartPruneGainMsg','chartPruneGain','Aucun Prune enregistré.',false);
   } else {
-    const UNKNOWN='gain inconnu : aucune mesure précédente';
+    const UNKNOWN='gain inconnu : aucune mesure précédente', UNKNOWN_NEG='gain inconnu (Bkp d\'un autre nick ?)';
+    const UNKNOWN_CONC='gain inconnu (Bkp concurrent ?)';
+    const why=u=>u&&u.why==='neg'?UNKNOWN_NEG:u&&u.why==='concurrent'?UNKNOWN_CONC:UNKNOWN;
     const datasets=[{label:'Gain Prune (unique_csize libéré)',data:gains.map(g=>({x:g.t,y:g.delta})),backgroundColor:'#c0392b',barThickness:8}];
     // Prune sans mesure antérieure (ni dans rows, ni baseline) : marqué sur l'axe (croix à 0), sans barre chiffrée
-    if(unknown.length) datasets.push({type:'line',label:'Prune ('+UNKNOWN+')',data:unknown.map(u=>({x:u.t,y:0})),
+    if(unknown.length) datasets.push({type:'line',label:'Prune (gain inconnu)',data:unknown.map(u=>({x:u.t,y:0})),
       borderColor:'#c0392b',backgroundColor:'#c0392b',showLine:false,pointStyle:'crossRot',pointRadius:8,pointBorderWidth:2});
     const byDs=[gains,unknown];
     _hideChartMsg('chartPruneGainMsg','chartPruneGain');
@@ -1685,11 +1701,11 @@ function _renderRepoSizeAndPruneGainCharts(r,range){
         scales:{x:_timeAxis(range),y:_yAxis({ticks:{callback:v=>_fmtBytes(v)}})},
         plugins:{tooltip:{callbacks:{
           title:items=>{ const g=items.length?byDs[items[0].datasetIndex][items[0].dataIndex]:null; return g?_fmtTs(g.t):''; },
-          label:ctx=>ctx.datasetIndex===1?'Prune : '+UNKNOWN:'Gain : '+_fmtBytes(ctx.parsed.y)}}}
+          label:ctx=>ctx.datasetIndex===1?'Prune : '+why(unknown[ctx.dataIndex]):'Gain : '+_fmtBytes(ctx.parsed.y)}}}
       }
     }));
     if(unknown.length){
-      note.textContent=unknown.map(u=>'Prune du '+_fmtTs(u.t)+' : '+UNKNOWN+'.').join(' ');
+      note.textContent=unknown.map(u=>'Prune du '+_fmtTs(u.t)+' : '+why(u)+'.').join(' ');
       note.hidden=false;
     }
   }
