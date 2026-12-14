@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.13 — taille du dernier dump — 2026-12-14
+
+- « Taille dernier » (`LastFileSize`) prenait la taille du dernier fichier parcouru, dans l'ordre arbitraire de `os.walk`, et non celle du dump le plus récent ; le contrôle de place libre du volume (`mountCumUs`) en dépend. C'est désormais la taille du dump à la date la plus récente.
+
 ## mysql-bkpSupervisor 1.12 — racine absente : erreur — 2026-12-14
 
 - Racine des dumps absente (volume non monté, erreur de configuration) : le rapport était vide avec le code 0. Message et code 2 désormais, de même si aucun répertoire de dump n'est trouvé.

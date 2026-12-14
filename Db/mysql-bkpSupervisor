@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.12"
+Version="1.13"
 
 def version():
     print(f"Version {Version}")
@@ -174,9 +174,10 @@ def parcourir_arborescence(cfg,debug=0):
                         print(f"  Computing ${chemin_fichier}")
                     date_dump=extraire_date_dump(chemin_fichier)
                 if date_dump:
+                    if not dates_dumps or date_dump > max(dates_dumps):
+                        lastFileSize=st.st_size  # taille du dump le plus récent
                     dates_dumps.append(date_dump)
                     cache[chemin_fichier]={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size}
-                    lastFileSize=st.st_size
                 else:
                     cache.pop(chemin_fichier, None)
 
