@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.14 — fichier disparu pendant le parcours — 2026-12-14
+
+- `infos_repertoire` renvoyait une chaîne sur `FileNotFoundError` (fichier supprimé par une rotation pendant le parcours, lien cassé) : plantage `ValueError: too many values to unpack`. Le fichier est désormais ignoré.
+
 ## mysql-bkpSupervisor 1.13 — taille du dernier dump — 2026-12-14
 
 - « Taille dernier » (`LastFileSize`) prenait la taille du dernier fichier parcouru, dans l'ordre arbitraire de `os.walk`, et non celle du dump le plus récent ; le contrôle de place libre du volume (`mountCumUs`) en dépend. C'est désormais la taille du dump à la date la plus récente.

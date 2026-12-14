@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.13"
+Version="1.14"
 
 def version():
     print(f"Version {Version}")
@@ -59,16 +59,17 @@ def infos_repertoire(nom_repertoire,debug=0):
     
     if debug:
         print(f'👿infos repertoire{nom_repertoire}')
-    try:
-        for dossier, _, fichiers in os.walk(nom_repertoire,followlinks=True):
-            nombre_fichiers += len(fichiers)
-            for fichier in fichiers:
-                chemin_fichier = os.path.join(dossier, fichier)
-                taille_totale += os.path.getsize(chemin_fichier)
-        
-        return nombre_fichiers, taille_totale
-    except FileNotFoundError:
-        return f"Le répertoire '{nom_repertoire}' n'existe pas."
+    for dossier, _, fichiers in os.walk(nom_repertoire,followlinks=True):
+        for fichier in fichiers:
+            chemin_fichier = os.path.join(dossier, fichier)
+            try:
+                taille = os.path.getsize(chemin_fichier)
+            except OSError:
+                continue  # fichier disparu pendant le parcours (rotation) ou lien cassé
+            nombre_fichiers += 1
+            taille_totale += taille
+
+    return nombre_fichiers, taille_totale
 
 def infos_stockage(path,debug=0):
     # 🔁 Résout tous les symlinks
