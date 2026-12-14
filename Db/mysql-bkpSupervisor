@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.15"
+Version="1.16"
 
 def version():
     print(f"Version {Version}")
@@ -97,6 +97,14 @@ def infos_stockage(path,debug=0):
 
     return device, espace_libre
 
+def nom_hote(racine):
+    """Hôte d'un répertoire de dump : 3e élément du chemin en partant de la fin
+    (<host>/…/<base>). Chemin plus court : son premier élément, sans planter."""
+    parties = [p for p in racine.split("/") if p]
+    if len(parties) >= 3:
+        return parties[-3]
+    return parties[0] if parties else racine
+
 def format_taille(octets):
     """Convertit une taille en octets en une unité plus lisible."""
     tailles = ["o", "Ko", "Mo", "Go", "To"]
@@ -148,7 +156,7 @@ def parcourir_arborescence(cfg,debug=0):
                 status[racine]['Mount'],status[racine]['left']=infos_stockage(racine)
                 #status[racine]['left']=format_taille(status[racine]['left'])
                 status[racine]['left']=status[racine]['left']
-                status[racine]['host']=racine.split("/")[-3]
+                status[racine]['host']=nom_hote(racine)
                 status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
                 status[racine]['SizeMedium']=0
                 status[racine]['LastFileSize']=0
@@ -194,7 +202,7 @@ def parcourir_arborescence(cfg,debug=0):
                 status[racine]['Mount'],status[racine]['left']=infos_stockage(racine)
                 #status[racine]['left']=format_taille(status[racine]['left'])
                 status[racine]['left']=status[racine]['left']
-                status[racine]['host']=racine.split("/")[-3]
+                status[racine]['host']=nom_hote(racine)
                 status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
                 status[racine]['SizeMedium']=0
                 status[racine]['LastFileSize']=0
@@ -222,7 +230,7 @@ def parcourir_arborescence(cfg,debug=0):
                 status[racine]['Mount'],status[racine]['left']=infos_stockage(racine,debug)
                 #status[racine]['left']=format_taille(status[racine]['left'])
                 status[racine]['left']=status[racine]['left']
-                status[racine]['host']=racine.split("/")[-3]
+                status[racine]['host']=nom_hote(racine)
                 try:
                     max_age=float(cfg[status[racine]["host"]]["max_age_hours"])
                 except (KeyError, ValueError):

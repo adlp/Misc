@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.16 — nom d'hôte sur chemin court — 2026-12-14
+
+- L'hôte était `racine.split("/")[-3]` : `IndexError` sur un chemin trop court (racine à un seul niveau), hôte vide ou décalé avec un `/` final. Fonction `nom_hote` : 3e élément non vide en partant de la fin, premier élément pour un chemin plus court. Résultat inchangé pour `<root>/<host>/…/<base>`.
+
 ## mysql-bkpSupervisor 1.15 — max_age_hours absent : statut NoMaxAge — 2026-12-14
 
 - `max_age_hours` absent de la section de l'hôte et de `[DEFAULT]`, ou non numérique : plantage `KeyError`/`ValueError`. Le répertoire est désormais signalé en erreur `NoMaxAge` (code 2) et les autres sont contrôlés.
