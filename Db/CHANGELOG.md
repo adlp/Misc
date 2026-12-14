@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.19 — date de fin lue en flux — 2026-12-14
+
+- `extraire_date_dump` chargeait tout le dump décompressé en mémoire (`readlines()`) pour n'en lire que la dernière ligne : lecture en flux, mémoire constante (dump de 258 Mo : 267 Mo → 17 Mo de mémoire max).
+
 ## mysql-bkpSupervisor 1.18 — configuration absente : message clair — 2026-12-14
 
 - Fichier `~/.mysql-bkpSupervisorrc` absent, ou clé `root`/`cachefile` absente de `[root]` : trace `KeyError: 'root'`. Message explicite et code 2 désormais.

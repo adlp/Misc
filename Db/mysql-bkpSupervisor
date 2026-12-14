@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.18"
+Version="1.19"
 
 def version():
     print(f"Version {Version}")
@@ -41,9 +41,11 @@ def extraire_date_dump(fichier):
     """ Extrait la date de la dernière ligne du fichier .sql.gz """
     try:
         with gzip.open(fichier, 'rt', encoding='utf-8', errors="ignore") as f:
-            lignes = f.readlines()
-            if lignes:
-                derniere_ligne = lignes[-1].strip()
+            derniere_ligne = None
+            for ligne in f:  # en flux : seule la dernière ligne est gardée
+                derniere_ligne = ligne
+            if derniere_ligne is not None:
+                derniere_ligne = derniere_ligne.strip()
                 if "-- Dump completed on" in derniere_ligne:
                     date_str = derniere_ligne.replace("-- Dump completed on ", "")
                     return datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
