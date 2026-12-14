@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.10"
+Version="1.11"
 
 def version():
     print(f"Version {Version}")
@@ -158,18 +158,27 @@ def parcourir_arborescence(cfg,debug=0):
             lastFileSize=0
             for fichier in fichiers_sql:
                 chemin_fichier = os.path.join(racine, fichier)
-                if chemin_fichier in cache.keys():
-                    #print(f"  Loading ${chemin_fichier}") if debug
-                    date_dump=cache[chemin_fichier]
+                try:
+                    st = os.stat(chemin_fichier)
+                except OSError:
+                    continue  # fichier disparu (rotation) ou lien cassé
+                if chemin_fichier in cachecleaning:
                     cachecleaning.remove(chemin_fichier)
+                entree = cache.get(chemin_fichier)
+                # Le cache ne vaut que pour le fichier tel qu'il était : même mtime, même taille.
+                if (isinstance(entree, dict) and entree.get("mtime") == st.st_mtime
+                        and entree.get("size") == st.st_size):
+                    date_dump = entree["date"]
                 else:
                     if debug:
                         print(f"  Computing ${chemin_fichier}")
                     date_dump=extraire_date_dump(chemin_fichier)
                 if date_dump:
                     dates_dumps.append(date_dump)
-                    cache[chemin_fichier]=date_dump
-                    lastFileSize=os.path.getsize(chemin_fichier)
+                    cache[chemin_fichier]={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size}
+                    lastFileSize=st.st_size
+                else:
+                    cache.pop(chemin_fichier, None)
 
             # 🚨 Aucun fichier avec une date trouvée, mais uniquement si le répertoire n'a **pas** de sous-répertoires
             if not dates_dumps and not contient_sous_repertoires:
@@ -287,15 +296,18 @@ def charger_cache(cachefile):
         with open(cachefile, "r", encoding="utf-8") as f:
             data = json.load(f)
 
-        # Reconversion des chaînes ISO en datetime
+        # Entrées {"date": ISO, "mtime", "size"} ; toute autre forme (ancien format
+        # chemin -> date, date illisible) est écartée : le dump sera relu.
+        cache = {}
         for key, value in data.items():
-            if isinstance(value, str):
+            if isinstance(value, dict) and isinstance(value.get("date"), str):
                 try:
-                    data[key] = datetime.datetime.fromisoformat(value)  # Convertit ISO en datetime
+                    value["date"] = datetime.datetime.fromisoformat(value["date"])
                 except ValueError:
-                    pass  # Laisse la valeur inchangée si ce n'est pas une date valide
+                    continue
+                cache[key] = value
 
-        return data
+        return cache
     except json.JSONDecodeError:
         return {}
 

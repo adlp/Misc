@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.11 — cache invalidé si le dump change — 2026-12-14
+
+- Le cache associait une date au seul chemin : un dump réécrit sous le même nom (rotation) gardait l'ancienne date, et un dump remplacé par un fichier tronqué restait OK. Chaque entrée garde désormais `mtime` et taille, et le dump est relu si l'un des deux change.
+- Nouveau format du cache (`{"date", "mtime", "size"}`) ; les entrées de l'ancien format sont écartées et les dumps relus une fois.
+- Un dump disparu pendant le parcours est ignoré au lieu de faire planter le script.
+
 ## mysql-bkpSupervisor 1.10 — dates du cache relues après 2029 — 2026-12-14
 
 - Le cache ne reconvertissait en date que les valeurs commençant par `202` : à partir de 2030, plantage `TypeError` (date - chaîne). Toute valeur ISO est désormais reconvertie.
