@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.19"
+Version="1.20"
 
 def version():
     print(f"Version {Version}")
@@ -137,6 +137,7 @@ def parcourir_arborescence(cfg,debug=0):
 
     status={}
     ret=0
+    cache_modifie=False
     
     for racine, sous_repertoires, fichiers in os.walk(repertoire,followlinks=True):
         if 'ignore' in cfg[racine]:
@@ -195,9 +196,13 @@ def parcourir_arborescence(cfg,debug=0):
                     if not dates_dumps or date_dump > max(dates_dumps):
                         lastFileSize=st.st_size  # taille du dump le plus récent
                     dates_dumps.append(date_dump)
-                    cache[chemin_fichier]={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size}
+                    nouvelle={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size}
+                    if cache.get(chemin_fichier) != nouvelle:
+                        cache[chemin_fichier]=nouvelle
+                        cache_modifie=True
                 else:
-                    cache.pop(chemin_fichier, None)
+                    if cache.pop(chemin_fichier, None) is not None:
+                        cache_modifie=True
 
             # 🚨 Aucun fichier avec une date trouvée, mais uniquement si le répertoire n'a **pas** de sous-répertoires
             if not dates_dumps and not contient_sous_repertoires:
@@ -265,7 +270,11 @@ def parcourir_arborescence(cfg,debug=0):
                 if debug:
                     print(f"{prefixe} Dernier dump pour {racine} : {derniere_date_dump}")
 
-        sauvegarder_cache(cfg['root']['cachefile'],cache)
+        # Sauvegarde au fil du parcours (un arrêt ne perd pas les dates déjà lues),
+        # seulement si le cache a changé.
+        if cache_modifie:
+            sauvegarder_cache(cfg['root']['cachefile'],cache)
+            cache_modifie=False
 
     if debug:
         print(status)
@@ -312,8 +321,11 @@ def sauvegarder_cache(cachefile,cache):
         if isinstance(obj,datetime.datetime):
             return(obj.isoformat())
         raise TypeError(f"Type non pris en charge: {type(obj)}")
-    with open(cachefile, 'w', encoding='utf-8') as f:
+    # Écriture atomique : un arrêt pendant l'écriture ne laisse jamais un JSON tronqué.
+    tmp = f"{cachefile}.tmp"
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(cache, f, indent=4,default=custom_serializer)
+    os.replace(tmp, cachefile)
 
 def charger_cache(cachefile):
     """ Charge le cache depuis JSON et reconvertit les dates en datetime. """

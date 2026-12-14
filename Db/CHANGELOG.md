@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.20 — cache écrit de façon atomique — 2026-12-14
+
+- Le cache était réécrit en place à chaque répertoire parcouru : un arrêt pendant l'écriture laissait un JSON tronqué, donc un cache vidé et tous les dumps décompressés à nouveau. Écriture dans `<cachefile>.tmp` puis `os.replace`, et au fil du parcours seulement si le cache a changé.
+
 ## mysql-bkpSupervisor 1.19 — date de fin lue en flux — 2026-12-14
 
 - `extraire_date_dump` chargeait tout le dump décompressé en mémoire (`readlines()`) pour n'en lire que la dernière ligne : lecture en flux, mémoire constante (dump de 258 Mo : 267 Mo → 17 Mo de mémoire max).
