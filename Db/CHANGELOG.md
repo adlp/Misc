@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.28 — Figée depuis ne glisse plus avec la rotation — 2026-12-14
+
+- « Figée depuis » ne regardait que les dumps présents : quand tous étaient identiques, effacer le plus vieux faisait avancer la date à chaque rotation. Le début de la série est désormais mémorisé dans le cache par répertoire (clé `dir:<répertoire>` : empreinte, date, exactitude) et repris tant que le dernier dump garde la même empreinte ; remis à zéro dès que la base bouge.
+- `≤ date` quand la série remonte au plus vieux dump présent sans début connu (premier lancement, cache perdu) : figée depuis au moins cette date.
+- README : mémoire et marqueur ≤.
+
 ## mysql-bkpSupervisor 1.27 — colonne Figée depuis — 2026-12-14
 
 - Nouvelle colonne « Figée depuis » (`Frozen`, texte et HTML) : date du plus ancien dump de la série de dumps identiques qui se termine au dernier ; vide si le dernier dump diffère du précédent. Information seule, le code de sortie ne change pas.

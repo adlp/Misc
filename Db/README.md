@@ -33,6 +33,6 @@ mysql-bkpSupervisor [-d] [-l] [-v] [-h]
 
 - `-l`/`--html` : rapport HTML (sinon tableau texte) ; `-d`/`--debug` : debug ; `-v`/`--version` : version ; `-h`/`--help` : aide.
 - Parcourt `root` (section `[root]`, avec `cachefile`) : chaque répertoire `<host>/…/<base>` doit contenir un `.sql.gz` récent (`max_age_hours`, section `[<host>]` ou `[DEFAULT]`). Clé `ignore` dans la section d'un répertoire : répertoire ignoré.
-- Colonne « Figée depuis » (`Frozen`) : date du plus ancien dump identique au dernier (contenu décompressé comparé, ligne `-- Dump completed on` exclue) ; vide si la base a bougé depuis le dump précédent. Information seule : ne change pas le code de sortie.
+- Colonne « Figée depuis » (`Frozen`) : date du plus ancien dump identique au dernier (contenu décompressé comparé, ligne `-- Dump completed on` exclue) ; vide si la base a bougé depuis le dump précédent. La date est mémorisée dans le cache : elle ne glisse pas quand les vieux dumps sont effacés. `≤ date` : tous les dumps présents sont identiques et aucun lancement précédent ne connaît le vrai début (premier lancement, cache perdu) ; la base est figée depuis au moins cette date. Information seule : ne change pas le code de sortie.
 - Statuts : `OK`, ` tooOld`, `Invalid` (pas de date de fin de dump), `NoDump`, `NoMaxAge` (`max_age_hours` absent ou non numérique).
 - Code de sortie 2 si un dump manque, est invalide ou trop vieux, si `max_age_hours` manque, ou si la place libre d'un volume ne suffit pas au prochain dump.

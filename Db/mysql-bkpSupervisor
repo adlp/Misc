@@ -12,7 +12,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.27"
+Version="1.28"
 
 def version():
     print(f"Version {Version}")
@@ -257,13 +257,12 @@ def parcourir_arborescence(cfg,debug=0):
                 derniere_date_dump = max(dates_dumps)
                 # Figée depuis : date du plus ancien dump de la série d'identiques qui
                 # se termine au dernier (vide si le dernier diffère du précédent).
-                serie=sorted(empreintes, reverse=True)
-                debut=serie[0]
-                for d in serie[1:]:
-                    if empreintes[d] != empreintes[serie[0]]:
-                        break
-                    debut=d
-                figee = debut if debut != serie[0] else ""
+                memo_avant = dict(cache.get(racine_cle(racine)) or {})
+                figee = calculer_figee(cache, racine, empreintes)
+                if racine_cle(racine) in cachecleaning:
+                    cachecleaning.remove(racine_cle(racine))
+                if cache[racine_cle(racine)] != memo_avant:
+                    cache_modifie = True
                 status[racine]={}
                 delta = maintenant - derniere_date_dump
                 #prefixe = "🛑" if delta.total_seconds() > 86400 else ""  # 86400 sec = 24h
@@ -366,6 +365,38 @@ def sauvegarder_cache(cachefile,cache):
         json.dump(cache, f, indent=4,default=custom_serializer)
     os.replace(tmp, cachefile)
 
+def racine_cle(racine):
+    """Clé du cache qui mémorise, pour un répertoire, la série de dumps identiques."""
+    return f"dir:{racine}"
+
+def calculer_figee(cache, racine, empreintes):
+    """Texte « Figée depuis » d'un répertoire ; met à jour sa mémoire dans le cache.
+
+    empreintes : date -> empreinte des dumps présents. La série des dumps
+    identiques au dernier donne le début exact si un dump différent la précède
+    encore sur disque. Si elle remonte au plus vieux dump présent, le début réel
+    peut être plus ancien (dumps effacés) : on reprend la date mémorisée au
+    lancement précédent pour la même empreinte, sinon on affiche « ≤ date ».
+    """
+    serie = sorted(empreintes, reverse=True)
+    derniere = serie[0]
+    empreinte = empreintes[derniere]
+    debut = derniere
+    exact = False
+    for d in serie[1:]:
+        if empreintes[d] != empreinte:
+            exact = True  # un dump différent est encore présent : début connu
+            break
+        debut = d
+    if not exact:
+        memo = cache.get(racine_cle(racine))
+        if memo and memo.get("hash") == empreinte and memo["since"] <= debut:
+            debut, exact = memo["since"], memo.get("exact", False)
+    cache[racine_cle(racine)] = {"hash": empreinte, "since": debut, "exact": exact}
+    if debut == derniere:
+        return ""
+    return str(debut) if exact else f"≤ {debut}"
+
 def charger_cache(cachefile):
     """ Charge le cache depuis JSON et reconvertit les dates en datetime. """
     if not os.path.exists(cachefile) or os.path.getsize(cachefile) == 0:
@@ -379,6 +410,15 @@ def charger_cache(cachefile):
         # chemin -> date, date illisible) est écartée : le dump sera relu.
         cache = {}
         for key, value in data.items():
+            # Mémoire « Figée depuis » d'un répertoire : {"hash", "since": ISO, "exact"}
+            if key.startswith("dir:"):
+                if isinstance(value, dict) and isinstance(value.get("since"), str) and value.get("hash"):
+                    try:
+                        value["since"] = datetime.datetime.fromisoformat(value["since"])
+                    except ValueError:
+                        continue
+                    cache[key] = value
+                continue
             if isinstance(value, dict) and isinstance(value.get("date"), str):
                 try:
                     value["date"] = datetime.datetime.fromisoformat(value["date"])
