@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.24 — liens symboliques en boucle — 2026-12-14
+
+- Avec `followlinks`, un lien vers un répertoire parent faisait redescendre le parcours jusqu'à la limite du noyau (ELOOP) : chaque répertoire de dump apparaissait des dizaines de fois (160 lignes au lieu de 4 dans le test). Un répertoire déjà parcouru (même chemin réel) n'est plus redescendu ; un répertoire atteint par deux liens n'est rapporté qu'une fois.
+
 ## mysql-bkpSupervisor 1.23 — valeurs échappées dans le HTML — 2026-12-14
 
 - Les valeurs du rapport HTML (chemins, statut, point de montage…) n'étaient pas échappées : un `&`, `<` ou `>` dans un chemin cassait le rapport. Échappement par `html.escape` ; rapport inchangé pour les chemins ordinaires.
