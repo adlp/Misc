@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.11"
+Version="1.12"
 
 def version():
     print(f"Version {Version}")
@@ -476,7 +476,17 @@ cfg = lire_configuration(cfgfile,uknIsDefault=1)
 repertoire_base=cfg['root']['root']
 cache_file=cfg['root']['cachefile']
 
+# Racine absente (volume non monté…) ou sans aucun répertoire de dump : erreur,
+# jamais un rapport vide en succès.
+if not os.path.isdir(repertoire_base):
+    print(f"🛑 Répertoire racine des dumps introuvable : {repertoire_base}")
+    sys.exit(2)
+
 (erc,tabl)=parcourir_arborescence(cfg,debug=debug)
+
+if not tabl:
+    print(f"🛑 Aucun répertoire de dump trouvé sous {repertoire_base}")
+    sys.exit(2)
 
 #print(prettyTabelise(tabl))
 #tableau = dict(sorted(tabl.items(), key=lambda x: (x[1]["Status"], convert_last(x[1]["Last"]))))

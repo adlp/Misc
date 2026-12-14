@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.12 — racine absente : erreur — 2026-12-14
+
+- Racine des dumps absente (volume non monté, erreur de configuration) : le rapport était vide avec le code 0. Message et code 2 désormais, de même si aucun répertoire de dump n'est trouvé.
+
 ## mysql-bkpSupervisor 1.11 — cache invalidé si le dump change — 2026-12-14
 
 - Le cache associait une date au seul chemin : un dump réécrit sous le même nom (rotation) gardait l'ancienne date, et un dump remplacé par un fichier tronqué restait OK. Chaque entrée garde désormais `mtime` et taille, et le dump est relu si l'un des deux change.
