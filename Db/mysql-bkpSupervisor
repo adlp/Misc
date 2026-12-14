@@ -12,7 +12,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.28"
+Version="1.29"
 
 def version():
     print(f"Version {Version}")
@@ -258,7 +258,10 @@ def parcourir_arborescence(cfg,debug=0):
                 # Figée depuis : date du plus ancien dump de la série d'identiques qui
                 # se termine au dernier (vide si le dernier diffère du précédent).
                 memo_avant = dict(cache.get(racine_cle(racine)) or {})
-                figee = calculer_figee(cache, racine, empreintes)
+                hote = nom_hote(racine)
+                statiques = cfg[hote].get('static', '').replace(',', ' ').split()
+                figee = calculer_figee(cache, racine, empreintes,
+                                       statique=os.path.basename(racine.rstrip('/')) in statiques)
                 if racine_cle(racine) in cachecleaning:
                     cachecleaning.remove(racine_cle(racine))
                 if cache[racine_cle(racine)] != memo_avant:
@@ -369,7 +372,7 @@ def racine_cle(racine):
     """Clé du cache qui mémorise, pour un répertoire, la série de dumps identiques."""
     return f"dir:{racine}"
 
-def calculer_figee(cache, racine, empreintes):
+def calculer_figee(cache, racine, empreintes, statique=False):
     """Texte « Figée depuis » d'un répertoire ; met à jour sa mémoire dans le cache.
 
     empreintes : date -> empreinte des dumps présents. La série des dumps
@@ -377,6 +380,10 @@ def calculer_figee(cache, racine, empreintes):
     encore sur disque. Si elle remonte au plus vieux dump présent, le début réel
     peut être plus ancien (dumps effacés) : on reprend la date mémorisée au
     lancement précédent pour la même empreinte, sinon on affiche « ≤ date ».
+
+    Base statique (clé static) : être figée est normal ; on affiche « statique »,
+    ou « modifiée le <date> » tant que le dump d'avant le changement est encore
+    présent sur disque (fenêtre = durée de rétention des dumps).
     """
     serie = sorted(empreintes, reverse=True)
     derniere = serie[0]
@@ -388,11 +395,14 @@ def calculer_figee(cache, racine, empreintes):
             exact = True  # un dump différent est encore présent : début connu
             break
         debut = d
+    changement_present = exact
     if not exact:
         memo = cache.get(racine_cle(racine))
         if memo and memo.get("hash") == empreinte and memo["since"] <= debut:
             debut, exact = memo["since"], memo.get("exact", False)
     cache[racine_cle(racine)] = {"hash": empreinte, "since": debut, "exact": exact}
+    if statique:
+        return f"modifiée le {debut}" if changement_present else "statique"
     if debut == derniere:
         return ""
     return str(debut) if exact else f"≤ {debut}"
