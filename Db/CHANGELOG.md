@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.10 — dates du cache relues après 2029 — 2026-12-14
+
+- Le cache ne reconvertissait en date que les valeurs commençant par `202` : à partir de 2030, plantage `TypeError` (date - chaîne). Toute valeur ISO est désormais reconvertie.
+
 ## mysql-bkpSupervisor 1.09 — version en chaîne — 2026-12-14
 
 - `Version` devient une chaîne : en nombre flottant, 1.10 se serait affiché 1.1.

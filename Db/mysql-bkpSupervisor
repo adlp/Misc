@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.09"
+Version="1.10"
 
 def version():
     print(f"Version {Version}")
@@ -289,7 +289,7 @@ def charger_cache(cachefile):
 
         # Reconversion des chaînes ISO en datetime
         for key, value in data.items():
-            if isinstance(value, str) and value.startswith("202"):  # Vérification basique
+            if isinstance(value, str):
                 try:
                     data[key] = datetime.datetime.fromisoformat(value)  # Convertit ISO en datetime
                 except ValueError:
