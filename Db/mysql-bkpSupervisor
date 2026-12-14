@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.17"
+Version="1.18"
 
 def version():
     print(f"Version {Version}")
@@ -497,7 +497,16 @@ for opt,arg in opts:
         html=1
 
 
+if not os.path.isfile(cfgfile):
+    print(f"🛑 Fichier de configuration introuvable : {cfgfile}")
+    sys.exit(2)
+
 cfg = lire_configuration(cfgfile,uknIsDefault=1)
+
+manquantes = [k for k in ('root', 'cachefile') if k not in cfg['root']]
+if manquantes:
+    print(f"🛑 {cfgfile} : clé(s) {', '.join(manquantes)} absente(s) de la section [root]")
+    sys.exit(2)
 
 repertoire_base=cfg['root']['root']
 cache_file=cfg['root']['cachefile']

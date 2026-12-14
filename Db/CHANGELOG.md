@@ -1,8 +1,13 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.18 — configuration absente : message clair — 2026-12-14
+
+- Fichier `~/.mysql-bkpSupervisorrc` absent, ou clé `root`/`cachefile` absente de `[root]` : trace `KeyError: 'root'`. Message explicite et code 2 désormais.
+- CHANGELOG 1.17 : échappement `\040` corrigé.
+
 ## mysql-bkpSupervisor 1.17 — point de montage introuvable — 2026-12-14
 
-- `/proc/mounts` écrit les espaces et tabulations en octal (`\\040`) : un point de montage à espace n'était pas trouvé, `Mount` valait `None` et le tri du rapport plantait (`TypeError` None/chaîne). Champs décodés, et repli sur le chemin du point de montage si le périphérique reste introuvable.
+- `/proc/mounts` écrit les espaces et tabulations en octal (`\040`) : un point de montage à espace n'était pas trouvé, `Mount` valait `None` et le tri du rapport plantait (`TypeError` None/chaîne). Champs décodés, et repli sur le chemin du point de montage si le périphérique reste introuvable.
 
 ## mysql-bkpSupervisor 1.16 — nom d'hôte sur chemin court — 2026-12-14
 
