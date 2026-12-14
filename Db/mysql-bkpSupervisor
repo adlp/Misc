@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.20"
+Version="1.21"
 
 def version():
     print(f"Version {Version}")
@@ -479,8 +479,17 @@ def htmlTabelise(tabl,border=0,colnames=None,errhost=[]):
     ret+='</table>\n'
     return(ret)
 
-def usage():
-    sys.exit(1)
+def usage(code=0):
+    """Affiche l'aide (stdout si demandée, stderr sur erreur) et sort avec code."""
+    texte = f"""Usage : {os.path.basename(sys.argv[0])} [-d] [-l] [-v] [-h]
+Supervise les dumps MySQL décrits dans {cfgfile}.
+  -l, --html     rapport HTML (sinon tableau texte)
+  -d, --debug    traces de debug
+  -v, --version  affiche la version
+  -h, --help     cette aide
+Code de sortie : 0 tout va bien, 2 au moins une erreur."""
+    print(texte, file=sys.stdout if code == 0 else sys.stderr)
+    sys.exit(code)
 
 # Fonction de tri prenant en compte 'Status' puis 'Last'
 def convert_last(val):
@@ -491,23 +500,22 @@ def convert_last(val):
 
 
 try:
-    opts, args = getopt.getopt(sys.argv[1:],"dhvl", ["help"])
+    opts, args = getopt.getopt(sys.argv[1:],"dhvl", ["help","debug","version","html"])
 except getopt.GetoptError as err:
-    print(err)  # will print something like "option -a not recognized"
-    usage()
-    sys.exit(2)
+    print(err, file=sys.stderr)  # will print something like "option -a not recognized"
+    usage(2)
 
 debug=0
 html=0
 
 for opt,arg in opts:
-    if   opt in '-h':
+    if   opt in ('-h', '--help'):
         usage()
-    elif opt in '-d':
+    elif opt in ('-d', '--debug'):
         debug+=1
-    elif opt in '-v':
+    elif opt in ('-v', '--version'):
         version()
-    elif opt in '-l':
+    elif opt in ('-l', '--html'):
         html=1
 
 

@@ -1,5 +1,12 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.21 — aide et options longues — 2026-12-14
+
+- `-h` sortait en code 1 sans rien afficher et `--help` était sans effet (le script continuait) : aide affichée, code 0.
+- Option inconnue : message et aide sur stderr, code 2 (au lieu de 1).
+- Options longues `--debug`, `--html`, `--version`.
+- README : options.
+
 ## mysql-bkpSupervisor 1.20 — cache écrit de façon atomique — 2026-12-14
 
 - Le cache était réécrit en place à chaque répertoire parcouru : un arrêt pendant l'écriture laissait un JSON tronqué, donc un cache vidé et tous les dumps décompressés à nouveau. Écriture dans `<cachefile>.tmp` puis `os.replace`, et au fil du parcours seulement si le cache a changé.
