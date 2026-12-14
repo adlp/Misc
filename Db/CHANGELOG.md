@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.23 — valeurs échappées dans le HTML — 2026-12-14
+
+- Les valeurs du rapport HTML (chemins, statut, point de montage…) n'étaient pas échappées : un `&`, `<` ou `>` dans un chemin cassait le rapport. Échappement par `html.escape` ; rapport inchangé pour les chemins ordinaires.
+
 ## mysql-bkpSupervisor 1.22 — avertissements sur stderr — 2026-12-14
 
 - L'avertissement de lecture d'un dump illisible (gzip corrompu, tronqué) partait sur stdout, au milieu du rapport HTML ou du tableau : il part désormais sur stderr.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import getopt,sys,os,re
+from html import escape as html_escape
 import gzip
 import datetime
 import configparser
@@ -11,7 +12,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.22"
+Version="1.23"
 
 def version():
     print(f"Version {Version}")
@@ -374,6 +375,10 @@ def prettyTabelise(tab):
     return(t)
 
 #    print(htmlTabeliseSpec(tableau,colnames=['Nom',"Status","Last"],errhost=[' tooOld','Invalid','NoDump']))
+def esc(valeur):
+    """Valeur échappée pour le HTML (chemins avec &, <, >, ')."""
+    return html_escape(str(valeur), quote=True)
+
 def htmlTabeliseSpec(tabl,border=0,colnames=None,errhost=[]):
     #Entete
     ret="<html>\n"
@@ -421,19 +426,19 @@ def htmlTabeliseSpec(tabl,border=0,colnames=None,errhost=[]):
         else:
             odev="odd "
         ret+="<tr>\n"
-        ret+=f"<td class='{odev}{border}left'>{tabl[racine]['Nom']}</td>\n"
+        ret+=f"<td class='{odev}{border}left'>{esc(tabl[racine]['Nom'])}</td>\n"
         if tabl[racine]['Status'] != 'OK':
-            ret+=f"<td class='error {odev}{border}center'>{tabl[racine]['Status']}</td>\n"
+            ret+=f"<td class='error {odev}{border}center'>{esc(tabl[racine]['Status'])}</td>\n"
         else:
-            ret+=f"<td class='{odev}{border}center'>{tabl[racine]['Status']}</td>\n"
-        ret+=f"<td class='{odev}{border}center'>{tabl[racine]['Last']}</td>\n"
-        ret+=f"<td class='{odev}{border}center'>{tabl[racine]['NbFile']}</td>\n"
-        ret+=f"<td class='{odev}{border}right'>{tabl[racine]['SizeMedium']}</td>\n"
-        ret+=f"<td class='{odev}{border}right'>{tabl[racine]['LastFileSize']}</td>\n"
+            ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['Status'])}</td>\n"
+        ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['Last'])}</td>\n"
+        ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['NbFile'])}</td>\n"
+        ret+=f"<td class='{odev}{border}right'>{esc(tabl[racine]['SizeMedium'])}</td>\n"
+        ret+=f"<td class='{odev}{border}right'>{esc(tabl[racine]['LastFileSize'])}</td>\n"
         if 'mountspan' in tabl[racine].keys() and 'errlv' in tabl[racine].keys():
-            ret+=f"<td rowspan='{tabl[racine]['mountspan']}' class='{border}center middle error'>{tabl[racine]['Mount']}<br/>{tabl[racine]['left']}<br/>used: {tabl[racine]['mountCumUs']}</td>\n"
+            ret+=f"<td rowspan='{esc(tabl[racine]['mountspan'])}' class='{border}center middle error'>{esc(tabl[racine]['Mount'])}<br/>{esc(tabl[racine]['left'])}<br/>used: {esc(tabl[racine]['mountCumUs'])}</td>\n"
         elif 'mountspan' in tabl[racine].keys():
-            ret+=f"<td rowspan='{tabl[racine]['mountspan']}' class='{border}center middle'>{tabl[racine]['Mount']}<br/>{tabl[racine]['left']}<br/>used: {tabl[racine]['mountCumUs']}</td>\n"
+            ret+=f"<td rowspan='{esc(tabl[racine]['mountspan'])}' class='{border}center middle'>{esc(tabl[racine]['Mount'])}<br/>{esc(tabl[racine]['left'])}<br/>used: {esc(tabl[racine]['mountCumUs'])}</td>\n"
         ret+="</tr>\n"
  
     ret+="</table>\n"
@@ -454,9 +459,9 @@ def htmlTabelise(tabl,border=0,colnames=None,errhost=[]):
                 colnames.append(x)
     for x in colnames:
         if x in errhost:
-            ret+=f"    <th colspan=1 style='background:#FF6161;'>{x}</th><td style='width:20px;background:#FF6161;'></td>\n"
+            ret+=f"    <th colspan=1 style='background:#FF6161;'>{esc(x)}</th><td style='width:20px;background:#FF6161;'></td>\n"
         else:
-            ret+=f"    <th colspan=1 style='background:#BEEDFF;'>{x}</th><td style='width:20px;background:#BEEDFF;'></td>\n"
+            ret+=f"    <th colspan=1 style='background:#BEEDFF;'>{esc(x)}</th><td style='width:20px;background:#BEEDFF;'></td>\n"
     ret+="    </tr>\n"
     blue=0
     for y in tabl.keys():
@@ -466,11 +471,11 @@ def htmlTabelise(tabl,border=0,colnames=None,errhost=[]):
             if x in tabl[y].keys():
                 val=tabl[y][x]
             if val in errhost:
-                ret+=f"    <td colspan=1 style='background:#FF6161;'>{val}</td><td style='width:20px;background:#FF6161;'></td>\n"
+                ret+=f"    <td colspan=1 style='background:#FF6161;'>{esc(val)}</td><td style='width:20px;background:#FF6161;'></td>\n"
             elif blue:
-                ret+=f"    <td colspan=1 style='background:#BEEDFF;'>{val}</td><td style='width:20px;background:#BEEDFF;'></td>\n"
+                ret+=f"    <td colspan=1 style='background:#BEEDFF;'>{esc(val)}</td><td style='width:20px;background:#BEEDFF;'></td>\n"
             else:
-                ret+=f"    <td colspan=1>{val}</td><td style='width:20px;'></td>\n"
+                ret+=f"    <td colspan=1>{esc(val)}</td><td style='width:20px;'></td>\n"
         ret+='    </tr>\n'
         if blue:
             blue=0
