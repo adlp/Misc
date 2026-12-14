@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.21"
+Version="1.22"
 
 def version():
     print(f"Version {Version}")
@@ -50,7 +50,7 @@ def extraire_date_dump(fichier):
                     date_str = derniere_ligne.replace("-- Dump completed on ", "")
                     return datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
     except Exception as e:
-        print(f"⚠️ Erreur lors de la lecture du fichier {fichier}: {e}")
+        print(f"⚠️ Erreur lors de la lecture du fichier {fichier}: {e}", file=sys.stderr)
     return None
 
 

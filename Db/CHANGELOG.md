@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.22 — avertissements sur stderr — 2026-12-14
+
+- L'avertissement de lecture d'un dump illisible (gzip corrompu, tronqué) partait sur stdout, au milieu du rapport HTML ou du tableau : il part désormais sur stderr.
+
 ## mysql-bkpSupervisor 1.21 — aide et options longues — 2026-12-14
 
 - `-h` sortait en code 1 sans rien afficher et `--help` était sans effet (le script continuait) : aide affichée, code 0.
