@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.26 — import en double retiré — 2026-12-14
+
+- `import configparser` en double retiré. Aucun changement de comportement.
+
 ## mysql-bkpSupervisor 1.25 — Nb backups et taille moyenne sur les seuls dumps — 2026-12-14
 
 - « Nb backups » (`NbFile`), `SizeRep` et « Taille moyenne » comptaient tous les fichiers du répertoire (journaux, temporaires…). Seuls les `.sql.gz` sont désormais comptés.

@@ -6,13 +6,12 @@ import gzip
 import datetime
 import configparser
 import json
-import configparser
 from collections import defaultdict
 from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.25"
+Version="1.26"
 
 def version():
     print(f"Version {Version}")
