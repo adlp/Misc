@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.25 — Nb backups et taille moyenne sur les seuls dumps — 2026-12-14
+
+- « Nb backups » (`NbFile`), `SizeRep` et « Taille moyenne » comptaient tous les fichiers du répertoire (journaux, temporaires…). Seuls les `.sql.gz` sont désormais comptés.
+
 ## mysql-bkpSupervisor 1.24 — liens symboliques en boucle — 2026-12-14
 
 - Avec `followlinks`, un lien vers un répertoire parent faisait redescendre le parcours jusqu'à la limite du noyau (ELOOP) : chaque répertoire de dump apparaissait des dizaines de fois (160 lignes au lieu de 4 dans le test). Un répertoire déjà parcouru (même chemin réel) n'est plus redescendu ; un répertoire atteint par deux liens n'est rapporté qu'une fois.
