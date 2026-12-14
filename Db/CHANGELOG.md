@@ -2,7 +2,7 @@
 
 ## mysql-bkpSupervisor 1.29 — bases statiques (clé static) — 2026-12-14
 
-- Nouvelle clé `static` dans `[DEFAULT]` ou `[<host>]` : liste de bases (dernier élément du chemin) qui bougent rarement, ex. `static = mysql, sys`. Leur colonne « Figée depuis » affiche `statique` au lieu d'une date, ou `modifiée le <date>` tant que le dump d'avant le changement est encore sur disque (comptes ou droits modifiés dans `mysql`, par ex.). Information seule, le code de sortie ne change pas.
+- Nouvelle clé `static` dans `[DEFAULT]` ou `[<host>]` : liste de bases (dernier élément du chemin) qui bougent rarement, ex. `static = mysql, sys, information_schema, performance_schema`. Leur colonne « Figée depuis » affiche `statique` au lieu d'une date, ou `modifiée le <date>` tant que le dump d'avant le changement est encore sur disque (comptes ou droits modifiés dans `mysql`, par ex.). Information seule, le code de sortie ne change pas.
 - README : clé static.
 
 ## mysql-bkpSupervisor 1.28 — Figée depuis ne glisse plus avec la rotation — 2026-12-14
