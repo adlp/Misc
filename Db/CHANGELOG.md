@@ -1,5 +1,9 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.17 — point de montage introuvable — 2026-12-14
+
+- `/proc/mounts` écrit les espaces et tabulations en octal (`\\040`) : un point de montage à espace n'était pas trouvé, `Mount` valait `None` et le tri du rapport plantait (`TypeError` None/chaîne). Champs décodés, et repli sur le chemin du point de montage si le périphérique reste introuvable.
+
 ## mysql-bkpSupervisor 1.16 — nom d'hôte sur chemin court — 2026-12-14
 
 - L'hôte était `racine.split("/")[-3]` : `IndexError` sur un chemin trop court (racine à un seul niveau), hôte vide ou décalé avec un `/` final. Fonction `nom_hote` : 3e élément non vide en partant de la fin, premier élément pour un chemin plus court. Résultat inchangé pour `<root>/<host>/…/<base>`.

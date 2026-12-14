@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import getopt,sys,os
+import getopt,sys,os,re
 import gzip
 import datetime
 import configparser
@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.16"
+Version="1.17"
 
 def version():
     print(f"Version {Version}")
@@ -71,6 +71,10 @@ def infos_repertoire(nom_repertoire,debug=0):
 
     return nombre_fichiers, taille_totale
 
+def decode_mounts(champ):
+    """Décode les échappements octaux de /proc/mounts (\\040 = espace)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), champ)
+
 def infos_stockage(path,debug=0):
     # 🔁 Résout tous les symlinks
     real_path = Path(path).resolve()
@@ -91,10 +95,13 @@ def infos_stockage(path,debug=0):
     with open("/proc/mounts", "r") as f:
         for line in f:
             parts = line.split()
-            if len(parts) >= 2 and parts[1] == str(mount_point):
-                device = parts[0]
+            # /proc/mounts échappe espace, tabulation… en octal (\040)
+            if len(parts) >= 2 and decode_mounts(parts[1]) == str(mount_point):
+                device = decode_mounts(parts[0])
                 break
 
+    if device is None:
+        device = str(mount_point)  # jamais None : sert de clé de tri
     return device, espace_libre
 
 def nom_hote(racine):
