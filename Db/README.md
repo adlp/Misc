@@ -33,4 +33,5 @@ mysql-bkpSupervisor [-d] [-l] [-v] [-h]
 
 - `-l` : rapport HTML (sinon tableau texte) ; `-d` : debug ; `-v` : version.
 - Parcourt `root` (section `[root]`, avec `cachefile`) : chaque répertoire `<host>/…/<base>` doit contenir un `.sql.gz` récent (`max_age_hours`, section `[<host>]` ou `[DEFAULT]`). Clé `ignore` dans la section d'un répertoire : répertoire ignoré.
-- Code de sortie 2 si un dump manque, est invalide ou trop vieux, ou si la place libre d'un volume ne suffit pas au prochain dump.
+- Statuts : `OK`, ` tooOld`, `Invalid` (pas de date de fin de dump), `NoDump`, `NoMaxAge` (`max_age_hours` absent ou non numérique).
+- Code de sortie 2 si un dump manque, est invalide ou trop vieux, si `max_age_hours` manque, ou si la place libre d'un volume ne suffit pas au prochain dump.

@@ -1,5 +1,11 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.15 — max_age_hours absent : statut NoMaxAge — 2026-12-14
+
+- `max_age_hours` absent de la section de l'hôte et de `[DEFAULT]`, ou non numérique : plantage `KeyError`/`ValueError`. Le répertoire est désormais signalé en erreur `NoMaxAge` (code 2) et les autres sont contrôlés.
+- Valeur décimale acceptée (`max_age_hours=26.5`).
+- README : liste des statuts.
+
 ## mysql-bkpSupervisor 1.14 — fichier disparu pendant le parcours — 2026-12-14
 
 - `infos_repertoire` renvoyait une chaîne sur `FileNotFoundError` (fichier supprimé par une rotation pendant le parcours, lien cassé) : plantage `ValueError: too many values to unpack`. Le fichier est désormais ignoré.

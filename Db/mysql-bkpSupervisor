@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.14"
+Version="1.15"
 
 def version():
     print(f"Version {Version}")
@@ -223,8 +223,17 @@ def parcourir_arborescence(cfg,debug=0):
                 #status[racine]['left']=format_taille(status[racine]['left'])
                 status[racine]['left']=status[racine]['left']
                 status[racine]['host']=racine.split("/")[-3]
-                max_age=int(cfg[status[racine]["host"]]["max_age_hours"])
-                if delta.total_seconds() > max_age*60*60:
+                try:
+                    max_age=float(cfg[status[racine]["host"]]["max_age_hours"])
+                except (KeyError, ValueError):
+                    max_age=None  # absent de [host] et de [DEFAULT], ou non numérique
+                if max_age is None:
+                    prefixe = "🛑"
+                    status[racine]["Nom"]=racine
+                    status[racine]['Status']='NoMaxAge'
+                    status[racine]["Last"]=derniere_date_dump
+                    ret+=1
+                elif delta.total_seconds() > max_age*60*60:
                     prefixe = "🛑"
                     #status['TooOld'].append(f"{racine} : {derniere_date_dump}")
                     status[racine]["Nom"]=racine
@@ -507,7 +516,7 @@ for racine in tabl2:
 
 if html:
 #        print(htmlTabelise(reshos,colnames=['nom','duree','depuis','derniere','taille','recuperable','reste'],errhost=errhost))
-    print(htmlTabeliseSpec(tabl2,colnames=['Nom',"Status","Last"],errhost=[' tooOld','Invalid','NoDump']))
+    print(htmlTabeliseSpec(tabl2,colnames=['Nom',"Status","Last"],errhost=[' tooOld','Invalid','NoDump','NoMaxAge']))
 else:
     print(prettyTabelise(tabl2))
 
