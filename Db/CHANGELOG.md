@@ -1,5 +1,10 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.09 — version en chaîne — 2026-12-14
+
+- `Version` devient une chaîne : en nombre flottant, 1.10 se serait affiché 1.1.
+- README : usage, configuration et codes de sortie.
+
 ## dump2dump 1.0.12 — options de liste cumulables — 2026-12-11
 
 - `--include`, `--exclude`, `--exclude-schema` et `--include-schema` répétés : seule la dernière occurrence comptait (argparse `nargs="+"` sans `extend`), donc `--include a --include b` ne gardait que `b`. Les occurrences se cumulent désormais (`action="extend"`).

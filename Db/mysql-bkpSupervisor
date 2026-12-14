@@ -11,7 +11,7 @@ from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version=1.08
+Version="1.09"
 
 def version():
     print(f"Version {Version}")
