@@ -6,12 +6,13 @@ import gzip
 import datetime
 import configparser
 import json
+import hashlib
 from collections import defaultdict
 from pathlib import Path
 #import shutil
 
 cfgfile=os.path.expanduser("~/.mysql-bkpSupervisorrc")
-Version="1.26"
+Version="1.27"
 
 def version():
     print(f"Version {Version}")
@@ -38,20 +39,29 @@ def lire_configuration(fichier_ini,uknIsDefault=0):
 
 
 def extraire_date_dump(fichier):
-    """ Extrait la date de la dernière ligne du fichier .sql.gz """
+    """ Extrait la date de la dernière ligne du fichier .sql.gz et l'empreinte du contenu.
+
+    Retourne (date, empreinte) ou (None, None). L'empreinte (SHA-256 du contenu
+    décompressé, ligne « -- Dump completed on » exclue) est identique entre deux
+    dumps d'une base qui n'a pas bougé.
+    """
     try:
-        with gzip.open(fichier, 'rt', encoding='utf-8', errors="ignore") as f:
+        empreinte = hashlib.sha256()
+        with gzip.open(fichier, 'rb') as f:
             derniere_ligne = None
             for ligne in f:  # en flux : seule la dernière ligne est gardée
                 derniere_ligne = ligne
+                if not ligne.startswith(b"-- Dump completed"):
+                    empreinte.update(ligne)
             if derniere_ligne is not None:
-                derniere_ligne = derniere_ligne.strip()
+                derniere_ligne = derniere_ligne.decode('utf-8', errors="ignore").strip()
                 if "-- Dump completed on" in derniere_ligne:
                     date_str = derniere_ligne.replace("-- Dump completed on ", "")
-                    return datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+                    date = datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+                    return date, empreinte.hexdigest()
     except Exception as e:
         print(f"⚠️ Erreur lors de la lecture du fichier {fichier}: {e}", file=sys.stderr)
-    return None
+    return None, None
 
 
 def infos_repertoire(nom_repertoire,debug=0):
@@ -191,6 +201,7 @@ def parcourir_arborescence(cfg,debug=0):
 
             # Lectures des dates
             lastFileSize=0
+            empreintes={}  # date -> empreinte du contenu
             for fichier in fichiers_sql:
                 chemin_fichier = os.path.join(racine, fichier)
                 try:
@@ -200,19 +211,21 @@ def parcourir_arborescence(cfg,debug=0):
                 if chemin_fichier in cachecleaning:
                     cachecleaning.remove(chemin_fichier)
                 entree = cache.get(chemin_fichier)
-                # Le cache ne vaut que pour le fichier tel qu'il était : même mtime, même taille.
+                # Le cache ne vaut que pour le fichier tel qu'il était : même mtime, même taille
+                # (et une entrée sans empreinte, d'avant la 1.27, est recalculée).
                 if (isinstance(entree, dict) and entree.get("mtime") == st.st_mtime
-                        and entree.get("size") == st.st_size):
-                    date_dump = entree["date"]
+                        and entree.get("size") == st.st_size and entree.get("hash")):
+                    date_dump, empreinte = entree["date"], entree["hash"]
                 else:
                     if debug:
                         print(f"  Computing ${chemin_fichier}")
-                    date_dump=extraire_date_dump(chemin_fichier)
+                    date_dump, empreinte = extraire_date_dump(chemin_fichier)
                 if date_dump:
                     if not dates_dumps or date_dump > max(dates_dumps):
                         lastFileSize=st.st_size  # taille du dump le plus récent
                     dates_dumps.append(date_dump)
-                    nouvelle={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size}
+                    empreintes[date_dump]=empreinte
+                    nouvelle={"date": date_dump, "mtime": st.st_mtime, "size": st.st_size, "hash": empreinte}
                     if cache.get(chemin_fichier) != nouvelle:
                         cache[chemin_fichier]=nouvelle
                         cache_modifie=True
@@ -242,10 +255,19 @@ def parcourir_arborescence(cfg,debug=0):
             if dates_dumps:
                 # Détermination du dump le plus récent
                 derniere_date_dump = max(dates_dumps)
+                # Figée depuis : date du plus ancien dump de la série d'identiques qui
+                # se termine au dernier (vide si le dernier diffère du précédent).
+                serie=sorted(empreintes, reverse=True)
+                debut=serie[0]
+                for d in serie[1:]:
+                    if empreintes[d] != empreintes[serie[0]]:
+                        break
+                    debut=d
+                figee = debut if debut != serie[0] else ""
+                status[racine]={}
                 delta = maintenant - derniere_date_dump
                 #prefixe = "🛑" if delta.total_seconds() > 86400 else ""  # 86400 sec = 24h
                 prefixe=""
-                status[racine]={}
                 status[racine]['NbFile'],status[racine]['SizeRep']=infos_repertoire(racine,debug)
                 #status[racine]['LastFileSize']=format_taille(lastFileSize)
                 status[racine]['LastFileSize']=lastFileSize
@@ -283,6 +305,7 @@ def parcourir_arborescence(cfg,debug=0):
                     status[racine]["Nom"]=racine
                     status[racine]['Status']='OK'
                     status[racine]["Last"]=derniere_date_dump
+                status[racine]['Frozen']=figee  # information seule, pas une erreur
                 if debug:
                     print(f"{prefixe} Dernier dump pour {racine} : {derniere_date_dump}")
 
@@ -425,6 +448,7 @@ def htmlTabeliseSpec(tabl,border=0,colnames=None,errhost=[]):
     ret+="<th>Nom</th>\n"
     ret+="<th>Status</th>\n"
     ret+="<th>Last</th>\n"
+    ret+="<th>Figée depuis</th>\n"
     ret+="<th>Nb backups</th>\n"
     ret+="<th>Taille moyenne</th>\n"
     ret+="<th>Taille dernier</th>\n"
@@ -447,6 +471,7 @@ def htmlTabeliseSpec(tabl,border=0,colnames=None,errhost=[]):
         else:
             ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['Status'])}</td>\n"
         ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['Last'])}</td>\n"
+        ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine].get('Frozen', ''))}</td>\n"
         ret+=f"<td class='{odev}{border}center'>{esc(tabl[racine]['NbFile'])}</td>\n"
         ret+=f"<td class='{odev}{border}right'>{esc(tabl[racine]['SizeMedium'])}</td>\n"
         ret+=f"<td class='{odev}{border}right'>{esc(tabl[racine]['LastFileSize'])}</td>\n"

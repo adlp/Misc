@@ -1,5 +1,12 @@
 # Changelog — Db
 
+## mysql-bkpSupervisor 1.27 — colonne Figée depuis — 2026-12-14
+
+- Nouvelle colonne « Figée depuis » (`Frozen`, texte et HTML) : date du plus ancien dump de la série de dumps identiques qui se termine au dernier ; vide si le dernier dump diffère du précédent. Information seule, le code de sortie ne change pas.
+- Empreinte SHA-256 du contenu décompressé (ligne `-- Dump completed on` exclue), calculée pendant la lecture de la date déjà faite et gardée dans le cache (clé `hash`) : pas de lecture en plus.
+- Les entrées de cache sans empreinte sont recalculées : au premier lancement, tous les dumps sont relus une fois.
+- README : colonne Figée depuis.
+
 ## mysql-bkpSupervisor 1.26 — import en double retiré — 2026-12-14
 
 - `import configparser` en double retiré. Aucun changement de comportement.
