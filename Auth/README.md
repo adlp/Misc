@@ -3,7 +3,7 @@
 Deux commandes pour l'API Authentik, avec le même fichier de configuration `~/.authentikrc` :
 
 - `last-authentik` : connexions à la manière de `last` (et `lastb` par `--failed`), ou événements bruts (`-a`/`-A`) ;
-- `authentik-ctl` : sessions, révocation et événements, en sous-commandes (voir plus bas).
+- `authentik-ctl` : sessions, révocation, désactivation/réactivation de comptes et événements, en sous-commandes (voir plus bas).
 
 ## last-authentik
 
@@ -114,7 +114,7 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | Code | Sens |
 |---|---|
 | 0 | succès |
-| 1 | `authentik-ctl revoke`/`revoke-user` : au moins une session non révoquée (introuvable, non confirmée, refusée) |
+| 1 | `authentik-ctl revoke`/`revoke-user` : au moins une session non révoquée (introuvable, non confirmée, refusée) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) |
 | 2 | option invalide (argparse), options incompatibles, option déplacée dans `authentik-ctl` |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |
@@ -122,13 +122,15 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 
 ## authentik-ctl
 
-Sessions authentifiées, révocation et événements, en sous-commandes. Même configuration que `last-authentik` (section `-s`, clés `url`, `token`, `event_limit`, `hideuser`, `page_size`, `timeout`, `query_*`, `dsn` : voir plus haut) ; même installation (module à côté du script).
+Sessions authentifiées, révocation, désactivation/réactivation de comptes et événements, en sous-commandes. Même configuration que `last-authentik` (section `-s`, clés `url`, `token`, `event_limit`, `hideuser`, `page_size`, `timeout`, `query_*`, `dsn` : voir plus haut) ; même installation (module à côté du script).
 
 ```
 authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
   sessions     [-u USER] [-U USER] [-e EMAIL] [-E EMAIL] [--ip IP] [--exclude-ip IP] [-l|-n N] [-f]
   revoke       UUID… [-y] [-f]
   revoke-user  USER… [-y] [-f]
+  disable-user USER… [-y] [-f]    (alias kick-ban)
+  enable-user  USER… [-y] [-f]    (alias unban)
   events       [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL] [-b BRAND] [-B BRAND] [-C] [-i ID]
                [--ip IP] [--exclude-ip IP] [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ]
 ```
@@ -136,12 +138,36 @@ authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
 - Les options globales `-s`, `-V` et `--no-hide` s'écrivent avant ou après la sous-commande. Sans sous-commande : aide, code 2. `-V` ne lit pas la configuration.
 - `sessions` : l'ancien `last-authentik -S` (même ligne, même tri, même limite `event_limit`, `-l 0` = sans limite). `-n` est un alias de `-l`.
 - `revoke UUID…` : l'ancien `-R` ; `revoke-user USER…` : l'ancien `--revoke-user`. Confirmation `[o/N]` par session (`revoke`) ou par utilisateur (`revoke-user`), `-y` obligatoire hors terminal (code 2). Sessions introuvables, non confirmées ou refusées : code 1 ; utilisateur sans session : pas un échec.
+- `disable-user USER…` / `enable-user USER…` (alias `kick-ban` / `unban`) : désactive / réactive des comptes (voir plus bas). Mêmes options que `revoke-user` : `-y` (obligatoire hors terminal, code 2), `-f`.
 - `events` : l'ancien affichage d'événements de `last-authentik` (tous les types d'action par défaut), mêmes filtres, mêmes règles de préfiltrage serveur.
-- `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke` ni `revoke-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), elle masque **toutes** les sessions de `utilisateur` (partie avant `%`, sans casse ; `#pk` possible). `--no-hide` désactive le masquage.
-- Codes de sortie : ceux de `last-authentik` (0, 1 pour une session non révoquée, 2, 3, 4, 5).
+- `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke`, `revoke-user`, `disable-user` ni `enable-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), elle masque **toutes** les sessions de `utilisateur` (partie avant `%`, sans casse ; `#pk` possible). `--no-hide` désactive le masquage.
+- Codes de sortie : ceux de `last-authentik` (0, 2, 3, 4, 5) ; 1 : au moins une session non révoquée (`revoke`, `revoke-user`) ou un compte en échec (`disable-user`, `enable-user`).
 
 Détails repris de l'ancien `last-authentik -S`/`-R`/`--revoke-user` :
 
 - `sessions` : utilisateur, dernière IP, dernière utilisation → expiration (UTC), navigateur/système, pays et ville (GeoIP du serveur), uuid. L'API ne donne que le pk de l'utilisateur : nom et email sont lus sur `query_users`, une fois par utilisateur ; si le jeton ne peut pas lire les utilisateurs, la session s'affiche `#pk` (filtrable par `-u '#pk'`), avec un avertissement unique. Le jeton ne voit que ses propres sessions s'il n'appartient pas à un administrateur. Tous les filtres sont locaux.
 - `revoke` : uuid validé (toute autre chaîne : code 2), un uuid donné deux fois n'est traité qu'une fois ; la session est lue et affichée avant la confirmation, puis supprimée (`DELETE`) : l'utilisateur devra se reconnecter.
 - `revoke-user` : nom sans casse ou `#pk` ; une suppression par session (compatible 2024.2) ; refus de confirmation : toutes ses sessions comptent comme non révoquées (code 1).
+
+### disable-user / enable-user (kick-ban / unban)
+
+`authentik-ctl disable-user USER…` désactive des comptes (`PATCH /api/v3/core/users/<pk>/` avec `{"is_active": false}`), `enable-user USER…` les réactive (`true`). Alias : `kick-ban` = `disable-user` (bloque le compte et coupe toutes ses sessions en une commande), `unban` = `enable-user`. `USER` : nom d'utilisateur ou `#pk` ; un même compte (même pk, p. ex. `bob` et `#2`) n'est traité qu'une fois ; `Zed` et `ZED` sont deux arguments distincts, chacun résolu (exact d'abord) ; `hideuser` n'est pas appliqué. Le jeton doit pouvoir modifier les utilisateurs.
+
+Résolution : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `username` du serveur (égalité, sensible à la casse), puis, s'il n'y a rien, par `search` ; parmi les résultats, l'égalité exacte l'emporte, sinon l'égalité sans casse. Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`. Un argument commençant par `#` est toujours un pk (un nom d'utilisateur commençant par `#` se vise par son pk) ; un nom commençant par `-` se donne après `--`. Introuvable : message sur stderr, échec.
+
+`disable-user`, pour chaque compte :
+
+1. refus si c'est le compte du jeton (pk de `users/me/`, lu une seule fois ; réponse `{"user": {...}}`, un objet utilisateur direct est accepté aussi) : rien n'est envoyé, échec. Si `users/me/` est illisible : avertissement unique et refus de chaque compte (impossible d'exclure le compte du jeton), échec ;
+2. ligne `username  name  email  actif|inactif  [superutilisateur]  sessions: N  (pk)` (N = sessions authentifiées non expirées du compte, lues une fois ; `?` si illisibles) ; `-f` : JSON du compte ;
+3. déjà inactif : `déjà désactivé`, pas un échec ; sinon confirmation `Désactiver USER (N session(s) révoquée(s)) ? [o/N]` (sauf `-y`) puis `PATCH` ; refus du serveur (HTTP ≠ 200, p. ex. 400 pour un compte de service interne) : échec ;
+4. filet : les sessions sont relues et celles qui restent pour ce compte sont révoquées une à une (`DELETE`), avec `USER : N session(s) restante(s) révoquée(s)` ; sessions illisibles : échec (l'absence de session n'est pas prouvée). Étape faite aussi pour un compte déjà inactif, sans question (le compte est déjà bloqué : couper ses sessions restantes est le but).
+
+`enable-user` : même résolution, pas de garde « compte du jeton », pas de sessions ; déjà actif : `déjà actif`, pas un échec ; sinon confirmation `Réactiver USER ? [o/N]` puis `PATCH`.
+
+Effet exact de la désactivation, tel que vérifié dans le source d'Authentik (`main` et 2024.2) :
+
+- le compte est conservé (rien n'est supprimé) mais ne peut plus se connecter (`is_active` faux) ;
+- le serveur supprime lui-même les sessions du compte (signal `post_save` en `main`, `partial_update` en 2024.2) ; le filet ci-dessus vérifie et complète ;
+- les jetons OAuth/API déjà émis ne sont, à notre connaissance, **pas** révoqués (supprimés) par cette commande ; l'authentification Bearer de l'API refuse en revanche un compte inactif (source `authentik/api/authentication.py`, `main` et 2024.2), ce qui couvre les jetons d'API, pas forcément d'autres usages des jetons OAuth déjà émis (non vérifié) ;
+- aucune protection côté serveur contre l'auto-désactivation : c'est la garde du compte du jeton qui l'empêche ;
+- un compte de service interne est refusé par le serveur (HTTP 400).

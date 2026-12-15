@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -20,7 +20,7 @@ common.add_argument('-V','--version', action='version', version=f'authentik-ctl 
 common.add_argument('-s','--section', type=str, default=argparse.SUPPRESS, help="Nom de la section de cfg (defaut:authentik)")
 common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (sessions et événements)")
 
-parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, révoquer")
+parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, révoquer ; désactiver, réactiver des comptes")
 sub = parser.add_subparsers(dest='cmd', metavar='COMMANDE')
 
 def add_filters(p):
@@ -52,6 +52,19 @@ p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur (
 p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
 
+# disable-user / enable-user : PATCH is_active
+p_dis = sub.add_parser('disable-user', aliases=['kick-ban'], parents=[common], help='Désactiver des comptes et couper toutes leurs sessions',
+                       description="Désactive les comptes donnés (nom, sans casse si unique, ou #pk) : connexion impossible, sessions supprimées par le serveur puis vérifiées (celles qui restent sont révoquées). Refuse le compte du jeton (et tout compte si users/me/ est illisible). Confirmation [o/N] par utilisateur ; compte déjà désactivé : ses sessions restantes sont révoquées sans question. hideuser non appliqué.")
+p_dis.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
+p_dis.add_argument('-y','--yes', help='Désactiver sans confirmation (obligatoire hors terminal)',action='store_true')
+p_dis.add_argument('-f','--full', help='Affiche l’utilisateur en JSON avant confirmation',action='store_true')
+
+p_ena = sub.add_parser('enable-user', aliases=['unban'], parents=[common], help='Réactiver des comptes',
+                       description="Réactive les comptes donnés (nom, sans casse si unique, ou #pk), après une confirmation [o/N] par utilisateur. hideuser non appliqué.")
+p_ena.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
+p_ena.add_argument('-y','--yes', help='Réactiver sans confirmation (obligatoire hors terminal)',action='store_true')
+p_ena.add_argument('-f','--full', help='Affiche l’utilisateur en JSON avant confirmation',action='store_true')
+
 # events : l'ancien affichage des événements de last-authentik
 p_ev = sub.add_parser('events', parents=[common], help='Lister les événements',
                       description="Liste les événements (tous types d'action par défaut), le plus récent d'abord. hideuser (utilisateur%brand) appliqué sauf --no-hide.")
@@ -70,8 +83,11 @@ args = parser.parse_args(namespace=argparse.Namespace(section="authentik", no_hi
 if args.cmd is None:
     parser.print_help(sys.stderr)
     sys.exit(2)
-if args.cmd in ('revoke', 'revoke-user') and not args.yes and not sys.stdin.isatty():
-    sub.choices[args.cmd].error(f"{args.cmd} hors terminal : confirmer par -y/--yes")
+# alias : le nom saisi reste dans les messages argparse (sub.choices[alias]), le traitement suit le nom canonique
+shown_cmd = args.cmd
+args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user'}.get(args.cmd, args.cmd)
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and not sys.stdin.isatty():
+    sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
 # 🔧 Lecture du fichier INI
 cfg = ak.load_config(args.section, os.path.basename(__file__), __version__)
@@ -82,6 +98,14 @@ if args.cmd == 'revoke':
 
 if args.cmd == 'revoke-user':
     failed = ak.revoke_user_sessions(cfg, args.user, args.full, args.yes)
+    sys.exit(1 if failed else 0)
+
+if args.cmd == 'disable-user':
+    failed = ak.disable_users(cfg, args.user, args.full, args.yes)
+    sys.exit(1 if failed else 0)
+
+if args.cmd == 'enable-user':
+    failed = ak.enable_users(cfg, args.user, args.full, args.yes)
     sys.exit(1 if failed else 0)
 
 limit = args.limit if args.limit is not None else cfg.event_limit

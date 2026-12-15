@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## authentik-ctl 1.1.0 — disable-user / enable-user (kick-ban / unban) — 2026-12-15
+
+- `disable-user USER…` (alias `kick-ban`) : désactive des comptes (`PATCH users/<pk>/` `{"is_active": false}`) ; le compte est conservé mais ne peut plus se connecter, le serveur supprime ses sessions ; filet : sessions relues, celles qui restent révoquées une à une. Bloque l'utilisateur et coupe toutes ses sessions en une commande.
+- `enable-user USER…` (alias `unban`) : réactive des comptes (`{"is_active": true}`).
+- Résolution : nom exact (filtre `username`, sensible à la casse), sinon `search` puis égalité sans casse ; comptes ne différant que par la casse refusés (préciser par `#pk`) ; `#pk` accepté ; un même compte (même pk) traité une fois, `Zed` et `ZED` restant deux cibles.
+- Refus de désactiver le compte du jeton (`users/me/`), et de tout compte si `users/me/` est illisible ; ligne de résumé du compte (`-f` : JSON) ; confirmation `[o/N]` par compte, `-y` obligatoire hors terminal (code 2) ; déjà inactif/actif : pas un échec ; compte déjà inactif : sessions restantes révoquées sans question.
+- Code 1 si un compte échoue (introuvable, ambigu, refusé, non confirmé, refusé par le serveur — p. ex. 400 compte de service —, sessions restantes non révoquées ou illisibles).
+- `authentik_common.py` : `find_user`, `current_user_pk`, `account_line`, `sweep_sessions`, `set_users_active`, `disable_users`, `enable_users`.
+
 ## last-authentik 3.0.0 — au plus près de last (lastb par --failed) — 2026-12-15
 
 Changements incompatibles :

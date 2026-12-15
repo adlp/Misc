@@ -10,7 +10,7 @@ warnings.filterwarnings("ignore", message=r"urllib3 \(.*\) or chardet \(.*\) doe
 import requests
 import argparse
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 import ipaddress
 import os
 import re
@@ -108,6 +108,8 @@ def load_config(section, script, version):
         }
     cfg.users_cache = {}
     cfg.users_warned = False
+    cfg.me_read = False     # users/me/ lu (une fois)
+    cfg.me_pk = None        # pk du compte du jeton, None si illisible
     return cfg
 
 # 📡 Requêtes API
@@ -138,10 +140,11 @@ def api_get(cfg, path, params=None, soft=False):
         print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
         sys.exit(5)
 
-def api_request(cfg, method, path):
-    """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3."""
+def api_request(cfg, method, path, json=None, params=None):
+    """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3.
+    json : corps JSON (Content-Type posé par requests) ; params : paramètres d'URL."""
     try:
-        return requests.request(method, f"{cfg.url}{path}", headers=cfg.headers, timeout=cfg.timeout)
+        return requests.request(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
         _network_error(cfg, e)
 
@@ -250,8 +253,8 @@ def list_sessions(cfg, flt, limit, full=False, hide=False):
 
 # 🗑️ Révocation
 
-def confirm(question, yes=False):
-    """Vrai si yes ou réponse o/oui/y/yes ; Ctrl-C : arrêt, code 1."""
+def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est révoqué."):
+    """Vrai si yes ou réponse o/oui/y/yes ; Ctrl-C : message `interrupted`, arrêt, code 1."""
     if yes:
         return True
     try:
@@ -259,7 +262,7 @@ def confirm(question, yes=False):
     except EOFError:
         answer = ''
     except KeyboardInterrupt:
-        print("\nInterrompu : rien d'autre n'est révoqué.", file=sys.stderr)
+        print(f"\n{interrupted}", file=sys.stderr)
         sys.exit(1)
     return answer.strip().lower() in ('o', 'oui', 'y', 'yes')
 
@@ -333,6 +336,203 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
             if not delete_session(cfg, sid):
                 failed += 1
     return failed
+
+# 🔒 Désactivation / réactivation de comptes
+
+def active_sessions(sessions, pk):
+    """Sessions non expirées (ou d'expiration illisible) de l'utilisateur pk, parmi celles de fetch_sessions."""
+    now = datetime.now(timezone.utc)
+    mine = []
+    for sess in sessions:
+        if str(sess.get('user')) != str(pk):
+            continue
+        expires = parse_created(sess.get('expires'))
+        if expires is not None and expires < now:
+            continue
+        mine.append(sess)
+    return mine
+
+def _users_query(cfg, params):
+    """Utilisateurs d'une requête de liste, toutes pages lues : (liste, None), ou (None, motif) si HTTP ≠ 200 / non JSON."""
+    users = []
+    page = 1
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    while page:
+        r = api_request(cfg, 'GET', cfg.query_users, params={**params, **sparams, 'page': page})
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        if not isinstance(data, dict):
+            return None, f"HTTP {r.status_code} {r.reason} : {r.text[:300]}"
+        users += [u for u in data.get('results', []) if isinstance(u, dict)]
+        page = (data.get('pagination') or {}).get('next') or 0
+    return users, None
+
+def find_user(cfg, target):
+    """Résout `#pk` ou un nom : (utilisateur dict, None) ou (None, message d'échec).
+    #pk : lecture directe (le pk ne contient que des chiffres : il va dans le chemin).
+    Nom : filtre serveur `username` (égalité, casse non garantie) puis, faute de mieux,
+    recherche `search` ; dans les résultats : égalité exacte, sinon égalité sans casse.
+    Plusieurs candidats sans casse : refus (action destructrice : on ne devine pas)."""
+    if target.startswith('#'):
+        pk = target[1:]
+        if not re.fullmatch(r'[0-9]+', pk):
+            return None, "utilisateur introuvable"
+        r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/")
+        if r.status_code == 404:
+            return None, "utilisateur introuvable"
+        try:
+            user = r.json() if r.status_code == 200 else None
+        except ValueError:
+            user = None
+        if not isinstance(user, dict):
+            return None, f"lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}"
+        return user, None
+    for params in ({'username': target}, {'search': target}):
+        users, err = _users_query(cfg, params)
+        if users is None:
+            return None, f"recherche impossible : {err}"
+        exact = [u for u in users if u.get('username') == target]
+        if len(exact) == 1:
+            return exact[0], None
+        found = exact or [u for u in users if (u.get('username') or '').lower() == target.lower()]
+        if len(found) == 1:
+            return found[0], None
+        if found:
+            names = ', '.join(f"{u.get('username')} (#{u.get('pk')})" for u in found)
+            return None, f"plusieurs utilisateurs correspondent : {names} ; préciser par #pk"
+    return None, "utilisateur introuvable"
+
+def current_user_pk(cfg):
+    """pk du compte du jeton (users/me/, lu une seule fois). Réponse `{"user": {...}}` (source
+    d'Authentik, main et 2024.2) ; un objet utilisateur direct est accepté aussi.
+    Illisible : avertissement unique, None (l'appelant refuse alors toute désactivation)."""
+    if not cfg.me_read:
+        cfg.me_read = True
+        r = api_request(cfg, 'GET', f"{cfg.query_users}me/")
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        me = data.get('user') if isinstance(data, dict) and isinstance(data.get('user'), dict) else data
+        if isinstance(me, dict) and me.get('pk') is not None:
+            cfg.me_pk = me['pk']
+        else:
+            print(f"Avertissement : compte du jeton illisible via {cfg.query_users}me/ (HTTP {r.status_code}) : impossible d'exclure l'auto-désactivation, désactivations refusées", file=sys.stderr)
+    return cfg.me_pk
+
+def account_line(user, sessions=None):
+    """Ligne d'un compte : username  name  email  actif|inactif  [superutilisateur]  [sessions: N]  (pk)."""
+    active = user.get('is_active')
+    parts = [user.get('username') or '', user.get('name') or '', user.get('email') or '',
+             'actif' if active is True else 'inactif' if active is False else '?']
+    if user.get('is_superuser'):
+        parts.append('superutilisateur')
+    if sessions is not None:
+        parts.append(f"sessions: {sessions}")
+    parts.append(f"({user.get('pk')})")
+    return '  '.join(parts)
+
+def sweep_sessions(cfg, label, pk):
+    """Filet après désactivation : relit les sessions et révoque (DELETE) celles qui restent
+    pour ce pk (le serveur doit les avoir supprimées ; vérifié, pas supposé). Vrai si tout va bien
+    (sessions illisibles = faux : l'absence de session n'est pas prouvée)."""
+    sessions = fetch_sessions(cfg, soft=True)
+    if sessions is None:
+        print(f"{label} : sessions illisibles, impossible de vérifier qu'il n'en reste pas", file=sys.stderr)
+        return False
+    ok = True
+    revoked = 0
+    for sess in active_sessions(sessions, pk):
+        sid = sess.get('uuid')
+        try:
+            sid = str(uuid.UUID(str(sid)))
+        except ValueError:
+            print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+            ok = False
+            continue
+        if delete_session(cfg, sid):
+            revoked += 1
+        else:
+            ok = False
+    if revoked:
+        print(f"{label} : {revoked} session(s) restante(s) révoquée(s)")
+    return ok
+
+def set_users_active(cfg, users, active, full=False, yes=False):
+    """Désactive (active=False) ou réactive (active=True) chaque utilisateur (nom, ou #pk ;
+    doublons sans casse ignorés) par PATCH is_active. Désactivation : refus du compte du jeton,
+    sessions comptées avant (nombre affiché dans la confirmation), filet sweep_sessions après.
+    Déjà dans l'état voulu : pas un échec. Rend le nombre d'utilisateurs en échec."""
+    failed = 0
+    cache = {}
+    def sessions_of(pk):
+        """Nombre de sessions actives de pk (None si sessions illisibles) ; sessions lues une seule fois."""
+        if 'all' not in cache:
+            cache['all'] = fetch_sessions(cfg, soft=True)
+            if cache['all'] is None:
+                print("Avertissement : sessions illisibles (droits du jeton ?), nombre de sessions inconnu", file=sys.stderr)
+        return None if cache['all'] is None else len(active_sessions(cache['all'], pk))
+    done_pks = set()   # doublons par compte résolu, pas par nom : Zed et ZED peuvent être deux comptes
+    for label in dict.fromkeys(users):
+        user, err = find_user(cfg, label)
+        if user is None:
+            print(f"{label} : {err}", file=sys.stderr)
+            failed += 1
+            continue
+        pk = user.get('pk')
+        if str(pk) in done_pks:
+            continue
+        done_pks.add(str(pk))
+        n = None
+        if not active:
+            me = current_user_pk(cfg)
+            if me is None:   # compte du jeton inconnu : la cible pourrait l'être, refus (fail-closed)
+                print(f"{label} : refus, compte du jeton inconnu (users/me/ illisible)", file=sys.stderr)
+                failed += 1
+                continue
+            if str(me) == str(pk):
+                print(f"{label} : refus, c'est le compte du jeton (#{me}) : il se couperait lui-même l'accès", file=sys.stderr)
+                failed += 1
+                continue
+            n = sessions_of(pk)
+        print(account_line(user, None if active else '?' if n is None else n))
+        if full:
+            print(json.dumps(user, indent=2))
+        if user.get('is_active') is active:
+            print(f"{label} : {'déjà actif' if active else 'déjà désactivé'}")
+        else:
+            if active:
+                question, declined, refused, done = (f"Réactiver {label} ? [o/N] ", "non réactivé", "réactivation refusée", "réactivé")
+            else:
+                question, declined, refused, done = (f"Désactiver {label} ({'?' if n is None else n} session(s) révoquée(s)) ? [o/N] ", "non désactivé", "désactivation refusée", "désactivé")
+            if not confirm(question, yes, "Interrompu : rien d'autre n'est modifié."):
+                print(f"{label} : {declined}")
+                failed += 1
+                continue
+            r = api_request(cfg, 'PATCH', f"{cfg.query_users}{pk}/", json={'is_active': active})
+            if r.status_code != 200:
+                print(f"{label} : {refused} : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+                failed += 1
+                continue
+            print(f"{label} : {done}")
+        if not active:
+            if not sweep_sessions(cfg, label, pk):
+                failed += 1
+            if cache.get('all') is not None:   # ses sessions n'existent plus : ne pas les recompter pour un autre argument
+                cache['all'] = [x for x in cache['all'] if str(x.get('user')) != str(pk)]
+    return failed
+
+def disable_users(cfg, users, full=False, yes=False):
+    return set_users_active(cfg, users, False, full, yes)
+
+def enable_users(cfg, users, full=False, yes=False):
+    return set_users_active(cfg, users, True, full, yes)
 
 # 📜 Événements
 
