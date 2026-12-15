@@ -2,22 +2,70 @@
 
 import argparse
 import os
+import re
 import sys
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
 # module commun, à côté du script (installation par lien symbolique : realpath)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "2.5.1"
+__version__ = "3.0.0"
 
-# 🧰 Arguments CLI pour filtrage
-parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
+# 🕰️ Instants --since/--until (heure locale)
+
+UNITS = {'min': 60, 'mins': 60, 'minute': 60, 'minutes': 60,
+         'h': 3600, 'hour': 3600, 'hours': 3600,
+         'd': 86400, 'day': 86400, 'days': 86400,
+         'w': 604800, 'week': 604800, 'weeks': 604800}
+
+def parse_when(value):
+    """Instant en heure locale, comme last : AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday,
+    now, -N<unité> / +N<unité> (min, hours, days, weeks) → datetime avec fuseau."""
+    v = value.strip()
+    now = datetime.now().astimezone()
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    if v == 'now':
+        return now
+    if v == 'today':
+        return midnight.astimezone()
+    if v == 'yesterday':
+        return (midnight - timedelta(days=1)).astimezone()
+    m = re.match(r'^([-+])(\d+)\s*([a-z]+)$', v)
+    if m and m.group(3) in UNITS:
+        delta = timedelta(seconds=int(m.group(2)) * UNITS[m.group(3)])
+        return now - delta if m.group(1) == '-' else now + delta
+    for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
+        try:
+            # datetime naïf = heure locale (astimezone() le situe dans le fuseau local)
+            return datetime.strptime(v, fmt).astimezone()
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday, now, -N<min|hours|days|weeks> ou +N…)")
+
+def fix_relative_argv(argv):
+    """`--since -2days` : argparse prendrait -2days pour une option ; recollé en `--since=-2days`."""
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '--':
+            out += argv[i:]
+            break
+        if a in ('--since', '--until', '-t') and i + 1 < len(argv) and re.match(r'^[-+]\d', argv[i + 1]):
+            out.append(f'{a}={argv[i + 1]}' if a.startswith('--') else f'{a}{argv[i + 1]}')
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+# 🧰 Arguments CLI
+parser = argparse.ArgumentParser(description="Connexions à Authentik, à la manière de last (--failed : lastb ; -a/-A : événements bruts)")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
-parser.add_argument('-S','--sessions', help='Lister les sessions authentifiées au lieu des événements (filtres : -u -U -e -E --ip --exclude-ip -l -f)',action='store_true')
-parser.add_argument('-R','--revoke', help='Révoquer la session d’uuid donné (répétable ; confirmation sauf -y)',action='append',type=ak.parse_uuid,metavar='UUID')
-parser.add_argument('--revoke-user', help='Révoquer toutes les sessions de cet utilisateur (répétable ; confirmation sauf -y)',action='append',metavar='USER')
-parser.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
-parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
-parser.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
+parser.add_argument('-a','--action', help='Mode brut : filtrer par action (pex login_failed)',action="append")
+parser.add_argument('-A','--exclude-action', help='Mode brut : exclure un type d’action',action="append")
 parser.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
 parser.add_argument('-U','--exclude-username', help='Exclure un nom d’utilisateur',action="append")
 parser.add_argument('-e','--email', help='Filtrer par email',action="append")
@@ -29,52 +77,289 @@ parser.add_argument('-i','--id',help="Filtrer par id d'event",action="append")
 parser.add_argument('--ip',help="Filtrer par ip client",action="append")
 parser.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
 parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',action='store_true')
-parser.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher")
+parser.add_argument('-l','-n',"--limit", type=int, help="Nombre maximum de lignes à afficher (0 = sans limite)")
 parser.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
+parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday, now, -N<min|hours|days|weeks>)")
+parser.add_argument("-t","--until", type=parse_when, metavar='T', help="Jusqu'à l'instant T, inclus (mêmes formes que --since)")
+parser.add_argument('-F','--fulltimes', help="Dates et heures complètes (= --time-format full)",action='store_const',const='full',dest='time_format')
+parser.add_argument('--time-format', choices=('notime','short','full','iso'), dest='time_format', help="Format des heures (défaut short)")
+parser.add_argument('-R','--nohostname', help="Sans la colonne IP",action='store_true')
+parser.add_argument('-w','--fullnames', help="Utilisateur et IP complets (non tronqués)",action='store_true')
+parser.add_argument('--failed','--bad', help="Échecs de connexion (login_failed), à la manière de lastb",action='store_true')
+parser.add_argument('--no-hide', help="Ignorer la clé hideuser",action='store_true')
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
-args = parser.parse_args()
-if args.revoke or args.revoke_user:
-    label = ' et '.join(n for n, v in (('-R/--revoke', args.revoke), ('--revoke-user', args.revoke_user)) if v)
-    bad = [o for o, v in (('-S', args.sessions), ('-a', args.action), ('-A', args.exclude_action),
-                         ('-u', args.username), ('-U', args.exclude_username), ('-e', args.email),
-                         ('-E', args.exclude_email), ('-b', args.brand), ('-B', args.exclude_brand),
-                         ('-C', args.no_exclude_config), ('-i', args.id), ('--ip', args.ip),
-                         ('--exclude-ip', args.noip), ('-l', args.limit is not None),
-                         ('--date-min', args.date_min), ('--date-max', args.date_max)) if v]
-    if bad:
-        parser.error(f"{', '.join(bad)} : sans objet avec {label}")
-    if not args.yes and not sys.stdin.isatty():
-        parser.error(f"{label} hors terminal : confirmer par -y/--yes")
-elif args.yes:
-    parser.error("-y/--yes : seulement avec -R/--revoke ou --revoke-user")
+parser.add_argument('users', nargs='*', metavar='USER', help="Nom d'utilisateur (= -u USER)")
+# options passées dans authentik-ctl (3.0.0) : refusées avec un renvoi
+parser.add_argument('-S','--sessions', action='store_true', help=argparse.SUPPRESS)
+parser.add_argument('--revoke','--revoke-user', action='store_true', dest='revoke', help=argparse.SUPPRESS)
+parser.add_argument('-y','--yes', action='store_true', help=argparse.SUPPRESS)
+args = parser.parse_intermixed_args(fix_relative_argv(sys.argv[1:]))
+
 if args.sessions:
-    bad = [o for o, v in (('-a', args.action), ('-A', args.exclude_action), ('-b', args.brand),
-                         ('-B', args.exclude_brand), ('-C', args.no_exclude_config), ('-i', args.id),
-                         ('--date-min', args.date_min), ('--date-max', args.date_max)) if v]
+    parser.error("-S/--sessions : remplacé par « authentik-ctl sessions »")
+if args.revoke:
+    parser.error("--revoke/--revoke-user : remplacés par « authentik-ctl revoke UUID… » et « authentik-ctl revoke-user USER… »")
+if args.yes:
+    parser.error("-y/--yes : sans objet (révocation : « authentik-ctl revoke … -y »)")
+for u in args.users:
+    # ancien `-R UUID` : -R est désormais --nohostname, l'uuid deviendrait un nom d'utilisateur
+    try:
+        uuid.UUID(u)
+    except ValueError:
+        continue
+    parser.error(f"{u} : uuid de session, pas un nom d'utilisateur (révocation : « authentik-ctl revoke {u} »)")
+
+raw = bool(args.action or args.exclude_action)
+if raw:
+    bad = [o for o, v in (('--failed', args.failed), ('-F/--time-format', args.time_format),
+                         ('-R', args.nohostname), ('-w', args.fullnames)) if v]
     if bad:
-        parser.error(f"{', '.join(bad)} : sans objet avec -S/--sessions")
+        parser.error(f"{', '.join(bad)} : sans objet avec -a/-A (événements bruts)")
+usernames = (args.username or []) + args.users
 
 # 🔧 Lecture du fichier INI
 cfg = ak.load_config(args.section, os.path.basename(__file__), __version__)
 
 limit = args.limit if args.limit is not None else cfg.event_limit
+hide = not args.no_hide
 
-flt = ak.Filters(action=args.action, exclude_action=args.exclude_action,
-                 username=args.username, exclude_username=args.exclude_username,
+flt = ak.Filters(action=['login_failed'] if args.failed else args.action, exclude_action=args.exclude_action,
+                 username=usernames or None, exclude_username=args.exclude_username,
                  email=args.email, exclude_email=args.exclude_email,
                  brand=args.brand, exclude_brand=args.exclude_brand,
                  ip=args.ip, exclude_ip=args.noip, id=args.id,
                  excluding=None if args.no_exclude_config else cfg.excluding)
 
-if args.revoke or args.revoke_user:
-    failed = ak.revoke_sessions(cfg, args.revoke, args.full, args.yes) if args.revoke else 0
-    if args.revoke_user:
-        failed += ak.revoke_user_sessions(cfg, args.revoke_user, args.full, args.yes)
-    sys.exit(1 if failed else 0)
-
-if args.sessions:
-    ak.list_sessions(cfg, flt, limit, args.full)
+# 📜 Mode brut (-a/-A) : l'affichage d'événements de last-authentik 2.x, inchangé
+if raw:
+    ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=hide,
+                   since=args.since, until=args.until)
     sys.exit(0)
 
-ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full)
+# 🖨️ Format de ligne de last (util-linux) : colonnes user(8) tty(12) host(16) début fin (durée)
+# formats : (largeur début, largeur fin, format strftime ou 'iso')
+TIMEFMTS = {'notime': (0, 0, None),
+            'short':  (16, 7, ('%a %b %e %H:%M', '%H:%M')),
+            'full':   (24, 26, ('%a %b %e %H:%M:%S %Y', '%a %b %e %H:%M:%S %Y')),
+            'iso':    (25, 27, ('iso', 'iso'))}
+tfmt = args.time_format or 'short'
+
+def fmt_time(dt, which):
+    """Instant en heure locale ; which : 0 = début, 1 = fin."""
+    f = TIMEFMTS[tfmt][2]
+    if f is None:
+        return ''
+    local = dt.astimezone()
+    return local.isoformat(timespec='seconds') if f[which] == 'iso' else local.strftime(f[which])
+
+def last_line(username, brand, client_ip, start, end, status):
+    """Ligne façon last : status 'normal' (fin = end), 'still' (still logged in), 'gone' (gone - no logout)."""
+    in_len, out_len, _ = TIMEFMTS[tfmt]
+    if status == 'still':
+        logout, length = ('  still logged in', '') if tfmt in ('full', 'iso') else ('  still', 'logged in')
+    elif status == 'gone':
+        if tfmt in ('full', 'iso'):
+            logout, length = '  gone - no logout', ''
+        elif tfmt == 'short':
+            logout, length = '   gone', '- no logout'
+        else:
+            logout, length = '', 'no logout'
+    else:
+        logout = f'- {fmt_time(end, 1)}'
+        secs = int(end.timestamp()) - int(start.timestamp())
+        mins, hours, days = (secs // 60) % 60, (secs // 3600) % 24, secs // 86400
+        length = f'({days}+{hours:02d}:{mins:02d})' if days else f' ({hours:02d}:{mins:02d})'
+    user = f'{username:<8}' if args.fullnames else f'{username:<8.8}'
+    cols = [user, f'{brand:<12.12}']
+    if not args.nohostname:
+        cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
+    cols += [f'{fmt_time(start, 0):<{in_len}.{in_len}}', f'{logout:<{out_len}.{out_len}}', length]
+    # util-linux retire les espaces de fin de ligne
+    return ' '.join(cols).rstrip()
+
+def footer():
+    """Pied de last : `authentik begins <plus ancien événement du serveur>` (rien en notime ;
+    rien si le serveur ne donne pas le compte ou refuse : HTTP ≠ 200, non JSON)."""
+    if tfmt == 'notime':
+        return
+    base = {'ordering': '-created', 'page_size': 1}
+    data = ak.api_get(cfg, cfg.query_event, params=base, soft=True)
+    count = ((data or {}).get('pagination') or {}).get('count') if isinstance(data, dict) else None
+    if not isinstance(count, int) or count < 1:
+        return
+    data = ak.api_get(cfg, cfg.query_event, params={**base, 'page': count}, soft=True)
+    results = data.get('results') if isinstance(data, dict) else None
+    oldest = ak.parse_created(results[0].get('created')) if results and isinstance(results[0], dict) else None
+    if oldest is None:
+        return
+    local = oldest.astimezone()
+    print(f"\nauthentik begins {local.isoformat(timespec='seconds') if tfmt == 'iso' else local.strftime('%a %b %e %H:%M:%S %Y')}")
+
+# ❌ --failed (lastb) : échecs de connexion, fin = début, durée (00:00)
+if args.failed:
+    def lastb_render(event, username, brand, client_ip, action):
+        start = ak.parse_created(event.get('created'))
+        if start is None:
+            # horodatage illisible (cas d'école) : ligne sans heure plutôt qu'un événement perdu
+            return f"{username:<8.8} {brand:<12.12} {client_ip:<16.16} {event.get('created')}"
+        return last_line(username, brand, client_ip, start, start, 'normal')
+    ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=hide,
+                   render=lastb_render, since=args.since, until=args.until, attempted=True)
+    footer()
+    sys.exit(0)
+
+# 🔑 Mode last : connexions réussies (login), appariées avec les déconnexions (logout)
+#
+# Flux reçu en ordre -created (du plus récent au plus ancien). Clé = (utilisateur en
+# minuscules, client_ip). Un logout est empilé dans pending[clé] ; un login prend le
+# DERNIER logout empilé de sa clé (le plus ancien des logouts plus récents) : c'est sa fin.
+# Un logout ne sert qu'une fois. L'appariement porte sur TOUS les login/logout lus, avant
+# les filtres d'affichage (-u, -b, --until, --date-max, hideuser…) : une sortie filtrée
+# est le sous-ensemble de la sortie non filtrée. C'est pourquoi client_ip n'est pas
+# envoyé au serveur dans ce mode (les logins d'autres IP comptent pour still logged in).
+#
+# Login sans logout : still logged in si l'utilisateur a des sessions authentifiées
+# actives (non expirées), sinon gone - no logout. Les logins non appariés d'un même
+# utilisateur sont pris dans l'ordre du flux (le plus récent d'abord) : seuls les k
+# premiers (k = nombre de ses sessions actives) sont candidats ; un candidat est
+# still logged in s'il reste une session dont last_used ≥ heure du login (attribution
+# gloutonne, une session par login). La décision d'un login ne dépend donc que des
+# logins plus récents : ceux lus mais non affichés (filtres, --until, limite non encore
+# atteinte) comptent, la limite -n/-l ne coupe que des logins plus anciens et ne change
+# aucune décision affichée. Seule une borne qui empêche de LIRE des logins plus récents
+# le pourrait : il n'y en a pas (pas de client_ip côté serveur, action=log les garde tous).
+# Sessions chargées une seule fois, au premier login affiché qui en a besoin.
+
+class Active:
+    """Sessions authentifiées actives, par pk d'utilisateur et par nom (chargées à la demande)."""
+    def __init__(self):
+        self.loaded = False
+        self.sessions = None    # None = illisibles
+        self.by_name = None
+
+    def load(self):
+        if self.loaded:
+            return
+        self.loaded = True
+        sessions = ak.fetch_sessions(cfg, soft=True)
+        if sessions is None:
+            print(f"Avertissement : sessions illisibles via {cfg.query_authsess} (droits du jeton ?), connexions sans logout affichées « gone - no logout »", file=sys.stderr)
+            return
+        now = datetime.now(timezone.utc)
+        self.sessions = []
+        for sess in sessions:
+            if not isinstance(sess, dict) or sess.get('user') is None:
+                continue
+            expires = ak.parse_created(sess.get('expires'))
+            if expires is not None and expires < now:
+                continue
+            self.sessions.append(sess)
+
+    def last_used(self, event):
+        """last_used (datetime, None = inconnu) des sessions actives de l'utilisateur de l'événement."""
+        self.load()
+        if self.sessions is None:
+            return []
+        user = event.get('user')
+        if not isinstance(user, dict):
+            return []
+        pk = user.get('pk')
+        if pk is not None:
+            mine = [s for s in self.sessions if s.get('user') == pk]
+        else:
+            # événement sans pk : nom lu sur query_users (une requête par utilisateur des sessions)
+            if self.by_name is None:
+                self.by_name = {}
+                for s in self.sessions:
+                    self.by_name.setdefault(ak.session_names(cfg, s)[0].lower(), []).append(s)
+            mine = self.by_name.get((user.get('username') or '').lower(), [])
+        return [ak.parse_created(s.get('last_used')) for s in mine]
+
+active = Active()
+
+class Unpaired:
+    """Logins non appariés d'un utilisateur, dans l'ordre du flux, et leur décision."""
+    def __init__(self):
+        self.times = []
+        self.still = []
+        self.used = 0
+
+    def decide(self, idx, event):
+        if len(self.still) <= idx:
+            lus = active.last_used(event)
+            for j in range(len(self.still), len(self.times)):
+                t = self.times[j]
+                ok = j < len(lus) and sum(1 for lu in lus if lu is None or lu >= t) > self.used
+                if ok:
+                    self.used += 1
+                self.still.append(ok)
+        return self.still[idx]
+
+params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
+if cfg.page_size > 0:
+    params['page_size'] = cfg.page_size
+pending = {}    # (utilisateur, ip) → fins disponibles (datetime), la plus récente d'abord
+unpaired = {}   # identité de l'utilisateur → Unpaired
+page = 1
+shown = 0
+done = False
+while not done:
+    data = ak.api_get(cfg, cfg.query_event, params={**params, 'page': page})
+    for event in data.get('results', []):
+        action = (event.get('action') or '').lower()
+        if action not in ('login', 'logout'):
+            continue
+        created = ak.parse_created(event.get('created'))
+        if created is None:
+            continue
+        # tri -created : tous les suivants sont plus anciens → fin
+        if args.since and created < args.since:
+            done = True
+            break
+        if args.date_min and datetime.strptime(event['created'][:10], "%Y-%m-%d") < args.date_min:
+            done = True
+            break
+        username, brand, client_ip, _ = ak.event_fields(event)
+        key = (username, client_ip)
+        if action == 'logout':
+            pending.setdefault(key, []).append(created)
+            continue
+        end = pending[key].pop() if pending.get(key) else None
+        idx = None
+        if end is None and isinstance(event.get('user'), dict):
+            user = event['user']
+            ident = ('pk', user['pk']) if user.get('pk') is not None else ('name', username)
+            unp = unpaired.setdefault(ident, Unpaired())
+            unp.times.append(created)
+            idx = len(unp.times) - 1
+
+        # 🔍 Filtres d'affichage
+        if args.until and created > args.until:
+            continue
+        if args.date_max and datetime.strptime(event['created'][:10], "%Y-%m-%d") > args.date_max:
+            continue
+        if not ak.event_selected(flt, event, username, brand, client_ip, event.get('action') or ''):
+            continue
+        if hide and ak.event_hidden(cfg, username, brand):
+            continue
+        if limit and shown >= limit:
+            done = True
+            break
+        if end is not None:
+            status = 'normal'
+        elif idx is not None and unp.decide(idx, event):
+            status = 'still'
+        else:
+            status = 'gone'
+        print(last_line(username, brand, client_ip, created, end, status))
+        if args.full:
+            print(json.dumps(event, indent=2))
+        shown += 1
+
+    pagination = data.get("pagination", {})
+    if pagination.get("next") and not done:
+        page = pagination["next"]
+    else:
+        break
+footer()

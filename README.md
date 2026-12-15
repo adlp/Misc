@@ -77,7 +77,7 @@ Script shell pour activer ou désactiver une règle de pare-feu en ligne de comm
 
 ## Auth
 ### last-authentik
-Script Python listant les événements de l'API Authentik à la manière de `last` : filtres par action, utilisateur, email, brand, IP, id, dates ; exclusions configurables.
+Connexions à Authentik à la manière de `last` (durée de session, `still logged in`), échecs comme `lastb` (`--failed`), événements bruts (`-a`/`-A`) ; filtres et exclusions configurables.
 
 ### authentik-ctl
 Gestion des connexions Authentik en sous-commandes : `sessions` (sessions actives), `revoke` / `revoke-user` (révocation), `events` (tous les événements, filtres).

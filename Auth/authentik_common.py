@@ -13,6 +13,7 @@ import json
 from datetime import datetime
 import ipaddress
 import os
+import re
 import sys
 import uuid
 
@@ -197,13 +198,16 @@ def session_line(sess, username, ip):
     geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
     return f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
-def fetch_sessions(cfg):
-    """Toutes les sessions authentifiées, la plus récemment utilisée d'abord."""
+def fetch_sessions(cfg, soft=False):
+    """Toutes les sessions authentifiées, la plus récemment utilisée d'abord.
+    soft : None si une page est illisible (HTTP ≠ 200, non JSON) au lieu du code 5."""
     sessions = []
     spage = 1
     sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
     while spage:
-        data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage})
+        data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage}, soft=soft)
+        if data is None:
+            return None
         sessions += data.get('results', [])
         spage = (data.get('pagination') or {}).get('next') or 0
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
@@ -372,23 +376,90 @@ def raw_line(event, username, brand, client_ip, action):
     affna=f"{username}({newGet(event,'context,auth_method_args,source,name') or ''})"
     return f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{event.get('created')}\t({event.get('pk','')})"
 
-def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=True, render=raw_line):
+def parse_created(value):
+    """Horodatage d'Authentik (`2026-12-15T10:02:03.123456Z`, `+00:00`…) → datetime avec
+    fuseau ; None si absent ou illisible. Fraction de seconde de longueur quelconque."""
+    if not isinstance(value, str):
+        return None
+    m = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(\.\d+)?(Z|z|[+-]\d{2}:?\d{2})?$', value.strip())
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac = (frac or '.0')[1:7].ljust(6, '0')
+    if not tz or tz in ('Z', 'z'):
+        tz = '+00:00'
+    elif ':' not in tz:
+        tz = f'{tz[:3]}:{tz[3:]}'
+    try:
+        return datetime.fromisoformat(f'{base.replace(" ", "T")}.{frac}{tz}')
+    except ValueError:
+        return None
+
+def event_fields(event, attempted=False):
+    """(username en minuscules ou 'None', brand affiché, client_ip ou 'None', action) d'un événement.
+    attempted : nom saisi (context.username) d'abord — un login_failed sur un nom inconnu,
+    et tout login_failed en 2024.2, porte dans `user` l'utilisateur anonyme de la requête."""
+    client_ip=event.get('client_ip','None')
+    if client_ip == None:
+        client_ip='None'
+    username=(attempted and newGet(event,'context,username')) or newGet(event,'user,username')
+    if username == None:
+        username= 'None'
+    else:
+        username=username.lower()
+    return username, event_brand(event), client_ip, event.get('action') or ''
+
+def event_selected(flt, event, username, brand, client_ip, action):
+    """Vrai si l'événement passe les filtres locaux flt (dont l'exclusion nouseractip)."""
+    if flt.excludes and f'{username}:{action}:{client_ip}'.lower() in flt.excludes:
+        return False
+    if flt.actions and not action.lower() in flt.actions:
+        return False
+    if flt.noactions and action.lower() in flt.noactions:
+        return False
+    if flt.brands and not brand.lower() in flt.brands:
+        return False
+    if flt.nobrands and brand.lower() in flt.nobrands:
+        return False
+    if flt.ips and not client_ip.lower() in flt.ips:
+        return False
+    if flt.noips and client_ip.lower() in flt.noips:
+        return False
+    if flt.ids and not event.get('pk','') in flt.ids:
+        return False
+    if flt.usernames and not username.lower() in flt.usernames:
+        return False
+    if flt.nousernames and username.lower() in flt.nousernames:
+        return False
+    email=(newGet(event,'user,email') or '').lower()
+    if flt.emails and not email in flt.emails:
+        return False
+    if flt.noemails and email in flt.noemails:
+        return False
+    return True
+
+def event_hidden(cfg, username, brand):
+    """Vrai si la clé hideuser masque cet utilisateur sur ce brand (`utilisateur%brand`, sans casse)."""
+    return f'{username}%{brand}'.lower() in cfg.hideuser
+
+def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=True, render=raw_line,
+                since=None, until=None, params=None, attempted=False):
     """Parcourt les événements (pages, tri -created), filtre localement, affiche
     `render(event, username, brand, client_ip, action)` pour chacun (limite 0 = aucune ;
-    hide : applique la clé hideuser ; date_min/date_max : datetime UTC, bornes incluses)."""
-    params = event_params(cfg, flt)
+    hide : applique la clé hideuser ; date_min/date_max : datetime UTC, bornes incluses, sur
+    la date ; since/until : datetime avec fuseau, bornes incluses, sur l'instant ;
+    params : préfiltrage serveur, par défaut event_params(cfg, flt))."""
+    if params is None:
+        params = event_params(cfg, flt)
     page=1
     shown=0       # lignes affichées
-    done=False    # limite atteinte ou date_min dépassée
+    done=False    # limite atteinte ou date_min/since dépassée
     while not done:
         data = api_get(cfg, cfg.query_event, params={**params, 'page': page})
         events = data.get('results', [])
 
         # 🔍 Filtrage
         for event in events:
-            client_ip=event.get('client_ip','None')
-            if client_ip == None:
-                client_ip='None'
             if date_min or date_max:
                 created = event.get("created")
                 if not created:
@@ -400,47 +471,24 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
                     break
                 if date_max and event_date > date_max:
                     continue
+            if since or until:
+                created = parse_created(event.get("created"))
+                if created is None:
+                    continue
+                if since and created < since:
+                    done=True
+                    break
+                if until and created > until:
+                    continue
 
-            username=newGet(event,'user,username')
-            if username == None:
-                username= 'None'
-            else:
-                username=username.lower()
-            brand=event_brand(event)
-
-            action=event.get('action') or ''
-            if flt.excludes and f'{username}:{action}:{client_ip}'.lower() in flt.excludes:
-                continue
-
-            if flt.actions and not action.lower() in flt.actions:
-                continue
-            if flt.noactions and action.lower() in flt.noactions:
-                continue
-            if flt.brands and not brand.lower() in flt.brands:
-                continue
-            if flt.nobrands and brand.lower() in flt.nobrands:
-                continue
-            if flt.ips and not client_ip.lower() in flt.ips:
-                continue
-            if flt.noips and client_ip.lower() in flt.noips:
-                continue
-            if flt.ids and not event.get('pk','') in flt.ids:
-                continue
-            if flt.usernames and not username.lower() in flt.usernames:
-                continue
-            if flt.nousernames and username.lower() in flt.nousernames:
-                continue
-
-            email=(newGet(event,'user,email') or '').lower()
-            if flt.emails and not email in flt.emails:
-                continue
-            if flt.noemails and email in flt.noemails:
+            username, brand, client_ip, action = event_fields(event, attempted)
+            if not event_selected(flt, event, username, brand, client_ip, action):
                 continue
 
             if limit and shown >= limit:
                 done=True
                 break
-            if hide and f'{username}%{brand}'.lower() in cfg.hideuser:
+            if hide and event_hidden(cfg, username, brand):
                 continue
             # 🖨️ Affichage des logs
             print(render(event, username, brand, client_ip, action))

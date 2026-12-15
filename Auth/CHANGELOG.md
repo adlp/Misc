@@ -1,5 +1,21 @@
 # Changelog — Auth
 
+## last-authentik 3.0.0 — au plus près de last (lastb par --failed) — 2026-12-15
+
+Changements incompatibles :
+- Par défaut, n'affiche plus tous les événements mais les connexions réussies (`login`) au format de `last` : utilisateur, brand, IP, début - fin (durée), en heure locale, avec le pied `authentik begins …`. L'ancien affichage brut est conservé à l'identique dès que `-a` ou `-A` est donné (et dans `authentik-ctl events`).
+- `-S`, `-R UUID`/`--revoke`, `--revoke-user`, `-y` retirés (passés dans `authentik-ctl sessions`, `revoke`, `revoke-user`) : refusés avec un renvoi (code 2). `-R` signifie désormais `--nohostname` ; un argument en forme d'uuid est refusé (code 2).
+- Les arguments positionnels sont des noms d'utilisateur (= `-u`).
+
+Nouveautés :
+- Appariement login/logout (clé utilisateur + IP, approximatif) ; login sans logout : `still logged in` si l'utilisateur a des sessions authentifiées actives (non expirées, `last_used` ≥ heure du login, une session par login), sinon `gone - no logout` (sessions illisibles : avertissement, `gone`). Appariement fait avant les filtres : une sortie filtrée ou limitée est un sous-ensemble de la sortie complète.
+- `--failed`/`--bad` : échecs de connexion façon `lastb` ; utilisateur affiché = nom saisi (`context.username`) quand il existe — un échec sur un nom inconnu, et tout échec en 2024.2, porte l'utilisateur anonyme dans `user` (vérifié dans le source d'Authentik).
+- Options de `last` : `-n N` (= `-l`), `--since T`, `-t/--until T` (heure locale : date, date heure, today, yesterday, now, ±N min/hours/days/weeks), `-F/--fulltimes`, `--time-format notime|short|full|iso`, `-R/--nohostname`, `-w/--fullnames`. Format aligné sur `last` d'util-linux (`still logged in`, `gone - no logout`, durée `(J+HH:MM)`).
+- `--no-hide` : ignore la clé hideuser, appliquée par défaut dans les trois modes.
+- `--since` et `--date-min` arrêtent la pagination au premier événement plus ancien ; mode last : préfiltrage serveur `action=log` + `actions=login&actions=logout` (IP non transmise, pour l'appariement).
+- Mode brut : mêmes sorties, codes et nombre de requêtes que 2.5.1 ; accepte en plus positionnels, `-n`, `--since/--until`, `--no-hide`.
+- `authentik_common.py` : `parse_created`, `event_fields` (nom saisi en option), `event_selected`, `event_hidden` ; `list_events` (since, until, params, attempted) et `fetch_sessions` (soft) étendus sans changement pour `authentik-ctl` (sorties, codes, requêtes identiques).
+
 ## authentik-ctl 1.0.0 — nouvelle commande : sessions, révocation, événements — 2026-12-15
 
 - Nouvelle commande `authentik-ctl` (même `~/.authentikrc`, même module commun `authentik_common.py` que `last-authentik`) avec des sous-commandes : `sessions` (ancien `last-authentik -S`), `revoke UUID…` (ancien `-R`), `revoke-user USER…` (ancien `--revoke-user`), `events` (affichage d'événements de `last-authentik`, tous types d'action par défaut). Sorties, codes de sortie et nombre de requêtes identiques aux anciennes options.
