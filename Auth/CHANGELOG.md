@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.1 — event sans brand — 2026-12-15
+
+- **Brand absent, `null` ou nom sans espace** : plus de `IndexError`/`AttributeError` ; affiché `None` (absent) ou le nom entier (sans espace). Un nom à plusieurs espaces garde tout ce qui suit le premier mot.
+
 ## last-authentik 2.1.0 — numéro de version — 2026-12-15
 
 - **`__version__`** dans le script, option **`-V`/`--version`** ; la release Sentry suit cette version (était `2.0` en dur).

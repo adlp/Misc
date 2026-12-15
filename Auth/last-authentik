@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -144,13 +144,13 @@ while cpt:
                 username= 'None'
             else:
                 username=username.lower()
-            brand=user.get('brand',{}).get('name','None')
+            brand=(user.get('brand') or {}).get('name') or 'None'
 #     "name": "Brand authentik.santeol.com",
 # Default brand
             if brand=="Default brand":
                 brand="Default"
-            else:
-                brand=brand.split(' ')[1]
+            elif ' ' in brand:
+                brand=brand.split(' ',1)[1]
 
             if excluding and f'{username}:{user.get("action","")}:{client_ip}' in excludes:
                 continue
