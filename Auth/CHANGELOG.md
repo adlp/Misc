@@ -1,5 +1,13 @@
 # Changelog — Auth
 
+## last-authentik 2.5.0 — révocation de toutes les sessions d'un utilisateur (--revoke-user) — 2026-12-15
+
+- **`--revoke-user USER`** (répétable) : révoque toutes les sessions de l'utilisateur (nom sans casse, ou `#pk` si le jeton ne lit pas les utilisateurs). Sessions affichées, puis une confirmation `[o/N]` pour l'ensemble ; une suppression par session, donc compatible 2024.2 (l'API de suppression groupée n'existe qu'en version récente).
+- Utilisateur sans session : `aucune session`, pas un échec. Refus de confirmation ou suppression refusée par le serveur : code 1, les autres sessions sont traitées.
+- uuid renvoyé par le serveur vérifié avant d'être mis dans le chemin du DELETE.
+- Combinable avec `-R` ; mêmes règles de `-y` (obligatoire hors terminal) et d'options refusées. Messages d'erreur de `-R` inchangés.
+- Confirmation, suppression et lecture des sessions mises en commun avec `-R` et `-S` ; sortie de `-S`, `-R` et des événements identique à 2.4.0.
+
 ## last-authentik 2.4.0 — révocation de session (-R) — 2026-12-15
 
 - **`-R UUID`/`--revoke UUID`** (répétable) : révoque une session authentifiée (`DELETE /api/v3/core/authenticated_sessions/<uuid>/`, même chemin en 2024.2 et en version actuelle). La session est d'abord lue et affichée, puis confirmée par `[o/N]`.

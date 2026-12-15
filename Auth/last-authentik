@@ -14,7 +14,7 @@ import os
 import sys
 import uuid
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 def parse_date(date_str):
     try:
@@ -48,6 +48,7 @@ parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
 parser.add_argument('-S','--sessions', help='Lister les sessions authentifiées au lieu des événements (filtres : -u -U -e -E --ip --exclude-ip -l -f)',action='store_true')
 parser.add_argument('-R','--revoke', help='Révoquer la session d’uuid donné (répétable ; confirmation sauf -y)',action='append',type=parse_uuid,metavar='UUID')
+parser.add_argument('--revoke-user', help='Révoquer toutes les sessions de cet utilisateur (répétable ; confirmation sauf -y)',action='append',metavar='USER')
 parser.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
 parser.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
@@ -67,7 +68,8 @@ parser.add_argument("--date-min", type=parse_date, help="Date de début, incluse
 parser.add_argument("--date-max", type=parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
-if args.revoke:
+if args.revoke or args.revoke_user:
+    label = ' et '.join(n for n, v in (('-R/--revoke', args.revoke), ('--revoke-user', args.revoke_user)) if v)
     bad = [o for o, v in (('-S', args.sessions), ('-a', args.action), ('-A', args.exclude_action),
                          ('-u', args.username), ('-U', args.exclude_username), ('-e', args.email),
                          ('-E', args.exclude_email), ('-b', args.brand), ('-B', args.exclude_brand),
@@ -75,11 +77,11 @@ if args.revoke:
                          ('--exclude-ip', args.noip), ('-l', args.limit is not None),
                          ('--date-min', args.date_min), ('--date-max', args.date_max)) if v]
     if bad:
-        parser.error(f"{', '.join(bad)} : sans objet avec -R/--revoke")
+        parser.error(f"{', '.join(bad)} : sans objet avec {label}")
     if not args.yes and not sys.stdin.isatty():
-        parser.error("-R/--revoke hors terminal : confirmer par -y/--yes")
+        parser.error(f"{label} hors terminal : confirmer par -y/--yes")
 elif args.yes:
-    parser.error("-y/--yes : seulement avec -R/--revoke")
+    parser.error("-y/--yes : seulement avec -R/--revoke ou --revoke-user")
 if args.sessions:
     bad = [o for o, v in (('-a', args.action), ('-A', args.exclude_action), ('-b', args.brand),
                          ('-B', args.exclude_brand), ('-C', args.no_exclude_config), ('-i', args.id),
@@ -263,9 +265,31 @@ def session_line(sess, username, ip):
     geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
     return f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
+def confirm(question):
+    """Vrai si -y ou réponse o/oui/y/yes ; Ctrl-C : arrêt, code 1."""
+    if args.yes:
+        return True
+    try:
+        answer = input(question)
+    except EOFError:
+        answer = ''
+    except KeyboardInterrupt:
+        print("\nInterrompu : rien d'autre n'est révoqué.", file=sys.stderr)
+        sys.exit(1)
+    return answer.strip().lower() in ('o', 'oui', 'y', 'yes')
+
+def delete_session(sid):
+    """DELETE d'une session ; vrai si révoquée."""
+    r = api_request('DELETE', f"{query_authsess}{sid}/")
+    if r.status_code in (200, 202, 204):
+        print(f"{sid} : révoquée")
+        return True
+    print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+    return False
+
 def revoke_sessions():
     """-R : révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
-    Code 0 si toutes sont révoquées, 1 sinon (refusée, introuvable, échec)."""
+    Rend le nombre de sessions non révoquées (refusée, introuvable, échec)."""
     failed = 0
     for sid in dict.fromkeys(args.revoke):
         r = api_request('GET', f"{query_authsess}{sid}/")
@@ -285,30 +309,16 @@ def revoke_sessions():
         print(session_line(sess, username, ip))
         if args.full:
             print(json.dumps(sess, indent=2))
-        if not args.yes:
-            try:
-                answer = input("Révoquer cette session ? [o/N] ")
-            except EOFError:
-                answer = ''
-            except KeyboardInterrupt:
-                print("\nInterrompu : rien d'autre n'est révoqué.", file=sys.stderr)
-                sys.exit(1)
-            if answer.strip().lower() not in ('o', 'oui', 'y', 'yes'):
-                print(f"{sid} : non révoquée")
-                failed += 1
-                continue
-        r = api_request('DELETE', f"{query_authsess}{sid}/")
-        if r.status_code in (200, 202, 204):
-            print(f"{sid} : révoquée")
-        else:
-            print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+        if not confirm("Révoquer cette session ? [o/N] "):
+            print(f"{sid} : non révoquée")
             failed += 1
-    sys.exit(1 if failed else 0)
+            continue
+        if not delete_session(sid):
+            failed += 1
+    return failed
 
-def list_sessions():
-    """-S : sessions authentifiées, la plus récemment utilisée d'abord.
-    Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
-    last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
+def fetch_sessions():
+    """Toutes les sessions authentifiées, la plus récemment utilisée d'abord."""
     sessions = []
     spage = 1
     sparams = {'page_size': page_size} if page_size > 0 else {}
@@ -317,6 +327,45 @@ def list_sessions():
         sessions += data.get('results', [])
         spage = (data.get('pagination') or {}).get('next') or 0
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
+    return sessions
+
+def revoke_user_sessions():
+    """--revoke-user : pour chaque utilisateur (nom comparé sans casse, ou #pk), liste
+    ses sessions puis les révoque après une confirmation unique. Utilisateur sans
+    session : rien à faire, pas un échec. Rend le nombre de sessions non révoquées."""
+    failed = 0
+    sessions = fetch_sessions()
+    for target in dict.fromkeys(u.lower() for u in args.revoke_user):
+        mine = [x for x in sessions if session_names(x)[0].lower() == target]
+        if not mine:
+            print(f"{target} : aucune session")
+            continue
+        for sess in mine:
+            username, _, ip = session_names(sess)
+            print(session_line(sess, username, ip))
+            if args.full:
+                print(json.dumps(sess, indent=2))
+        if not confirm(f"Révoquer ces {len(mine)} session(s) de {target} ? [o/N] "):
+            print(f"{target} : {len(mine)} session(s) non révoquée(s)")
+            failed += len(mine)
+            continue
+        for sess in mine:
+            sid = sess.get('uuid')
+            try:
+                sid = str(uuid.UUID(str(sid)))
+            except ValueError:
+                print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+                failed += 1
+                continue
+            if not delete_session(sid):
+                failed += 1
+    return failed
+
+def list_sessions():
+    """-S : sessions authentifiées, la plus récemment utilisée d'abord.
+    Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
+    last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
+    sessions = fetch_sessions()
     shown = 0
     for sess in sessions:
         username, email, ip = session_names(sess)
@@ -339,8 +388,11 @@ def list_sessions():
             print(json.dumps(sess, indent=2))
         shown += 1
 
-if args.revoke:
-    revoke_sessions()
+if args.revoke or args.revoke_user:
+    failed = revoke_sessions() if args.revoke else 0
+    if args.revoke_user:
+        failed += revoke_user_sessions()
+    sys.exit(1 if failed else 0)
 
 if args.sessions:
     list_sessions()

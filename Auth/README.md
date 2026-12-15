@@ -2,7 +2,7 @@
 
 ## last-authentik
 
-Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`), et révoque une session (`-R`).
+Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`), et révoque une session (`-R`) ou toutes celles d'un utilisateur (`--revoke-user`).
 
 ### Configuration
 
@@ -25,7 +25,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 ### Usage
 
 ```
-last-authentik [-V] [-S] [-R UUID [-y]] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
+last-authentik [-V] [-S] [-R UUID] [--revoke-user USER] [-y] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
                [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP]
                [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ] [-s SECTION]
 ```
@@ -50,6 +50,12 @@ Les options de filtre sont répétables. Comparaisons insensibles à la casse (o
 - Seuls `-s`, `-f` (session en JSON avant confirmation) et `-y` accompagnent `-R` ; les autres options sont refusées (code 2).
 - Session introuvable, refus de confirmation ou révocation refusée par le serveur (droits du jeton) : message, puis passage à la suivante ; code de sortie 1.
 
+`--revoke-user USER` (répétable) révoque toutes les sessions de l'utilisateur : nom comparé sans casse, ou `#pk` si le jeton ne lit pas les utilisateurs (voir `-S`). Ses sessions sont affichées, puis une seule confirmation `[o/N]` est demandée pour l'ensemble ; une suppression par session (compatible 2024.2).
+
+- Mêmes règles que `-R` pour `-y`, `-f`, `-s` et les options refusées ; `-R` et `--revoke-user` peuvent être combinés (`-R` traité d'abord).
+- Utilisateur sans session : message `aucune session`, pas un échec (code 0 s'il n'y a rien d'autre).
+- Refus de confirmation : toutes ses sessions comptent comme non révoquées (code 1).
+
 ### Préfiltrage côté serveur
 
 Pour les événements, afin de réduire le nombre d'appels, le script demande au serveur un premier tri, dont le résultat contient toujours celui du filtrage local (qui reste appliqué) :
@@ -66,7 +72,7 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | Code | Sens |
 |---|---|
 | 0 | succès |
-| 1 | `-R` : au moins une session non révoquée (introuvable, non confirmée, refusée) |
+| 1 | `-R`/`--revoke-user` : au moins une session non révoquée (introuvable, non confirmée, refusée) |
 | 2 | option invalide (argparse) |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |
