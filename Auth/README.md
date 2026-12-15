@@ -17,7 +17,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 | `hideuser` | lignes masquées `utilisateur%brand`, séparées par des virgules |
 | `timeout` | délai maximum d'une requête HTTP, en secondes (défaut 30) |
 | `query_event` | chemin de l'API events (défaut `/api/v3/events/events/`) |
-| `dsn` | DSN Sentry (section `[authentik]`), optionnel — nécessite `sentry_sdk` |
+| `dsn` | DSN Sentry, optionnel — nécessite `sentry_sdk` ; celui de la section `-s`, sinon celui de `[authentik]` |
 
 ### Usage
 

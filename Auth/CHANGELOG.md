@@ -1,5 +1,10 @@
 # Changelog — Auth
 
+## last-authentik 2.1.10 — -h/-V sans configuration, dsn par section — 2026-12-15
+
+- **`-h`/`-V`** : fonctionnent sans `~/.authentikrc` (la configuration est lue après les options ; sortait avant en code 4). Message « No config file » envoyé sur stderr.
+- **`dsn`** : lu dans la section `-s`, sinon dans `[authentik]` comme avant.
+
 ## last-authentik 2.1.9 — configuration incomplète détectée — 2026-12-15
 
 - **Section `-s` absente, `url` ou `token` absent ou vide** : message clair sur stderr et code **4** (comme un fichier absent) au lieu d'une `MissingSchema` sur l'URL `None/api/…` ou d'un appel avec `Bearer None`.

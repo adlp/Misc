@@ -8,30 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.9"
-
-# 🔧 Lecture du fichier INI
-cfgfile=os.path.expanduser("~/.authentikrc")
-if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
-    config = configparser.ConfigParser(interpolation=None)
-    config.read(cfgfile)
-else:
-    print(f'No config file {cfgfile}')
-    sys.exit(4)
-
-dsn=config.get('authentik', 'dsn',fallback=None)
-if dsn:
-    import sentry_sdk
-    myselfile= os.path.basename(__file__) if "__file__" in globals() else os.path.basename(sys.argv[0])
-    sentry_sdk.init(
-        dsn=dsn,
-        environment="production",
-        release=f"{myselfile}@{__version__}",
-        # Set traces_sample_rate to 1.0 to capture 100%
-        # of transactions for performance monitoring.
-        # We recommend adjusting this value in production.
-        traces_sample_rate=1.0
-        )
+__version__ = "2.1.10"
 
 def parse_date(date_str):
     return datetime.strptime(date_str, "%Y-%m-%d")
@@ -72,11 +49,36 @@ parser.add_argument("--date-max", type=str, help="Date de fin (YYYY-MM-DD)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
 
-
+# 🔧 Lecture du fichier INI
+cfgfile=os.path.expanduser("~/.authentikrc")
+if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(cfgfile)
+else:
+    print(f'No config file {cfgfile}', file=sys.stderr)
+    sys.exit(4)
 
 if not config.has_section(args.section):
     print(f'Section [{args.section}] absente de {cfgfile}', file=sys.stderr)
     sys.exit(4)
+
+# dsn de la section -s, sinon celui de [authentik]
+dsn=config.get(args.section, 'dsn', fallback=config.get('authentik', 'dsn', fallback=None))
+if dsn:
+    import sentry_sdk
+    myselfile= os.path.basename(__file__) if "__file__" in globals() else os.path.basename(sys.argv[0])
+    sentry_sdk.init(
+        dsn=dsn,
+        environment="production",
+        release=f"{myselfile}@{__version__}",
+        # Set traces_sample_rate to 1.0 to capture 100%
+        # of transactions for performance monitoring.
+        # We recommend adjusting this value in production.
+        traces_sample_rate=1.0
+        )
+
+
+
 
 url             = config.get(args.section, 'url',fallback=None)
 token           = config.get(args.section, 'token',fallback=None)
