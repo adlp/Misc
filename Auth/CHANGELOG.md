@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 3.3.0 — unités s et m comme last — 2026-12-15
+
+- `--since`/`--until` relatifs : unités `s`, `sec`, `second`, `seconds` (secondes), `m` (minutes, comme `last` : pas le mois) et `hr` ajoutées (`--since -30s`, `--since -5m`, `-t -2hr`). `months`, `years` et `ms` restent refusés (code 2).
+
 ## authentik-ctl 1.2.0 / last-authentik 3.2.0 — limites, filet, instants — 2026-12-15
 
 - Limite négative refusée : `-l`/`-n` négatif (`last-authentik`, `authentik-ctl sessions`/`events`) → erreur argparse, code 2 ; `event_limit` négatif dans `~/.authentikrc` → message (section, clé, valeur), code 4. Elle n'affichait rien, sans erreur, code 0.
