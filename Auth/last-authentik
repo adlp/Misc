@@ -1,53 +1,19 @@
 #!/usr/bin/env python3
 
-import configparser
-import warnings
-# requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
-# RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
-warnings.filterwarnings("ignore", message=r"urllib3 \(.*\) or chardet \(.*\) doesn't match a supported version")
-import requests
 import argparse
-import json
-from datetime import datetime
-import ipaddress
 import os
 import sys
-import uuid
+# module commun, à côté du script (installation par lien symbolique : realpath)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import authentik_common as ak
 
-__version__ = "2.5.0"
-
-def parse_date(date_str):
-    try:
-        return datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"date invalide : {date_str!r} (attendu AAAA-MM-JJ)")
-
-def parse_uuid(value):
-    """uuid de session, normalisé ; refuse toute autre chaîne (elle irait dans le chemin du DELETE)."""
-    try:
-        return str(uuid.UUID(value))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"uuid de session invalide : {value!r}")
-
-def newGet(dico: dict, path: str, default=None, split=","):
-    """
-    Récupère une valeur dans un dictionnaire imbriqué en suivant un chemin de clés séparées par des virgules.
-    Exemple : newGet(dico, "a,b,c", None) -> dico['a']['b']['c'] si elles existent, sinon None.
-    """
-    keys = path.split(split)
-    current = dico
-    for key in keys:
-        if isinstance(current, dict) and key in current:
-            current = current[key]
-        else:
-            return default
-    return current
+__version__ = "2.5.1"
 
 # 🧰 Arguments CLI pour filtrage
 parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
 parser.add_argument('-S','--sessions', help='Lister les sessions authentifiées au lieu des événements (filtres : -u -U -e -E --ip --exclude-ip -l -f)',action='store_true')
-parser.add_argument('-R','--revoke', help='Révoquer la session d’uuid donné (répétable ; confirmation sauf -y)',action='append',type=parse_uuid,metavar='UUID')
+parser.add_argument('-R','--revoke', help='Révoquer la session d’uuid donné (répétable ; confirmation sauf -y)',action='append',type=ak.parse_uuid,metavar='UUID')
 parser.add_argument('--revoke-user', help='Révoquer toutes les sessions de cet utilisateur (répétable ; confirmation sauf -y)',action='append',metavar='USER')
 parser.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
@@ -64,8 +30,8 @@ parser.add_argument('--ip',help="Filtrer par ip client",action="append")
 parser.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
 parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',action='store_true')
 parser.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher")
-parser.add_argument("--date-min", type=parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
-parser.add_argument("--date-max", type=parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
+parser.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
+parser.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
 if args.revoke or args.revoke_user:
@@ -90,394 +56,25 @@ if args.sessions:
         parser.error(f"{', '.join(bad)} : sans objet avec -S/--sessions")
 
 # 🔧 Lecture du fichier INI
-cfgfile=os.path.expanduser("~/.authentikrc")
-if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
-    config = configparser.ConfigParser(interpolation=None)
-    config.read(cfgfile)
-else:
-    print(f'No config file {cfgfile}', file=sys.stderr)
-    sys.exit(4)
+cfg = ak.load_config(args.section, os.path.basename(__file__), __version__)
 
-if not config.has_section(args.section):
-    print(f'Section [{args.section}] absente de {cfgfile}', file=sys.stderr)
-    sys.exit(4)
+limit = args.limit if args.limit is not None else cfg.event_limit
 
-# dsn de la section -s, sinon celui de [authentik]
-dsn=config.get(args.section, 'dsn', fallback=config.get('authentik', 'dsn', fallback=None))
-if dsn:
-    import sentry_sdk
-    myselfile= os.path.basename(__file__) if "__file__" in globals() else os.path.basename(sys.argv[0])
-    sentry_sdk.init(
-        dsn=dsn,
-        environment="production",
-        release=f"{myselfile}@{__version__}",
-        # Set traces_sample_rate to 1.0 to capture 100%
-        # of transactions for performance monitoring.
-        # We recommend adjusting this value in production.
-        traces_sample_rate=1.0
-        )
-
-url             = config.get(args.section, 'url',fallback=None)
-token           = config.get(args.section, 'token',fallback=None)
-excluding       = config.get(args.section,'nouseractip',fallback=None)
-query_event     = config.get(args.section,'query_event', fallback="/api/v3/events/events/")
-query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
-query_users     = config.get(args.section,'query_users', fallback="/api/v3/core/users/")
-timeout         = config.getfloat(args.section,'timeout',fallback=30)
-page_size       = config.getint(args.section,'page_size',fallback=100)
-hideusertmp     = config.get(args.section,'hideuser',fallback='')
-hideuser        = [h.strip().lower() for h in hideusertmp.split(',') if h.strip()]
-
-for key, val in (('url', url), ('token', token)):
-    if not val:
-        print(f'Clé {key} absente ou vide dans [{args.section}] de {cfgfile}', file=sys.stderr)
-        sys.exit(4)
-url = url.rstrip('/')
-
-page=1
-shown=0       # lignes affichées
-done=False    # limite atteinte ou --date-min dépassée
-actions=None
-noactions=None
-usernames=None
-nousernames=None
-emails=None
-noemails=None
-brands=None
-nobrands=None
-limit = int(config.get(args.section,'event_limit',fallback='20'))
-
-if args.action:
-    actions   = [u.lower() for u in args.action]
-if args.exclude_action:
-    noactions = [u.lower() for u in args.exclude_action]
-if args.username:
-    usernames   = [u.lower() for u in args.username]
-if args.exclude_username:
-    nousernames = [u.lower() for u in args.exclude_username]
-ips   = [i.lower() for i in args.ip] if args.ip else None
-noips = [i.lower() for i in args.noip] if args.noip else None
-if args.email:
-    emails      = [e.lower() for e in args.email]
-if args.exclude_email:
-    noemails    = [e.lower() for e in args.exclude_email]
-if args.brand:
-    brands      = [b.lower() for b in args.brand]
-if args.exclude_brand:
-    nobrands    = [b.lower() for b in args.exclude_brand]
-if args.limit is not None:
-    limit=args.limit
-
-if args.no_exclude_config:
-    excluding=None
-elif excluding:
-    excludes=[x.strip().lower() for x in excluding.split(',') if x.strip()]
-
-# 🗂️ Préfiltrage côté serveur : seulement des filtres dont le résultat contient
-# toujours celui du filtrage local (qui reste appliqué). Paramètre inconnu d'une
-# version d'Authentik = ignoré par le serveur, donc sans risque.
-#  - action    : icontains (≥ 2024.2) ⊇ égalité locale ; une seule valeur -a
-#  - client_ip : égalité ; une seule --ip, IP valide (sinon erreur SQL inet)
-#  - ordering  : -created (déjà le défaut) → arrêt anticipé sur --date-min
-# Non envoyés : username (sensible à la casse côté serveur), brand_name (nom
-# complet, local = suffixe), id (search = langage de requête selon version).
-params = {'ordering': '-created'}
-if page_size > 0:
-    params['page_size'] = page_size
-if actions and len(actions) == 1:
-    params['action'] = actions[0]
-if args.ip and len(args.ip) == 1:
-    try:
-        ipaddress.ip_address(args.ip[0])
-        params['client_ip'] = args.ip[0]
-    except ValueError:
-        pass
-
-# 📡 Requête API
-headers = {
-    'Authorization': f'Bearer {token}',
-    'Accept': 'application/json'
-    }
-
-def api_get(path, params=None, soft=False):
-    """GET JSON sur l'API. Erreur réseau : code 3. HTTP ≠ 200 ou réponse non JSON :
-    code 5, ou None si soft (l'appelant se débrouille)."""
-    try:
-        response = requests.get(f"{url}{path}", params=params, headers=headers, timeout=timeout)
-    except requests.RequestException as e:
-        if dsn:
-            sentry_sdk.capture_exception(e)
-        print(f"Erreur réseau : {e}", file=sys.stderr)
-        sys.exit(3)
-    if response.status_code != 200:
-        if soft:
-            return None
-        print(f"Mauvaise réponse : HTTP {response.status_code} {response.reason} : {response.text[:300]}", file=sys.stderr)
-        sys.exit(5)
-    try:
-        return response.json()
-    except ValueError:
-        if soft:
-            return None
-        print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
-        sys.exit(5)
-
-def api_request(method, path):
-    """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3."""
-    try:
-        return requests.request(method, f"{url}{path}", headers=headers, timeout=timeout)
-    except requests.RequestException as e:
-        if dsn:
-            sentry_sdk.capture_exception(e)
-        print(f"Erreur réseau : {e}", file=sys.stderr)
-        sys.exit(3)
-
-users_cache = {}
-users_warned = False
-
-def user_info(pk):
-    """Utilisateur (dict) d'après son pk, mis en cache ; {} si illisible (droits du jeton)."""
-    global users_warned
-    if pk not in users_cache:
-        d = api_get(f"{query_users}{pk}/", soft=True) if pk is not None else None
-        if not isinstance(d, dict):
-            d = {}
-            if pk is not None and not users_warned:
-                print(f"Avertissement : utilisateurs illisibles via {query_users} (droits du jeton ?), affichés #pk", file=sys.stderr)
-                users_warned = True
-        users_cache[pk] = d
-    return users_cache[pk]
-
-def session_names(sess):
-    """(nom d'utilisateur, email en minuscules, ip) d'une session."""
-    upk = sess.get('user')
-    info = user_info(upk)
-    username = info.get('username') or (f'#{upk}' if upk is not None else 'None')
-    return username, (info.get('email') or '').lower(), sess.get('last_ip') or 'None'
-
-def session_line(sess, username, ip):
-    ua = sess.get('user_agent') or {}
-    browser = newGet(ua, 'user_agent,family') or ''
-    major = newGet(ua, 'user_agent,major')
-    osname = newGet(ua, 'os,family') or ''
-    uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
-    geo = sess.get('geo_ip') or {}
-    geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
-    return f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
-
-def confirm(question):
-    """Vrai si -y ou réponse o/oui/y/yes ; Ctrl-C : arrêt, code 1."""
-    if args.yes:
-        return True
-    try:
-        answer = input(question)
-    except EOFError:
-        answer = ''
-    except KeyboardInterrupt:
-        print("\nInterrompu : rien d'autre n'est révoqué.", file=sys.stderr)
-        sys.exit(1)
-    return answer.strip().lower() in ('o', 'oui', 'y', 'yes')
-
-def delete_session(sid):
-    """DELETE d'une session ; vrai si révoquée."""
-    r = api_request('DELETE', f"{query_authsess}{sid}/")
-    if r.status_code in (200, 202, 204):
-        print(f"{sid} : révoquée")
-        return True
-    print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
-    return False
-
-def revoke_sessions():
-    """-R : révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
-    Rend le nombre de sessions non révoquées (refusée, introuvable, échec)."""
-    failed = 0
-    for sid in dict.fromkeys(args.revoke):
-        r = api_request('GET', f"{query_authsess}{sid}/")
-        if r.status_code == 404:
-            print(f"{sid} : session introuvable", file=sys.stderr)
-            failed += 1
-            continue
-        try:
-            sess = r.json() if r.status_code == 200 else None
-        except ValueError:
-            sess = None
-        if not isinstance(sess, dict):
-            print(f"{sid} : lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
-            failed += 1
-            continue
-        username, _, ip = session_names(sess)
-        print(session_line(sess, username, ip))
-        if args.full:
-            print(json.dumps(sess, indent=2))
-        if not confirm("Révoquer cette session ? [o/N] "):
-            print(f"{sid} : non révoquée")
-            failed += 1
-            continue
-        if not delete_session(sid):
-            failed += 1
-    return failed
-
-def fetch_sessions():
-    """Toutes les sessions authentifiées, la plus récemment utilisée d'abord."""
-    sessions = []
-    spage = 1
-    sparams = {'page_size': page_size} if page_size > 0 else {}
-    while spage:
-        data = api_get(query_authsess, params={**sparams, 'page': spage})
-        sessions += data.get('results', [])
-        spage = (data.get('pagination') or {}).get('next') or 0
-    sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
-    return sessions
-
-def revoke_user_sessions():
-    """--revoke-user : pour chaque utilisateur (nom comparé sans casse, ou #pk), liste
-    ses sessions puis les révoque après une confirmation unique. Utilisateur sans
-    session : rien à faire, pas un échec. Rend le nombre de sessions non révoquées."""
-    failed = 0
-    sessions = fetch_sessions()
-    for target in dict.fromkeys(u.lower() for u in args.revoke_user):
-        mine = [x for x in sessions if session_names(x)[0].lower() == target]
-        if not mine:
-            print(f"{target} : aucune session")
-            continue
-        for sess in mine:
-            username, _, ip = session_names(sess)
-            print(session_line(sess, username, ip))
-            if args.full:
-                print(json.dumps(sess, indent=2))
-        if not confirm(f"Révoquer ces {len(mine)} session(s) de {target} ? [o/N] "):
-            print(f"{target} : {len(mine)} session(s) non révoquée(s)")
-            failed += len(mine)
-            continue
-        for sess in mine:
-            sid = sess.get('uuid')
-            try:
-                sid = str(uuid.UUID(str(sid)))
-            except ValueError:
-                print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
-                failed += 1
-                continue
-            if not delete_session(sid):
-                failed += 1
-    return failed
-
-def list_sessions():
-    """-S : sessions authentifiées, la plus récemment utilisée d'abord.
-    Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
-    last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
-    sessions = fetch_sessions()
-    shown = 0
-    for sess in sessions:
-        username, email, ip = session_names(sess)
-        if usernames and not username.lower() in usernames:
-            continue
-        if nousernames and username.lower() in nousernames:
-            continue
-        if emails and not email in emails:
-            continue
-        if noemails and email in noemails:
-            continue
-        if ips and not ip.lower() in ips:
-            continue
-        if noips and ip.lower() in noips:
-            continue
-        if limit and shown >= limit:
-            break
-        print(session_line(sess, username, ip))
-        if args.full:
-            print(json.dumps(sess, indent=2))
-        shown += 1
+flt = ak.Filters(action=args.action, exclude_action=args.exclude_action,
+                 username=args.username, exclude_username=args.exclude_username,
+                 email=args.email, exclude_email=args.exclude_email,
+                 brand=args.brand, exclude_brand=args.exclude_brand,
+                 ip=args.ip, exclude_ip=args.noip, id=args.id,
+                 excluding=None if args.no_exclude_config else cfg.excluding)
 
 if args.revoke or args.revoke_user:
-    failed = revoke_sessions() if args.revoke else 0
+    failed = ak.revoke_sessions(cfg, args.revoke, args.full, args.yes) if args.revoke else 0
     if args.revoke_user:
-        failed += revoke_user_sessions()
+        failed += ak.revoke_user_sessions(cfg, args.revoke_user, args.full, args.yes)
     sys.exit(1 if failed else 0)
 
 if args.sessions:
-    list_sessions()
+    ak.list_sessions(cfg, flt, limit, args.full)
     sys.exit(0)
 
-while not done:
-    data = api_get(query_event, params={**params, 'page': page})
-    users = data.get('results', [])
-    
-    # 🔍 Filtrage
-    for user in users:
-        client_ip=user.get('client_ip','None')
-        if client_ip == None:
-            client_ip='None'
-        if args.date_min or args.date_max:
-            created = user.get("created")
-            if not created:
-                continue
-            event_date = datetime.strptime(created[:10], "%Y-%m-%d")
-            # tri -created : tous les suivants sont plus anciens → fin
-            if args.date_min and event_date < args.date_min:
-                done=True
-                break
-            if args.date_max and event_date > args.date_max:
-                continue
-
-        username=newGet(user,'user,username')
-        if username == None:
-            username= 'None'
-        else:
-            username=username.lower()
-        brand=(user.get('brand') or {}).get('name') or 'None'
-        # "Brand authentik.santeol.com" → "authentik.santeol.com", "Default brand" → "Default"
-        if brand=="Default brand":
-            brand="Default"
-        elif ' ' in brand:
-            brand=brand.split(' ',1)[1]
-
-        action=user.get('action') or ''
-        if excluding and f'{username}:{action}:{client_ip}'.lower() in excludes:
-            continue
-    
-        if actions and not action.lower() in actions:
-            continue
-        if noactions and action.lower() in noactions:
-            continue
-        if brands and not brand.lower() in brands:
-            continue
-        if nobrands and brand.lower() in nobrands:
-            continue
-        if ips and not client_ip.lower() in ips:
-            continue
-        if noips and client_ip.lower() in noips:
-            continue
-        if args.id and not user.get('pk','') in args.id:
-            continue
-        if usernames and not username.lower() in usernames:
-            continue
-        if nousernames and username.lower() in nousernames:
-            continue
-
-        email=(newGet(user,'user,email') or '').lower()
-        if emails and not email in emails:
-            continue
-        if noemails and email in noemails:
-            continue
-
-        if limit and shown >= limit:
-            done=True
-            break
-        if f'{username}%{brand}'.lower() in hideuser:
-            continue
-        # 🖨️ Affichage des logs
-        outPost=newGet(user,"context,outpost,instance,name") or ''
-        There=newGet(user,'context,authorized_application,name') or ''
-        what=f'{There}\\{outPost}\\{action}'
-        whatd=f"{what[:20]:20}"
-        affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
-        print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
-        if args.full:
-            print(json.dumps(user, indent=2))
-        shown+=1
-
-    pagination=data.get("pagination",{})
-    if pagination.get("next") and not done:
-        page=pagination["next"]
-    else:
-        break
+ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full)

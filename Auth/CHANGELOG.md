@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## last-authentik 2.5.1 — module commun authentik_common.py — 2026-12-15
+
+- Code partagé déplacé dans `authentik_common.py` (lecture de `~/.authentikrc`, appels API, sessions, révocation, moteur d'événements et filtres), en préparation de la commande `authentik-ctl`. Aucun changement de comportement : options, messages, codes de sortie, sorties et nombre de requêtes identiques à 2.5.0 (une cinquantaine de cas comparés, dont confirmations interactives et appels Sentry).
+- Le script charge le module à côté de son chemin réel : installer par lien symbolique vers le dépôt, le module doit rester dans le même répertoire.
+- Release Sentry : `last-authentik@2.5.1` (nom et version du script appelant).
+
 ## last-authentik 2.5.0 — révocation de toutes les sessions d'un utilisateur (--revoke-user) — 2026-12-15
 
 - **`--revoke-user USER`** (répétable) : révoque toutes les sessions de l'utilisateur (nom sans casse, ou `#pk` si le jeton ne lit pas les utilisateurs). Sessions affichées, puis une confirmation `[o/N]` pour l'ensemble ; une suppression par session, donc compatible 2024.2 (l'API de suppression groupée n'existe qu'en version récente).

@@ -4,6 +4,16 @@
 
 Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`), et révoque une session (`-R`) ou toutes celles d'un utilisateur (`--revoke-user`).
 
+### Installation
+
+Le script charge `authentik_common.py` (module commun aux commandes d'Authentik) : il doit rester **dans le même répertoire que le script** dans le dépôt. Installer par lien symbolique vers le dépôt, jamais en copiant le script seul (le module est cherché à côté du chemin réel du script) :
+
+```bash
+ln -s <dépôt>/Auth/last-authentik /usr/local/bin/last-authentik
+```
+
+Dépendances : Python 3.10+, `requests` ; `sentry_sdk` seulement si un `dsn` est configuré.
+
 ### Configuration
 
 Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par défaut (`-s` pour une autre) :
