@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 3.4.0 — unités months et years comme last — 2026-12-15
+
+- `--since`/`--until` relatifs : `month`, `months`, `y`, `year`, `years` ajoutés, en durées fixes comme `last` (util-linux) : mois = 30,44 jours, an = 365,25 jours (`--since -2months`, `-t -1y`). `ms` reste refusé (code 2).
+
 ## last-authentik 3.3.0 — unités s et m comme last — 2026-12-15
 
 - `--since`/`--until` relatifs : unités `s`, `sec`, `second`, `seconds` (secondes), `m` (minutes, comme `last` : pas le mois) et `hr` ajoutées (`--since -30s`, `--since -5m`, `-t -2hr`). `months`, `years` et `ms` restent refusés (code 2).

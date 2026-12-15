@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -27,12 +27,15 @@ UNITS = {'s': 1, 'sec': 1, 'second': 1, 'seconds': 1,
          'm': 60, 'min': 60, 'mins': 60, 'minute': 60, 'minutes': 60,
          'h': 3600, 'hr': 3600, 'hour': 3600, 'hours': 3600,
          'd': 86400, 'day': 86400, 'days': 86400,
-         'w': 604800, 'week': 604800, 'weeks': 604800}
+         'w': 604800, 'week': 604800, 'weeks': 604800,
+         # durées fixes de last (USEC_PER_MONTH, USEC_PER_YEAR) : mois = 30,44 j, an = 365,25 j
+         'month': 2629800, 'months': 2629800,
+         'y': 31557600, 'year': 31557600, 'years': 31557600}
 
 def parse_when(value):
     """Instant en heure locale, comme last : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss]
     (aujourd'hui), today, yesterday, tomorrow, now, -N<unité> / +N<unité> (s, m, min, h, hours, days,
-    weeks…) → datetime avec fuseau."""
+    weeks, months, years…) → datetime avec fuseau."""
     v = value.strip()
     now = datetime.now().astimezone()
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -65,7 +68,7 @@ def parse_when(value):
             pass
         except (OverflowError, OSError):   # an 1 ou 9999 : hors des bornes une fois converti en heure locale
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
-    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, -N<s|m|h|d|w…> ou +N…)")
+    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, -N<s|m|h|d|w|months|y…> ou +N…)")
 
 def fix_relative_argv(argv):
     """`--since -2days` : argparse prendrait -2days pour une option ; recollé en `--since=-2days`.
@@ -160,7 +163,7 @@ parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',acti
 parser.add_argument('-l','-n',"--limit", type=ak.parse_limit, help="Nombre maximum de lignes à afficher (entier ≥ 0, 0 = sans limite)")
 parser.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
-parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss] = aujourd'hui, today, yesterday, tomorrow, now, -N<s|m|h|d|w…>)")
+parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss] = aujourd'hui, today, yesterday, tomorrow, now, -N<s|m|h|d|w|months|y…>)")
 parser.add_argument("-t","--until", type=parse_when, metavar='T', help="Jusqu'à l'instant T, inclus (mêmes formes que --since)")
 parser.add_argument('-F','--fulltimes', help="Dates et heures complètes (= --time-format full)",action='store_const',const='full',dest='time_format')
 parser.add_argument('--time-format', choices=('notime','short','full','iso'), dest='time_format', help="Format des heures (défaut short)")
