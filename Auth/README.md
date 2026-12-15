@@ -2,7 +2,7 @@
 
 ## last-authentik
 
-Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`.
+Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`).
 
 ### Configuration
 
@@ -18,21 +18,32 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 | `timeout` | délai maximum d'une requête HTTP, en secondes (défaut 30) |
 | `page_size` | événements demandés par page (défaut 100, plafonné par le serveur ; `0` = taille par défaut du serveur) |
 | `query_event` | chemin de l'API events (défaut `/api/v3/events/events/`) |
+| `query_authsess` | chemin de l'API des sessions authentifiées (défaut `/api/v3/core/authenticated_sessions/`) |
+| `query_users` | chemin de l'API des utilisateurs, pour le nom et l'email d'une session (défaut `/api/v3/core/users/`) |
 | `dsn` | DSN Sentry, optionnel — nécessite `sentry_sdk` ; celui de la section `-s`, sinon celui de `[authentik]` |
 
 ### Usage
 
 ```
-last-authentik [-V] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
+last-authentik [-V] [-S] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
                [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP]
                [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ] [-s SECTION]
 ```
 
 Les options de filtre sont répétables. Comparaisons insensibles à la casse (options et clés `nouseractip`/`hideuser`, espaces autour des virgules ignorés) ; `None` désigne un champ absent (utilisateur, IP, brand). `-f` affiche l'événement complet en JSON. `--date-min`/`--date-max` : bornes incluses, comparées à la date UTC de l'événement. `-l N` limite le nombre de lignes (`-l 0` = sans limite, remplace `event_limit`). `-V` affiche la version.
 
+### Sessions authentifiées (`-S`)
+
+`-S` liste les sessions authentifiées, la plus récemment utilisée d'abord : utilisateur, dernière IP, dernière utilisation → expiration (UTC), navigateur/système, pays et ville (GeoIP du serveur), uuid de la session.
+
+- Filtres acceptés : `-u`/`-U`, `-e`/`-E`, `--ip`/`--exclude-ip`, `-l` (même limite `event_limit`), `-f` (session complète en JSON). Les autres (`-a`, `-A`, `-b`, `-B`, `-C`, `-i`, `--date-min`, `--date-max`) sont refusés (code 2).
+- L'API ne donne que le numéro (pk) de l'utilisateur : nom et email sont lus sur `query_users`, une fois par utilisateur. Si le jeton n'a pas le droit de lire les utilisateurs, la session s'affiche `#pk` (filtrable par `-u '#pk'`), avec un avertissement unique sur stderr.
+- Le jeton ne voit que ses propres sessions s'il n'appartient pas à un administrateur.
+- Tous les filtres sont locaux (les sessions sont peu nombreuses).
+
 ### Préfiltrage côté serveur
 
-Pour réduire le nombre d'appels, le script demande au serveur un premier tri, dont le résultat contient toujours celui du filtrage local (qui reste appliqué) :
+Pour les événements, afin de réduire le nombre d'appels, le script demande au serveur un premier tri, dont le résultat contient toujours celui du filtrage local (qui reste appliqué) :
 
 - pages de `page_size` événements ;
 - un seul `-a` : paramètre `action` (sous-chaîne, sans casse) ;

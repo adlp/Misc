@@ -1,5 +1,13 @@
 # Changelog — Auth
 
+## last-authentik 2.3.0 — sessions authentifiées (-S) — 2026-12-15
+
+- **`-S`/`--sessions`** : liste les sessions authentifiées (`/api/v3/core/authenticated_sessions/`), la plus récemment utilisée d'abord : utilisateur, dernière IP, dernière utilisation → expiration, navigateur/système, pays et ville, uuid. Compatible Authentik 2024.2 et version actuelle (champs vérifiés dans le source).
+- Filtres : `-u`/`-U`, `-e`/`-E`, `--ip`/`--exclude-ip`, `-l`, `-f` ; les autres options sont refusées avec `-S` (code 2).
+- Nom et email lus sur `/api/v3/core/users/<pk>/` (cache par utilisateur) ; jeton sans ce droit : `#pk` affiché et un avertissement unique sur stderr.
+- Nouvelles clés `query_authsess` (rétablie) et `query_users`.
+- Requête HTTP et gestion d'erreur mises en commun (`api_get`) ; sortie des événements identique à 2.2.1 sur 13 combinaisons d'options.
+
 ## last-authentik 2.2.1 — code mort retiré — 2026-12-15
 
 - Retirés : clé lue mais inutilisée `query_authsess`, liste `filtered`, code en commentaire (anciens filtres, anciens affichages, bloc final), branche `elif …: 1`, alias `kwhat`, lignes vides finales.

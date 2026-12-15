@@ -13,7 +13,7 @@ import ipaddress
 import os
 import sys
 
-__version__ = "2.2.1"
+__version__ = "2.3.0"
 
 def parse_date(date_str):
     try:
@@ -38,6 +38,7 @@ def newGet(dico: dict, path: str, default=None, split=","):
 # 🧰 Arguments CLI pour filtrage
 parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
+parser.add_argument('-S','--sessions', help='Lister les sessions authentifiées au lieu des événements (filtres : -u -U -e -E --ip --exclude-ip -l -f)',action='store_true')
 parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
 parser.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
 parser.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
@@ -56,6 +57,12 @@ parser.add_argument("--date-min", type=parse_date, help="Date de début, incluse
 parser.add_argument("--date-max", type=parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
+if args.sessions:
+    bad = [o for o, v in (('-a', args.action), ('-A', args.exclude_action), ('-b', args.brand),
+                         ('-B', args.exclude_brand), ('-C', args.no_exclude_config), ('-i', args.id),
+                         ('--date-min', args.date_min), ('--date-max', args.date_max)) if v]
+    if bad:
+        parser.error(f"{', '.join(bad)} : sans objet avec -S/--sessions")
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -89,6 +96,8 @@ url             = config.get(args.section, 'url',fallback=None)
 token           = config.get(args.section, 'token',fallback=None)
 excluding       = config.get(args.section,'nouseractip',fallback=None)
 query_event     = config.get(args.section,'query_event', fallback="/api/v3/events/events/")
+query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
+query_users     = config.get(args.section,'query_users', fallback="/api/v3/core/users/")
 timeout         = config.getfloat(args.section,'timeout',fallback=30)
 page_size       = config.getint(args.section,'page_size',fallback=100)
 hideusertmp     = config.get(args.section,'hideuser',fallback='')
@@ -165,102 +174,174 @@ headers = {
     'Accept': 'application/json'
     }
 
-while not done:
+def api_get(path, params=None, soft=False):
+    """GET JSON sur l'API. Erreur réseau : code 3. HTTP ≠ 200 ou réponse non JSON :
+    code 5, ou None si soft (l'appelant se débrouille)."""
     try:
-        response = requests.get(f"{url}{query_event}", params={**params, 'page': page}, headers=headers, timeout=timeout)
+        response = requests.get(f"{url}{path}", params=params, headers=headers, timeout=timeout)
     except requests.RequestException as e:
         if dsn:
             sentry_sdk.capture_exception(e)
         print(f"Erreur réseau : {e}", file=sys.stderr)
         sys.exit(3)
-    
-    if response.status_code == 200:
-        try:
-            data= response.json()
-        except ValueError:
-            print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
-            sys.exit(5)
-        users = data.get('results', [])
-        
-        # 🔍 Filtrage
-        for user in users:
-            client_ip=user.get('client_ip','None')
-            if client_ip == None:
-                client_ip='None'
-            if args.date_min or args.date_max:
-                created = user.get("created")
-                if not created:
-                    continue
-                event_date = datetime.strptime(created[:10], "%Y-%m-%d")
-                # tri -created : tous les suivants sont plus anciens → fin
-                if args.date_min and event_date < args.date_min:
-                    done=True
-                    break
-                if args.date_max and event_date > args.date_max:
-                    continue
-
-            username=newGet(user,'user,username')
-            if username == None:
-                username= 'None'
-            else:
-                username=username.lower()
-            brand=(user.get('brand') or {}).get('name') or 'None'
-            # "Brand authentik.santeol.com" → "authentik.santeol.com", "Default brand" → "Default"
-            if brand=="Default brand":
-                brand="Default"
-            elif ' ' in brand:
-                brand=brand.split(' ',1)[1]
-
-            action=user.get('action') or ''
-            if excluding and f'{username}:{action}:{client_ip}'.lower() in excludes:
-                continue
-    
-            if actions and not action.lower() in actions:
-                continue
-            if noactions and action.lower() in noactions:
-                continue
-            if brands and not brand.lower() in brands:
-                continue
-            if nobrands and brand.lower() in nobrands:
-                continue
-            if ips and not client_ip.lower() in ips:
-                continue
-            if noips and client_ip.lower() in noips:
-                continue
-            if args.id and not user.get('pk','') in args.id:
-                continue
-            if usernames and not username.lower() in usernames:
-                continue
-            if nousernames and username.lower() in nousernames:
-                continue
-
-            email=(newGet(user,'user,email') or '').lower()
-            if emails and not email in emails:
-                continue
-            if noemails and email in noemails:
-                continue
-
-            if limit and shown >= limit:
-                done=True
-                break
-            if f'{username}%{brand}'.lower() in hideuser:
-                continue
-            # 🖨️ Affichage des logs
-            outPost=newGet(user,"context,outpost,instance,name") or ''
-            There=newGet(user,'context,authorized_application,name') or ''
-            what=f'{There}\\{outPost}\\{action}'
-            whatd=f"{what[:20]:20}"
-            affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
-            print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
-            if args.full:
-                print(json.dumps(user, indent=2))
-            shown+=1
-
-        pagination=data.get("pagination",{})
-        if pagination.get("next") and not done:
-            page=pagination["next"]
-        else:
-            break
-    else:
+    if response.status_code != 200:
+        if soft:
+            return None
         print(f"Mauvaise réponse : HTTP {response.status_code} {response.reason} : {response.text[:300]}", file=sys.stderr)
         sys.exit(5)
+    try:
+        return response.json()
+    except ValueError:
+        if soft:
+            return None
+        print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
+        sys.exit(5)
+
+users_cache = {}
+users_warned = False
+
+def user_info(pk):
+    """Utilisateur (dict) d'après son pk, mis en cache ; {} si illisible (droits du jeton)."""
+    global users_warned
+    if pk not in users_cache:
+        d = api_get(f"{query_users}{pk}/", soft=True) if pk is not None else None
+        if not isinstance(d, dict):
+            d = {}
+            if pk is not None and not users_warned:
+                print(f"Avertissement : utilisateurs illisibles via {query_users} (droits du jeton ?), affichés #pk", file=sys.stderr)
+                users_warned = True
+        users_cache[pk] = d
+    return users_cache[pk]
+
+def list_sessions():
+    """-S : sessions authentifiées, la plus récemment utilisée d'abord.
+    Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
+    last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
+    sessions = []
+    spage = 1
+    sparams = {'page_size': page_size} if page_size > 0 else {}
+    while spage:
+        data = api_get(query_authsess, params={**sparams, 'page': spage})
+        sessions += data.get('results', [])
+        spage = (data.get('pagination') or {}).get('next') or 0
+    sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
+    shown = 0
+    for sess in sessions:
+        upk = sess.get('user')
+        info = user_info(upk)
+        username = info.get('username') or (f'#{upk}' if upk is not None else 'None')
+        email = (info.get('email') or '').lower()
+        ip = sess.get('last_ip') or 'None'
+        if usernames and not username.lower() in usernames:
+            continue
+        if nousernames and username.lower() in nousernames:
+            continue
+        if emails and not email in emails:
+            continue
+        if noemails and email in noemails:
+            continue
+        if ips and not ip.lower() in ips:
+            continue
+        if noips and ip.lower() in noips:
+            continue
+        if limit and shown >= limit:
+            break
+        ua = sess.get('user_agent') or {}
+        browser = newGet(ua, 'user_agent,family') or ''
+        major = newGet(ua, 'user_agent,major')
+        osname = newGet(ua, 'os,family') or ''
+        uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
+        geo = sess.get('geo_ip') or {}
+        geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
+        print(f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})")
+        if args.full:
+            print(json.dumps(sess, indent=2))
+        shown += 1
+
+if args.sessions:
+    list_sessions()
+    sys.exit(0)
+
+while not done:
+    data = api_get(query_event, params={**params, 'page': page})
+    users = data.get('results', [])
+    
+    # 🔍 Filtrage
+    for user in users:
+        client_ip=user.get('client_ip','None')
+        if client_ip == None:
+            client_ip='None'
+        if args.date_min or args.date_max:
+            created = user.get("created")
+            if not created:
+                continue
+            event_date = datetime.strptime(created[:10], "%Y-%m-%d")
+            # tri -created : tous les suivants sont plus anciens → fin
+            if args.date_min and event_date < args.date_min:
+                done=True
+                break
+            if args.date_max and event_date > args.date_max:
+                continue
+
+        username=newGet(user,'user,username')
+        if username == None:
+            username= 'None'
+        else:
+            username=username.lower()
+        brand=(user.get('brand') or {}).get('name') or 'None'
+        # "Brand authentik.santeol.com" → "authentik.santeol.com", "Default brand" → "Default"
+        if brand=="Default brand":
+            brand="Default"
+        elif ' ' in brand:
+            brand=brand.split(' ',1)[1]
+
+        action=user.get('action') or ''
+        if excluding and f'{username}:{action}:{client_ip}'.lower() in excludes:
+            continue
+    
+        if actions and not action.lower() in actions:
+            continue
+        if noactions and action.lower() in noactions:
+            continue
+        if brands and not brand.lower() in brands:
+            continue
+        if nobrands and brand.lower() in nobrands:
+            continue
+        if ips and not client_ip.lower() in ips:
+            continue
+        if noips and client_ip.lower() in noips:
+            continue
+        if args.id and not user.get('pk','') in args.id:
+            continue
+        if usernames and not username.lower() in usernames:
+            continue
+        if nousernames and username.lower() in nousernames:
+            continue
+
+        email=(newGet(user,'user,email') or '').lower()
+        if emails and not email in emails:
+            continue
+        if noemails and email in noemails:
+            continue
+
+        if limit and shown >= limit:
+            done=True
+            break
+        if f'{username}%{brand}'.lower() in hideuser:
+            continue
+        # 🖨️ Affichage des logs
+        outPost=newGet(user,"context,outpost,instance,name") or ''
+        There=newGet(user,'context,authorized_application,name') or ''
+        what=f'{There}\\{outPost}\\{action}'
+        whatd=f"{what[:20]:20}"
+        affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
+        print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
+        if args.full:
+            print(json.dumps(user, indent=2))
+        shown+=1
+
+    pagination=data.get("pagination",{})
+    if pagination.get("next") and not done:
+        page=pagination["next"]
+    else:
+        break
