@@ -29,7 +29,7 @@ transformation textuelle, voir plus bas), précédé d'une couche de compatibili
 Copier le fichier généré **à la place** de `borgHelperWWW`, dans le dossier qui contient déjà `borgHelper`,
 `borgHelper.py`, `borgHelperWWW_ui.html`, `borgHelperWWW_sw.js` et `vendor/chartjs/` :
 
-    cp Borg/dist/borgHelperWWW-1.40.0 /opt/borg/borgHelperWWW
+    cp Borg/dist/borgHelperWWW-1.41.0 /opt/borg/borgHelperWWW
 
 La version autonome n'embarque ni l'UI ni le service worker : les fichiers déposés à côté doivent être ceux de la même
 release. **Avec 1.35.0**, déposer aussi `borgHelperWWW_sw.js` 1.5.0 et `borgHelperWWW_ui.html` 1.28.0 (sinon l'ancien
@@ -60,6 +60,12 @@ avec **borgHelper ≥ 1.0.231** conseillé. Le gain d'un Prune y est calculé de
 (`before_unique_csize` de `RepoHistory -j`) ; avec un `borgHelper` plus ancien, ce champ manque et l'UI garde l'ancien calcul
 (taille de la mesure précédente moins taille après le Prune), faux sur un dépôt partagé : un gain négatif y devient une croix
 « gain inconnu » au lieu d'une barre négative.
+
+**Avec 1.41.0** : déposer aussi `borgHelperWWW_ui.html` 1.33.0 et `borgHelperWWW_sw.js` 1.7.0 ; **borgHelper ≥ 1.0.232** conseillé. Le
+serveur expose `prune_last` / `prune_running` dans `/access` et son watcher alerte (push, et Sentry pour un Prune interrompu) sur le dernier
+Prune en échec, refusé ou interrompu, lu dans `prune-last.json` qu'écrit borgHelper 1.0.232. Avec un `borgHelper` plus ancien : champs `null`,
+aucun badge de Prune, aucune alerte de Prune ; le reste fonctionne comme avant. Avec un ancien service worker, une notification de Prune
+s'afficherait « Notification reçue. » et remplacerait celle du Bkp du même nick.
 
 Mêmes options CLI, mêmes variables `BORGHELPERWWW_*`, mêmes routes, mêmes codes HTTP, mêmes en-têtes, même journal
 `[req]` que l'original. Les fichiers sont cherchés relativement à l'emplacement du fichier (liens symboliques résolus),
