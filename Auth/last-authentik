@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.2"
+__version__ = "2.1.3"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -139,7 +139,7 @@ while cpt:
             client_ip=user.get('client_ip','None')
             if client_ip == None:
                 client_ip='None'
-            username=user.get('user', {}).get('username', None)
+            username=newGet(user,'user,username')
             if username == None:
                 username= 'None'
             else:
@@ -152,12 +152,13 @@ while cpt:
             elif ' ' in brand:
                 brand=brand.split(' ',1)[1]
 
-            if excluding and f'{username}:{user.get("action","")}:{client_ip}' in excludes:
+            action=user.get('action') or ''
+            if excluding and f'{username}:{action}:{client_ip}' in excludes:
                 continue
     
-            if actions and not user.get('action','').lower() in actions:
+            if actions and not action.lower() in actions:
                 continue
-            if noactions and user.get('action','').lower() in noactions:
+            if noactions and action.lower() in noactions:
                 continue
             if brands and not brand.lower() in brands:
                 continue
@@ -201,12 +202,12 @@ while cpt:
                 1
             else:
                 # 🖨️ Affichage des logs
-                outPost=newGet(user,"context,outpost,instance,name","")
-                There=user.get('context',{}).get('authorized_application',{}).get('name','')
-                kwhat=user.get('action','')
+                outPost=newGet(user,"context,outpost,instance,name") or ''
+                There=newGet(user,'context,authorized_application,name') or ''
+                kwhat=action
                 what=f'{There}\{outPost}\{kwhat}'
                 whatd=f"{what[:20]:20}"
-                affna=f"{username}({user.get('context',{}).get('auth_method_args',{}).get('source',{}).get('name','')})"
+                affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
                 print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
                 #print(f"📅 Date       : {user.get('created')}")
                 #print(f"👤 utilisateur : {user.get('user', {}).get('username', 'inconnu')}")

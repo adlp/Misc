@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.3 — champs null dans un événement — 2026-12-15
+
+- **`user`, `action`, `context`, `authorized_application`, `auth_method_args`, `outpost` à `null`** : plus d'`AttributeError` ; lus par `newGet` (ou `or ''`), un utilisateur absent s'affiche `None` comme avant.
+
 ## last-authentik 2.1.2 — -b/-B insensibles à la casse — 2026-12-15
 
 - **`-b`/`-B`** : le brand de l'événement est comparé en minuscules, comme les valeurs données (`-b Default` trouve enfin le brand par défaut ; `Other.example.com` est trouvé par `-b other.example.com`).
