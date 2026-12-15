@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.3"
+__version__ = "2.1.4"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -166,7 +166,7 @@ while cpt:
                 continue
             if args.ip and not client_ip in args.ip:
                 continue
-            if args.noip and client_ip in args.ip:
+            if args.noip and client_ip in args.noip:
                 continue
             if args.id and not user.get('pk','') in args.id:
                 continue

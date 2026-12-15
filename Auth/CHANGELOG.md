@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.4 — --exclude-ip réparé — 2026-12-15
+
+- **`--exclude-ip`** : testait la liste de `--ip` au lieu de la sienne — seul, plantage `TypeError` ; avec `--ip`, excluait les IP de `--ip`. Exclut maintenant les IP données (`None` = événements sans IP).
+
 ## last-authentik 2.1.3 — champs null dans un événement — 2026-12-15
 
 - **`user`, `action`, `context`, `authorized_application`, `auth_method_args`, `outpost` à `null`** : plus d'`AttributeError` ; lus par `newGet` (ou `or ''`), un utilisateur absent s'affiche `None` comme avant.
