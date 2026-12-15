@@ -1,15 +1,21 @@
 # Auth
 
+Deux commandes pour l'API Authentik, avec le même fichier de configuration `~/.authentikrc` :
+
+- `last-authentik` : événements et sessions, à la manière de `last` ;
+- `authentik-ctl` : sessions, révocation et événements, en sous-commandes (voir plus bas).
+
 ## last-authentik
 
 Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`), et révoque une session (`-R`) ou toutes celles d'un utilisateur (`--revoke-user`).
 
 ### Installation
 
-Le script charge `authentik_common.py` (module commun aux commandes d'Authentik) : il doit rester **dans le même répertoire que le script** dans le dépôt. Installer par lien symbolique vers le dépôt, jamais en copiant le script seul (le module est cherché à côté du chemin réel du script) :
+Les commandes chargent `authentik_common.py` (module commun) : il doit rester **dans le même répertoire que les scripts** dans le dépôt. Installer par liens symboliques vers le dépôt, jamais en copiant un script seul (le module est cherché à côté du chemin réel du script) :
 
 ```bash
 ln -s <dépôt>/Auth/last-authentik /usr/local/bin/last-authentik
+ln -s <dépôt>/Auth/authentik-ctl  /usr/local/bin/authentik-ctl
 ```
 
 Dépendances : Python 3.10+, `requests` ; `sentry_sdk` seulement si un `dsn` est configuré.
@@ -87,3 +93,23 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |
 | 5 | réponse HTTP en erreur (≠ 200) ou non JSON |
+
+## authentik-ctl
+
+Sessions authentifiées, révocation et événements, en sous-commandes. Même configuration que `last-authentik` (section `-s`, clés `url`, `token`, `event_limit`, `hideuser`, `page_size`, `timeout`, `query_*`, `dsn` : voir plus haut) ; même installation (module à côté du script).
+
+```
+authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
+  sessions     [-u USER] [-U USER] [-e EMAIL] [-E EMAIL] [--ip IP] [--exclude-ip IP] [-l|-n N] [-f]
+  revoke       UUID… [-y] [-f]
+  revoke-user  USER… [-y] [-f]
+  events       [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL] [-b BRAND] [-B BRAND] [-C] [-i ID]
+               [--ip IP] [--exclude-ip IP] [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ]
+```
+
+- Les options globales `-s`, `-V` et `--no-hide` s'écrivent avant ou après la sous-commande. Sans sous-commande : aide, code 2. `-V` ne lit pas la configuration.
+- `sessions` : l'ancien `last-authentik -S` (même ligne, même tri, même limite `event_limit`, `-l 0` = sans limite). `-n` est un alias de `-l`.
+- `revoke UUID…` : l'ancien `-R` ; `revoke-user USER…` : l'ancien `--revoke-user`. Confirmation `[o/N]` par session (`revoke`) ou par utilisateur (`revoke-user`), `-y` obligatoire hors terminal (code 2). Sessions introuvables, non confirmées ou refusées : code 1 ; utilisateur sans session : pas un échec.
+- `events` : l'ancien affichage d'événements de `last-authentik` (tous les types d'action par défaut), mêmes filtres, mêmes règles de préfiltrage serveur.
+- `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke` ni `revoke-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), elle masque **toutes** les sessions de `utilisateur` (partie avant `%`, sans casse ; `#pk` possible). `--no-hide` désactive le masquage.
+- Codes de sortie : ceux de `last-authentik` (0, 1 pour une session non révoquée, 2, 3, 4, 5).

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+
+import argparse
+import os
+import sys
+# module commun, à côté du script (installation par lien symbolique : realpath)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import authentik_common as ak
+
+__version__ = "1.0.0"
+
+# 🧰 Arguments CLI
+# Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
+# parser parent commun, dont les valeurs par défaut sont SUPPRESS (sinon le défaut
+# du sous-parser écraserait la valeur donnée avant la sous-commande) ; les vraies
+# valeurs par défaut sont posées une fois, dans le namespace initial de parse_args
+# (pas par set_defaults : il modifierait aussi les options du parser parent, partagées).
+common = argparse.ArgumentParser(add_help=False)
+common.add_argument('-V','--version', action='version', version=f'authentik-ctl {__version__}')
+common.add_argument('-s','--section', type=str, default=argparse.SUPPRESS, help="Nom de la section de cfg (defaut:authentik)")
+common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (sessions et événements)")
+
+parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, révoquer")
+sub = parser.add_subparsers(dest='cmd', metavar='COMMANDE')
+
+def add_filters(p):
+    p.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
+    p.add_argument('-U','--exclude-username', help='Exclure un nom d’utilisateur',action="append")
+    p.add_argument('-e','--email', help='Filtrer par email',action="append")
+    p.add_argument('-E','--exclude-email', help='Exclure un email',action="append")
+    p.add_argument('--ip',help="Filtrer par ip client",action="append")
+    p.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
+    p.add_argument('-f','--full', help='Affiche toutes les infos (JSON)',action='store_true')
+
+# sessions : l'ancien last-authentik -S
+p_sess = sub.add_parser('sessions', parents=[common], help='Lister les sessions authentifiées',
+                        description="Liste les sessions authentifiées, la plus récemment utilisée d'abord. hideuser (partie avant %) appliqué sauf --no-hide.")
+add_filters(p_sess)
+p_sess.add_argument('-l','-n','--limit', type=int, help="Nombre maximum de sessions à afficher (0 = sans limite)")
+
+# revoke : l'ancien -R
+p_rev = sub.add_parser('revoke', parents=[common], help='Révoquer des sessions par uuid',
+                       description="Révoque les sessions d'uuid donnés (lecture, affichage, confirmation [o/N], DELETE). hideuser non appliqué.")
+p_rev.add_argument('uuid', nargs='+', type=ak.parse_uuid, metavar='UUID', help="uuid de session (tel qu'affiché par sessions)")
+p_rev.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
+p_rev.add_argument('-f','--full', help='Affiche la session en JSON avant confirmation',action='store_true')
+
+# revoke-user : l'ancien --revoke-user
+p_revu = sub.add_parser('revoke-user', parents=[common], help='Révoquer toutes les sessions d’utilisateurs',
+                        description="Révoque toutes les sessions des utilisateurs donnés (nom sans casse, ou #pk), après une confirmation [o/N] par utilisateur. hideuser non appliqué.")
+p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur (sans casse) ou #pk")
+p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
+p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
+
+# events : l'ancien affichage des événements de last-authentik
+p_ev = sub.add_parser('events', parents=[common], help='Lister les événements',
+                      description="Liste les événements (tous types d'action par défaut), le plus récent d'abord. hideuser (utilisateur%brand) appliqué sauf --no-hide.")
+p_ev.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
+p_ev.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
+add_filters(p_ev)
+p_ev.add_argument('-b','--brand', help='Filtrer par brand',action="append")
+p_ev.add_argument('-B','--exclude-brand', help='Exclure un brand',action="append")
+p_ev.add_argument('-C','--no-exclude-config',help='Exclusion de l’exclusion nouseractip',action='store_true')
+p_ev.add_argument('-i','--id',help="Filtrer par id d'event",action="append")
+p_ev.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher (0 = sans limite)")
+p_ev.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
+p_ev.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
+
+args = parser.parse_args(namespace=argparse.Namespace(section="authentik", no_hide=False))
+if args.cmd is None:
+    parser.print_help(sys.stderr)
+    sys.exit(2)
+if args.cmd in ('revoke', 'revoke-user') and not args.yes and not sys.stdin.isatty():
+    sub.choices[args.cmd].error(f"{args.cmd} hors terminal : confirmer par -y/--yes")
+
+# 🔧 Lecture du fichier INI
+cfg = ak.load_config(args.section, os.path.basename(__file__), __version__)
+
+if args.cmd == 'revoke':
+    failed = ak.revoke_sessions(cfg, args.uuid, args.full, args.yes)
+    sys.exit(1 if failed else 0)
+
+if args.cmd == 'revoke-user':
+    failed = ak.revoke_user_sessions(cfg, args.user, args.full, args.yes)
+    sys.exit(1 if failed else 0)
+
+limit = args.limit if args.limit is not None else cfg.event_limit
+
+if args.cmd == 'sessions':
+    flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,
+                     email=args.email, exclude_email=args.exclude_email,
+                     ip=args.ip, exclude_ip=args.noip)
+    ak.list_sessions(cfg, flt, limit, args.full, hide=not args.no_hide)
+    sys.exit(0)
+
+# events
+flt = ak.Filters(action=args.action, exclude_action=args.exclude_action,
+                 username=args.username, exclude_username=args.exclude_username,
+                 email=args.email, exclude_email=args.exclude_email,
+                 brand=args.brand, exclude_brand=args.exclude_brand,
+                 ip=args.ip, exclude_ip=args.noip, id=args.id,
+                 excluding=None if args.no_exclude_config else cfg.excluding)
+ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=not args.no_hide)

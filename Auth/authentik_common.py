@@ -209,14 +209,22 @@ def fetch_sessions(cfg):
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
     return sessions
 
-def list_sessions(cfg, flt, limit, full=False):
-    """Sessions authentifiées, la plus récemment utilisée d'abord (filtres flt, limite 0 = aucune).
+def hidden_users(cfg):
+    """Utilisateurs masqués par la clé hideuser : partie avant `%` de chaque entrée, en minuscules."""
+    return {h.split('%', 1)[0].strip() for h in cfg.hideuser}
+
+def list_sessions(cfg, flt, limit, full=False, hide=False):
+    """Sessions authentifiées, la plus récemment utilisée d'abord (filtres flt, limite 0 = aucune ;
+    hide : masque les utilisateurs de la clé hideuser, partie avant `%`, sans casse).
     Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
     last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
     sessions = fetch_sessions(cfg)
     shown = 0
+    hidden = hidden_users(cfg) if hide else ()
     for sess in sessions:
         username, email, ip = session_names(cfg, sess)
+        if username.lower() in hidden:
+            continue
         if flt.usernames and not username.lower() in flt.usernames:
             continue
         if flt.nousernames and username.lower() in flt.nousernames:

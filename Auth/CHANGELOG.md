@@ -1,5 +1,13 @@
 # Changelog — Auth
 
+## authentik-ctl 1.0.0 — nouvelle commande : sessions, révocation, événements — 2026-12-15
+
+- Nouvelle commande `authentik-ctl` (même `~/.authentikrc`, même module commun `authentik_common.py` que `last-authentik`) avec des sous-commandes : `sessions` (ancien `last-authentik -S`), `revoke UUID…` (ancien `-R`), `revoke-user USER…` (ancien `--revoke-user`), `events` (affichage d'événements de `last-authentik`, tous types d'action par défaut). Sorties, codes de sortie et nombre de requêtes identiques aux anciennes options.
+- Options globales `-s/--section`, `-V/--version` (sans config) et `--no-hide`, acceptées avant et après la sous-commande. Sans sous-commande : aide et code 2.
+- `hideuser` appliqué par défaut à `sessions` (une entrée `utilisateur%brand` masque toutes les sessions de `utilisateur`, sans casse, `#pk` possible) et à `events` ; `--no-hide` le désactive. Jamais appliqué à `revoke` ni `revoke-user` (cible explicite). Les sessions masquées ne comptent pas dans la limite.
+- `sessions` accepte `-n` comme alias de `-l`. `revoke`/`revoke-user` : `-y` obligatoire hors terminal (code 2).
+- `authentik_common.py` : `list_sessions` gagne le paramètre `hide` (`last-authentik` inchangé : 2.5.1).
+
 ## last-authentik 2.5.1 — module commun authentik_common.py — 2026-12-15
 
 - Code partagé déplacé dans `authentik_common.py` (lecture de `~/.authentikrc`, appels API, sessions, révocation, moteur d'événements et filtres), en préparation de la commande `authentik-ctl`. Aucun changement de comportement : options, messages, codes de sortie, sorties et nombre de requêtes identiques à 2.5.0 (une cinquantaine de cas comparés, dont confirmations interactives et appels Sentry).

@@ -79,6 +79,9 @@ Script shell pour activer ou désactiver une règle de pare-feu en ligne de comm
 ### last-authentik
 Script Python listant les événements de l'API Authentik à la manière de `last` : filtres par action, utilisateur, email, brand, IP, id, dates ; exclusions configurables.
 
+### authentik-ctl
+Gestion des connexions Authentik en sous-commandes : `sessions` (sessions actives), `revoke` / `revoke-user` (révocation), `events` (tous les événements, filtres).
+
 ## Borg
 ### borgHelper
 Script Python 3 d'aide à la gestion des sauvegardes BorgBackup.
