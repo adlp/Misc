@@ -1,5 +1,10 @@
 # Changelog — Auth
 
+## last-authentik 2.1.9 — configuration incomplète détectée — 2026-12-15
+
+- **Section `-s` absente, `url` ou `token` absent ou vide** : message clair sur stderr et code **4** (comme un fichier absent) au lieu d'une `MissingSchema` sur l'URL `None/api/…` ou d'un appel avec `Bearer None`.
+- **`url` terminée par `/`** : la barre finale est retirée (évite `//api/v3/…`).
+
 ## last-authentik 2.1.8 — réponse HTTP en erreur : code 5 — 2026-12-15
 
 - **Réponse HTTP ≠ 200** (jeton refusé, erreur serveur…) : message `Mauvaise réponse : HTTP <code> <raison> : <300 premiers caractères>` sur stderr et code **5** ; sortait avant en code 0, sur stdout, avec seulement `<Response [403]>`.
