@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## last-authentik 3.8.0 — appariement : limite des k logins supprimée, identité par pk, casse respectée — 2026-12-15
+
+- « still logged in » : un login qui ne trouve aucune session (révoquée, supprimée sans logout) n'occupe plus la place d'un login plus ancien dont la session est active ; seul le nombre de sessions borne les « still ».
+- Identité d'un utilisateur pour « still logged in » : son pk quand l'événement en porte un, sinon le pk que les événements déjà lus donnent à ce nom exact, sinon le nom exact. Un compte renommé (même pk) n'attribue plus la même session deux fois ; un événement sans pk ne lit plus `query_users` quand son pk est connu.
+- Clé d'appariement login/logout et identité : nom exact, casse comprise : `Zed` et `zed` (deux comptes) ne sont plus confondus (un logout de l'un ne ferme plus le login de l'autre, sessions non partagées). L'affichage reste en minuscules.
+
 ## Docs — fichier de configuration d'exemple — 2026-12-15
 
 - `authentikrc.example` : `~/.authentikrc` commenté (toutes les clés, section `-s` supplémentaire), avec où créer le jeton API dans Authentik (compte de service ou jeton d'un compte existant, copie de la clé, expiration), les droits nécessaires par commande et une vérification par `curl`. Référencé dans le README.

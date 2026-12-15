@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.7.1"
+__version__ = "3.8.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -308,8 +308,12 @@ if args.failed:
 
 # 🔑 Mode last : connexions réussies (login), appariées avec les déconnexions (logout)
 #
-# Flux reçu en ordre -created (du plus récent au plus ancien). Clé = (utilisateur en
-# minuscules, client_ip, brand) : le brand joue le rôle du tty de last. Un logout est empilé dans pending[clé] ; un login prend le
+# Flux reçu en ordre -created (du plus récent au plus ancien). Clé = (nom d'utilisateur EXACT,
+# casse comprise, client_ip, brand) : le brand joue le rôle du tty de last ; Zed et zed ne sont
+# pas confondus. Pour « still logged in », l'identité de l'utilisateur est le pk quand l'événement
+# en a un ; sans pk, le pk retrouvé par le nom exact parmi les événements déjà lus (un seul pk
+# pour ce nom), sinon le nom exact : un compte renommé (même pk) n'est qu'une identité.
+# L'affichage reste en minuscules. Un logout est empilé dans pending[clé] ; un login prend le
 # DERNIER logout empilé de sa clé (le plus ancien des logouts plus récents) : c'est sa fin.
 # Un logout ne sert qu'une fois. L'appariement porte sur TOUS les login/logout lus, avant
 # les filtres d'affichage (-u, -b, --until, --date-max, hideuser…) : une sortie filtrée
@@ -318,10 +322,10 @@ if args.failed:
 #
 # Login sans logout : still logged in si l'utilisateur a des sessions authentifiées
 # actives (non expirées), sinon gone - no logout. Les logins non appariés d'un même
-# utilisateur sont pris dans l'ordre du flux (le plus récent d'abord) : seuls les k
-# premiers (k = nombre de ses sessions actives) sont candidats ; un candidat est
+# utilisateur sont pris dans l'ordre du flux (le plus récent d'abord) ; un login est
 # still logged in s'il reste une session dont last_used ≥ heure du login (attribution
-# gloutonne, une session par login). La décision d'un login ne dépend donc que des
+# gloutonne, une session par login, donc au plus k « still » pour k sessions actives ;
+# un login qui ne trouve pas de session n'en occupe aucune). La décision d'un login ne dépend donc que des
 # logins plus récents : ceux lus mais non affichés (filtres, --until, limite non encore
 # atteinte) comptent, la limite -n/-l ne coupe que des logins plus anciens et ne change
 # aucune décision affichée. Seule une borne qui empêche de LIRE des logins plus récents
@@ -353,24 +357,22 @@ class Active:
                 continue
             self.sessions.append(sess)
 
-    def last_used(self, event):
-        """last_used (datetime, None = inconnu) des sessions actives de l'utilisateur de l'événement."""
+    def last_used(self, ident):
+        """last_used (datetime, None = inconnu) des sessions actives de l'identité (('pk', pk) ou
+        ('name', nom exact))."""
         self.load()
         if self.sessions is None:
             return []
-        user = event.get('user')
-        if not isinstance(user, dict):
-            return []
-        pk = user.get('pk')
-        if pk is not None:
-            mine = [s for s in self.sessions if s.get('user') == pk]
+        kind, value = ident
+        if kind == 'pk':
+            mine = [s for s in self.sessions if s.get('user') == value]
         else:
-            # événement sans pk : nom lu sur query_users (une requête par utilisateur des sessions)
+            # événement sans pk : nom lu sur query_users (une requête par utilisateur des sessions), casse comprise
             if self.by_name is None:
                 self.by_name = {}
                 for s in self.sessions:
-                    self.by_name.setdefault(ak.session_names(cfg, s)[0].lower(), []).append(s)
-            mine = self.by_name.get((ak.as_text(user.get('username')) or '').lower(), [])
+                    self.by_name.setdefault(ak.session_names(cfg, s)[0], []).append(s)
+            mine = self.by_name.get(value, [])
         return [ak.parse_created(s.get('last_used')) for s in mine]
 
 active = Active()
@@ -382,16 +384,32 @@ class Unpaired:
         self.still = []
         self.used = 0
 
-    def decide(self, idx, event):
+    def decide(self, idx, ident):
         if len(self.still) <= idx:
-            lus = active.last_used(event)
+            lus = active.last_used(ident)
             for j in range(len(self.still), len(self.times)):
                 t = self.times[j]
-                ok = j < len(lus) and sum(1 for lu in lus if lu is None or lu >= t) > self.used
+                ok = sum(1 for lu in lus if lu is None or lu >= t) > self.used
                 if ok:
                     self.used += 1
                 self.still.append(ok)
         return self.still[idx]
+
+pks_of_name = {}   # nom exact → pks vus sur les événements déjà lus
+
+def identity(event):
+    """Identité de l'utilisateur d'un événement : ('pk', pk) s'il en a un ; sinon le pk que les
+    événements déjà lus donnent à ce nom exact (un seul pk possible), sinon ('name', nom exact)."""
+    user = event.get('user')
+    name = ak.as_text(user.get('username')) if isinstance(user, dict) else None
+    pk = user.get('pk') if isinstance(user, dict) else None
+    if pk is not None:
+        pks_of_name.setdefault(name, set()).add(pk)
+        return ('pk', pk)
+    pks = pks_of_name.get(name) if name else None
+    if pks and len(pks) == 1:
+        return ('pk', next(iter(pks)))
+    return ('name', 'None' if name is None else name)
 
 params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
 if cfg.page_size > 0:
@@ -423,21 +441,18 @@ while not done:
         if args.date_min and day < args.date_min:
             done = True
             break
-        username, brand, client_ip, _ = ak.event_fields(event)
-        key = (username, client_ip, brand)
+        username, brand, client_ip, _ = ak.event_fields(event)   # username en minuscules : affichage et filtres seulement
+        ident = identity(event)
+        exact = ak.as_text(ak.newGet(event, 'user,username'))
+        exact = 'None' if exact is None else exact   # nom exact : clé d'appariement (username est en minuscules)
+        key = (exact, client_ip, brand)
         if action == 'logout':
             pending.setdefault(key, []).append(created)
             continue
         end = pending[key].pop() if pending.get(key) else None
         idx = None
         if end is None and isinstance(event.get('user'), dict):
-            user = event['user']
-            # un utilisateur = une identité, avec ou sans pk dans ses événements (un seul compteur
-            # de sessions attribuées) : son nom ; sans nom, son pk
-            if ak.as_text(user.get('username')):
-                ident = ('name', username)
-            else:
-                ident = ('pk', user.get('pk'))
+            # un utilisateur = une identité (un seul compteur de sessions attribuées)
             unp = unpaired.setdefault(ident, Unpaired())
             unp.times.append(created)
             idx = len(unp.times) - 1
@@ -456,7 +471,7 @@ while not done:
             break
         if end is not None:
             status = 'normal'
-        elif idx is not None and unp.decide(idx, event):
+        elif idx is not None and unp.decide(idx, ident):
             status = 'still'
         else:
             status = 'gone'
