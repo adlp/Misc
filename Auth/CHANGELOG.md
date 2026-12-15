@@ -1,5 +1,10 @@
 # Changelog — Auth
 
+## last-authentik 2.1.7 — délai HTTP et erreur réseau — 2026-12-15
+
+- **Requête HTTP** : délai maximum (clé `timeout`, défaut 30 s) ; le script ne peut plus rester bloqué indéfiniment.
+- **Erreur réseau** (connexion refusée, délai dépassé…) : message `Erreur réseau : …` sur stderr et code **3** au lieu d'une trace Python ; toujours envoyée à Sentry si `dsn` est défini.
+
 ## last-authentik 2.1.6 — séquence d'échappement invalide — 2026-12-15
 
 - **Colonne application\\outpost\\action** : `'\{'` → `'\\{'` ; plus de `SyntaxWarning: invalid escape sequence` au lancement sous Python ≥ 3.12. Affichage inchangé.

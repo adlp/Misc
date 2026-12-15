@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.6"
+__version__ = "2.1.7"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -79,6 +79,7 @@ token           = config.get(args.section, 'token',fallback=None)
 excluding       = config.get(args.section,'nouseractip',fallback=None)
 query_event     = config.get(args.section,'query_event', fallback="/api/v3/events/events/")
 query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
+timeout         = config.getfloat(args.section,'timeout',fallback=30)
 hideusertmp     = config.get(args.section,'hideuser',fallback='')
 hideuser        = hideusertmp.split(',')
 
@@ -126,7 +127,13 @@ headers = {
     }
 
 while cpt:
-    response = requests.get(f"{url}{query_event}?page={page}", headers=headers)
+    try:
+        response = requests.get(f"{url}{query_event}?page={page}", headers=headers, timeout=timeout)
+    except requests.RequestException as e:
+        if dsn:
+            sentry_sdk.capture_exception(e)
+        print(f"Erreur réseau : {e}", file=sys.stderr)
+        sys.exit(3)
     
     if response.status_code == 200:
         data= response.json()

@@ -15,6 +15,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 | `event_limit` | nombre maximum de lignes affichées (défaut 20, `0` = sans limite) |
 | `nouseractip` | exclusions `utilisateur:action:ip`, séparées par des virgules (`-C` pour les ignorer) |
 | `hideuser` | lignes masquées `utilisateur%brand`, séparées par des virgules |
+| `timeout` | délai maximum d'une requête HTTP, en secondes (défaut 30) |
 | `query_event` | chemin de l'API events (défaut `/api/v3/events/events/`) |
 | `dsn` | DSN Sentry (section `[authentik]`), optionnel — nécessite `sentry_sdk` |
 
@@ -27,3 +28,12 @@ last-authentik [-V] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E E
 ```
 
 Les options de filtre sont répétables. `-f` affiche l'événement complet en JSON. `-V` affiche la version.
+
+### Codes de sortie
+
+| Code | Sens |
+|---|---|
+| 0 | succès |
+| 2 | option invalide (argparse) |
+| 3 | erreur réseau (connexion, délai dépassé) |
+| 4 | fichier `~/.authentikrc` absent |
