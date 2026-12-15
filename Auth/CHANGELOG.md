@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## last-authentik 2.2.0 — préfiltrage côté serveur — 2026-12-15
+
+- **Pagination** : `page_size` (nouvelle clé, défaut 100, plafonné par le serveur) au lieu de la taille par défaut d'Authentik ; tri `ordering=-created` demandé explicitement.
+- **Un seul `-a`** : envoyé en paramètre `action` (sous-chaîne sans casse côté Authentik, ⊇ filtre local).
+- **Une seule `--ip` valide** : envoyée en paramètre `client_ip` ; une valeur qui n'est pas une IP (`None`…) n'est pas envoyée (le serveur répondrait par une erreur SQL).
+- **`--date-min`** : la pagination s'arrête au premier événement plus ancien.
+- Le filtrage local reste entier : sortie identique à 2.1.14 sur 22 combinaisons d'options (450 événements simulés) ; requêtes divisées par 4 à 23 selon les filtres.
+- Non transmis : `-u` (sensible à la casse côté serveur), `-b` (nom complet côté serveur), `-i` (`search` = langage de requête selon la version).
+
 ## last-authentik 2.1.14 — avertissement RequestsDependencyWarning masqué — 2026-12-15
 
 - **`RequestsDependencyWarning`** (`urllib3 (…) or chardet (…) doesn't match a supported version!`) : masqué, lui seul, par un filtre sur son message posé avant `import requests`. Il apparaît quand le `requests` du système (apt) cohabite avec un `urllib3` plus récent installé par pip. Le mélange reste : mettre `requests` à jour au même endroit que `urllib3` reste la vraie correction.

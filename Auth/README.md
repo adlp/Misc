@@ -16,6 +16,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 | `nouseractip` | exclusions `utilisateur:action:ip`, séparées par des virgules (`-C` pour les ignorer) |
 | `hideuser` | lignes masquées `utilisateur%brand`, séparées par des virgules |
 | `timeout` | délai maximum d'une requête HTTP, en secondes (défaut 30) |
+| `page_size` | événements demandés par page (défaut 100, plafonné par le serveur ; `0` = taille par défaut du serveur) |
 | `query_event` | chemin de l'API events (défaut `/api/v3/events/events/`) |
 | `dsn` | DSN Sentry, optionnel — nécessite `sentry_sdk` ; celui de la section `-s`, sinon celui de `[authentik]` |
 
@@ -28,6 +29,17 @@ last-authentik [-V] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E E
 ```
 
 Les options de filtre sont répétables. Comparaisons insensibles à la casse (options et clés `nouseractip`/`hideuser`, espaces autour des virgules ignorés) ; `None` désigne un champ absent (utilisateur, IP, brand). `-f` affiche l'événement complet en JSON. `--date-min`/`--date-max` : bornes incluses, comparées à la date UTC de l'événement. `-l N` limite le nombre de lignes (`-l 0` = sans limite, remplace `event_limit`). `-V` affiche la version.
+
+### Préfiltrage côté serveur
+
+Pour réduire le nombre d'appels, le script demande au serveur un premier tri, dont le résultat contient toujours celui du filtrage local (qui reste appliqué) :
+
+- pages de `page_size` événements ;
+- un seul `-a` : paramètre `action` (sous-chaîne, sans casse) ;
+- une seule `--ip`, adresse valide : paramètre `client_ip` ;
+- `--date-min` : arrêt de la pagination au premier événement plus ancien (tri `-created` du serveur).
+
+Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`, les exclusions, plusieurs `-a` ou `--ip`.
 
 ### Codes de sortie
 
