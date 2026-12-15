@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.11"
+__version__ = "2.1.12"
 
 def parse_date(date_str):
     return datetime.strptime(date_str, "%Y-%m-%d")
@@ -87,7 +87,7 @@ query_event     = config.get(args.section,'query_event', fallback="/api/v3/event
 query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
 timeout         = config.getfloat(args.section,'timeout',fallback=30)
 hideusertmp     = config.get(args.section,'hideuser',fallback='')
-hideuser        = hideusertmp.split(',')
+hideuser        = [h.strip().lower() for h in hideusertmp.split(',') if h.strip()]
 
 for key, val in (('url', url), ('token', token)):
     if not val:
@@ -116,6 +116,8 @@ if args.username:
     usernames   = [u.lower() for u in args.username]
 if args.exclude_username:
     nousernames = [u.lower() for u in args.exclude_username]
+ips   = [i.lower() for i in args.ip] if args.ip else None
+noips = [i.lower() for i in args.noip] if args.noip else None
 if args.email:
     emails      = [e.lower() for e in args.email]
 if args.exclude_email:
@@ -130,7 +132,7 @@ if args.limit is not None:
 if args.no_exclude_config:
     excluding=None
 elif excluding:
-    excludes=excluding.split(',')
+    excludes=[x.strip().lower() for x in excluding.split(',') if x.strip()]
 
 # 📡 Requête API
 headers = {
@@ -176,7 +178,7 @@ while cpt:
                 brand=brand.split(' ',1)[1]
 
             action=user.get('action') or ''
-            if excluding and f'{username}:{action}:{client_ip}' in excludes:
+            if excluding and f'{username}:{action}:{client_ip}'.lower() in excludes:
                 continue
     
             if actions and not action.lower() in actions:
@@ -187,19 +189,19 @@ while cpt:
                 continue
             if nobrands and brand.lower() in nobrands:
                 continue
-            if args.ip and not client_ip in args.ip:
+            if ips and not client_ip.lower() in ips:
                 continue
-            if args.noip and client_ip in args.noip:
+            if noips and client_ip.lower() in noips:
                 continue
             if args.id and not user.get('pk','') in args.id:
                 continue
             #if args.username and args.username.lower() not in user['username'].lower():
             #if args.username and args.username.lower() not in user.get('user', {}).get('username', 'inconnu').lower():
-            if usernames and not username in usernames:
+            if usernames and not username.lower() in usernames:
                 continue
             #if args.exclude_username and args.exclude_username.lower() in user['username'].lower():
             #if args.exclude_username and args.exclude_username.lower() in user.get('user', {}).get('username', 'inconnu').lower():
-            if nousernames and username in nousernames:
+            if nousernames and username.lower() in nousernames:
                 continue
 
             email=(newGet(user,'user,email') or '').lower()
@@ -222,7 +224,7 @@ while cpt:
             if limit and cpt > limit:
                 cpt=0
                 break
-            elif f'{username}%{brand}' in hideuser:
+            elif f'{username}%{brand}'.lower() in hideuser:
                 1
             else:
                 # 🖨️ Affichage des logs

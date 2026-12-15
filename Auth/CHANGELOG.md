@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## last-authentik 2.1.12 — listes de configuration et casse — 2026-12-15
+
+- **`nouseractip`, `hideuser`** : espaces autour des virgules ignorés (`a, b` masquait `a` mais pas `b`), entrées vides ignorées, comparaison insensible à la casse (une majuscule dans le nom d'utilisateur ne masquait jamais rien).
+- **`-u`/`-U None`** : trouvent enfin les événements sans utilisateur (la valeur `None` n'était pas comparée en minuscules).
+- **`--ip`/`--exclude-ip`** : insensibles à la casse (IPv6, `None`).
+
 ## last-authentik 2.1.11 — -l 0 = sans limite — 2026-12-15
 
 - **`-l 0`** : affiche tout ; était ignoré (0 pris pour « absent ») et `event_limit` de la configuration s'appliquait.
