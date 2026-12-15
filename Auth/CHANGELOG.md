@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.14 — avertissement RequestsDependencyWarning masqué — 2026-12-15
+
+- **`RequestsDependencyWarning`** (`urllib3 (…) or chardet (…) doesn't match a supported version!`) : masqué, lui seul, par un filtre sur son message posé avant `import requests`. Il apparaît quand le `requests` du système (apt) cohabite avec un `urllib3` plus récent installé par pip. Le mélange reste : mettre `requests` à jour au même endroit que `urllib3` reste la vraie correction.
+
 ## last-authentik 2.1.13 — dates invalides refusées — 2026-12-15
 
 - **`--date-min`/`--date-max`** : une date mal formée ou impossible est refusée par argparse (message clair, code **2**, avant tout appel API) au lieu d'une `ValueError` au premier événement lu. Aide : bornes incluses, date UTC.

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 
 import configparser
+import warnings
+# requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
+# RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
+warnings.filterwarnings("ignore", message=r"urllib3 \(.*\) or chardet \(.*\) doesn't match a supported version")
 import requests
 import argparse
 import json
@@ -8,7 +12,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.13"
+__version__ = "2.1.14"
 
 def parse_date(date_str):
     try:
