@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.7.0"
+__version__ = "3.7.1"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -57,13 +57,14 @@ def parse_when(value):
             return midnight.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0)).astimezone()
         except ValueError:
             raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (heure hh:mm[:ss] hors limites)")
-    # relatif, durées enchaînées comme last : -1h 30min, -1h30min, +2d 3h (espaces facultatifs ;
-    # même signe pour toute la somme) ; nombre sans unité = secondes, comme last (-300, -1h 30)
-    m = re.fullmatch(r'([-+])\s*((?:\d+\s*[a-z]*\s*)+)', v)
-    parts = re.findall(r'(\d+)\s*([a-z]*)', m.group(2)) if m else []
-    if parts and all(unit in UNITS or unit == '' for _, unit in parts):
+    # relatif, durées enchaînées comme last : -1h 30min, -1h30min, +2d 3h (chaque nombre suivi
+    # de son unité, espaces facultatifs ; même signe pour toute la somme). Nombre sans unité
+    # refusé, comme last (util-linux 2.37 : `last -s -300` = invalid time value)
+    m = re.fullmatch(r'([-+])\s*((?:\d+\s*[a-z]+\s*)+)', v)
+    parts = re.findall(r'(\d+)\s*([a-z]+)', m.group(2)) if m else []
+    if parts and all(unit in UNITS for _, unit in parts):
         try:
-            delta = timedelta(microseconds=sum(int(n) * UNITS.get(unit, SEC) for n, unit in parts))
+            delta = timedelta(microseconds=sum(int(n) * UNITS[unit] for n, unit in parts))
             return now - delta if m.group(1) == '-' else now + delta
         except (OverflowError, ValueError):   # durée ou date résultante hors des bornes de datetime
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
@@ -75,7 +76,7 @@ def parse_when(value):
             pass
         except (OverflowError, OSError):   # an 1 ou 9999 : hors des bornes une fois converti en heure locale
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
-    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, -N[<us|ms|s|m|h|d|w|months|y…>][ N[<unité>]…] (sans unité : secondes) ou +N…)")
+    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, ±N<us|ms|s|m|h|d|w|months|y…>[ N<unité>…] ou +N…)")
 
 def fix_relative_argv(argv):
     """`--since -2days` : argparse prendrait -2days pour une option ; recollé en `--since=-2days`.
@@ -170,7 +171,7 @@ parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',acti
 parser.add_argument('-l','-n',"--limit", type=ak.parse_limit, help="Nombre maximum de lignes à afficher (entier ≥ 0, 0 = sans limite)")
 parser.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
-parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss] = aujourd'hui, today, yesterday, tomorrow, now, -N[<us|ms|s|m|h|d|w|months|y…>][ N[<unité>]…] (sans unité : secondes))")
+parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss] = aujourd'hui, today, yesterday, tomorrow, now, ±N<us|ms|s|m|h|d|w|months|y…>[ N<unité>…])")
 parser.add_argument("-t","--until", type=parse_when, metavar='T', help="Jusqu'à l'instant T, inclus (mêmes formes que --since)")
 parser.add_argument('-F','--fulltimes', help="Dates et heures complètes (= --time-format full)",action='store_const',const='full',dest='time_format')
 parser.add_argument('--time-format', choices=('notime','short','full','iso'), dest='time_format', help="Format des heures (défaut short)")

@@ -1,5 +1,10 @@
 # Changelog — Auth
 
+## last-authentik 3.7.1 — nombre sans unité refusé, comme last — 2026-12-15
+
+- Annule la 3.7.0 : un nombre sans unité (`--since -300`, `-t -5`, `--since '-1h 30'`) est de nouveau refusé (code 2). La 3.7.0 affirmait à tort que `last` le lit en secondes ; vérifié sur util-linux 2.37.2 : `last -s -300` répond `invalid time value`.
+- Aide de `--since` : la forme `+N` est mentionnée (`±N<unité>`).
+
 ## last-authentik 3.7.0 — nombre sans unité comme last — 2026-12-15
 
 - `--since`/`--until` relatifs : un nombre sans unité compte en secondes, comme `last` : `--since -300` (5 minutes), `-t -5`, `--since '-1h 30'` (1 h 0 min 30 s). Ils étaient refusés (code 2). Un nombre sans signe (`300`) reste refusé, comme dans `last`.
