@@ -22,7 +22,7 @@ Dépendances : Python 3.10+, `requests` ; `sentry_sdk` seulement si un `dsn` est
 
 ### Configuration
 
-Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par défaut (`-s` pour une autre) :
+Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par défaut (`-s` pour une autre). Exemple commenté, avec où créer le jeton API et les droits nécessaires : [`authentikrc.example`](authentikrc.example) (`cp authentikrc.example ~/.authentikrc && chmod 600 ~/.authentikrc`).
 
 | Clé | Rôle |
 |---|---|

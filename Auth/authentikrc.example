@@ -1,0 +1,76 @@
+# Exemple de ~/.authentikrc — configuration de last-authentik et authentik-ctl
+#
+# Installation :
+#   cp authentikrc.example ~/.authentikrc && chmod 600 ~/.authentikrc
+#   (le fichier contient un jeton API : lisible par vous seul)
+#
+# Format INI, sans interpolation (un « % » dans une valeur est pris tel quel).
+# Commentaires : sur leur propre ligne seulement (# ou ;). Un « # » en fin de ligne
+# ferait partie de la valeur.
+# Section [authentik] : celle par défaut ; -s SECTION pour une autre (voir plus bas).
+#
+# ─── Jeton API (clé token) ─────────────────────────────────────────────────────
+# Où le créer, dans l'interface d'Authentik :
+#
+#   1. Compte de service dédié (conseillé) :
+#      Interface d'administration → Directory → Users → « Create Service account ».
+#      Le jeton est créé en même temps et affiché UNE SEULE FOIS : le copier aussitôt.
+#      « Create group » : crée un groupe du même nom (pour y attacher les droits) ;
+#      « Expiring » : décocher pour un jeton sans date d'expiration.
+#
+#   2. Jeton d'un compte existant :
+#      Interface d'administration → Directory → Tokens and App passwords → Create,
+#      Intent = « API Token », User = le compte ; décocher « Expiring » ou fixer
+#      « Expires on » (sinon le jeton expire à la date par défaut).
+#      Puis, dans la liste, icône « Copy token » sur sa ligne pour copier la clé.
+#      (Depuis l'interface utilisateur : Settings → Tokens and App passwords, pour
+#      son propre compte.)
+#
+# Droits du compte du jeton : le jeton a les droits de son compte.
+#   - le plus simple : compte superutilisateur (groupe avec « Superuser » coché) ;
+#   - sinon, permissions (rôle RBAC) selon l'usage :
+#       last-authentik, events      : authentik_events.view_event
+#       sessions, last (sessions)   : authentik_core.view_authenticatedsession
+#       noms/emails des sessions    : authentik_core.view_user
+#       revoke, revoke-user         : + authentik_core.delete_authenticatedsession
+#       disable-user, enable-user   : + authentik_core.change_user
+#   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
+#
+# Vérification : curl -H "Authorization: Bearer <jeton>" https://auth.example.com/api/v3/core/users/me/
+# (HTTP 200 avec le compte du jeton = jeton valide).
+
+[authentik]
+# URL de base d'Authentik, sans /api (obligatoire)
+url = https://auth.example.com
+# Jeton API, voir plus haut (obligatoire)
+token = REMPLACER_PAR_LE_JETON
+
+# Nombre maximum de lignes affichées (défaut 20, 0 = sans limite)
+#event_limit = 20
+
+# Exclusions utilisateur:action:ip, séparées par des virgules, sans casse
+# (last-authentik et authentik-ctl events ; -C pour les ignorer)
+#nouseractip = monitoring:login:192.0.2.10, akadmin:login:192.0.2.1
+
+# Lignes masquées utilisateur%brand, séparées par des virgules, sans casse
+# (brand tel qu'affiché : Default, ou ce qui suit le premier espace du nom de brand ;
+# None pour un champ absent ; --no-hide pour les afficher)
+#hideuser = monitoring%Default, akadmin%auth.example.com
+
+# Délai maximum d'une requête HTTP, en secondes (défaut 30)
+#timeout = 30
+# Événements demandés par page (défaut 100, 0 = taille par défaut du serveur)
+#page_size = 100
+
+# Chemins de l'API (valeurs par défaut ; à changer seulement si Authentik est derrière un préfixe)
+#query_event = /api/v3/events/events/
+#query_authsess = /api/v3/core/authenticated_sessions/
+#query_users = /api/v3/core/users/
+
+# Sentry, optionnel (nécessite le module Python sentry_sdk) ; aussi pour les autres sections
+#dsn = https://cle@sentry.example.com/1
+
+# Autre instance (ou autre jeton) : last-authentik -s preprod, authentik-ctl -s preprod sessions
+#[preprod]
+#url = https://auth-preprod.example.com
+#token = REMPLACER_PAR_LE_JETON_PREPROD

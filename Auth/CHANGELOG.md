@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## Docs — fichier de configuration d'exemple — 2026-12-15
+
+- `authentikrc.example` : `~/.authentikrc` commenté (toutes les clés, section `-s` supplémentaire), avec où créer le jeton API dans Authentik (compte de service ou jeton d'un compte existant, copie de la clé, expiration), les droits nécessaires par commande et une vérification par `curl`. Référencé dans le README.
+
 ## authentik-ctl 1.2.1 — révocations jamais coupées par la sortie ou le réseau — 2026-12-15
 
 - `revoke`, `revoke-user`, `disable-user`, `enable-user` : une sortie standard fermée (`| head`) n'interrompt plus le travail. SIGPIPE reste ignoré, la sortie devient muette (sans erreur à la fermeture), stderr reste utilisé, le code de sortie est celui du travail. `sessions` et `events` gardent la fin silencieuse (141).
