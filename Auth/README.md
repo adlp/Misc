@@ -37,3 +37,4 @@ Les options de filtre sont répétables. `-f` affiche l'événement complet en J
 | 2 | option invalide (argparse) |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | fichier `~/.authentikrc` absent |
+| 5 | réponse HTTP en erreur (≠ 200) ou non JSON |

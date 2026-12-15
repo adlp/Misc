@@ -1,5 +1,10 @@
 # Changelog — Auth
 
+## last-authentik 2.1.8 — réponse HTTP en erreur : code 5 — 2026-12-15
+
+- **Réponse HTTP ≠ 200** (jeton refusé, erreur serveur…) : message `Mauvaise réponse : HTTP <code> <raison> : <300 premiers caractères>` sur stderr et code **5** ; sortait avant en code 0, sur stdout, avec seulement `<Response [403]>`.
+- **Réponse 200 non JSON** (mauvaise `url`, page de proxy…) : message sur stderr et code 5 au lieu d'une trace Python.
+
 ## last-authentik 2.1.7 — délai HTTP et erreur réseau — 2026-12-15
 
 - **Requête HTTP** : délai maximum (clé `timeout`, défaut 30 s) ; le script ne peut plus rester bloqué indéfiniment.

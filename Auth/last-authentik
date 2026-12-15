@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.7"
+__version__ = "2.1.8"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -136,7 +136,11 @@ while cpt:
         sys.exit(3)
     
     if response.status_code == 200:
-        data= response.json()
+        try:
+            data= response.json()
+        except ValueError:
+            print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
+            sys.exit(5)
         #users = response.json().get('results', [])
         users = data.get('results', [])
         
@@ -233,9 +237,8 @@ while cpt:
         else:
             break
     else:
-        print("Mauvaise reponse")
-        print(response)
-        break
+        print(f"Mauvaise réponse : HTTP {response.status_code} {response.reason} : {response.text[:300]}", file=sys.stderr)
+        sys.exit(5)
 
     # 📊 Limite d'affichage
     #if args.limit:
