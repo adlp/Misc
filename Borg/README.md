@@ -112,6 +112,8 @@ MAX_AGE_BKP      = 25
 #   storage   : stockage presque plein (borgHelper >= 1.0.209, au franchissement de STORAGE_ALERT / STORAGE_ALERT_DAYS)
 #   long      : Bkp VIVANT en cours depuis plus de 4 x BKP_STATUS_TIMEOUT (borgHelper >= 1.0.228 + borgHelperWWW >= 1.39.0, niveau warning, une fois par Bkp ;
 #               ni un échec ni un retard — sans abonné push, c'est le seul signal d'un Bkp bloqué mais vivant)
+#   prune_error : Prune en échec (code ≠ 0 ; le code 1 de borg reste un succès), refusé (KEEP_*/GLOB_ARCH absents, dépôt absent) ou interrompu (borgHelper >= 1.0.232) ; échec et refus :
+#               envoyés par borgHelper (CLI et cron sans WWW), interrompu : par le watcher de borgHelperWWW >= 1.41.0 seulement (sans WWW : aucune alerte)
 # liste séparée par des virgules, ou all ; utilisable dans [DEFAULT] pour tous les serveurs
 SENTRY_ALERTS    = bkp_error,overdue
 # Délai au-delà duquel un Bkp démarré mais jamais fini est tenu pour interrompu (borgHelper >= 1.0.155,
@@ -1214,7 +1216,10 @@ dit une fois dans son propre journal, à sa première alerte. Depuis 1.0.132, Se
   seuil, une fois par franchissement et par stockage (étiquette `nick` = identité du stockage, empreinte de son nom — jamais
   son nom, qui peut être un chemin ; le nom est dans le message) ; `long` (1.0.228 + borgHelperWWW 1.39.0, story 122) — Bkp vivant en cours depuis plus de
   4 x `BKP_STATUS_TIMEOUT`, par le watcher de borgHelperWWW, une fois par Bkp, niveau `warning` (ni un échec ni un retard), indépendamment du push. Événements de
-  niveau `error` (`warning` pour `long`), étiquetés `alert`/`nick`, regroupés par (type, serveur). `all` = les quatre.
+  niveau `error` (`warning` pour `long`), étiquetés `alert`/`nick`, regroupés par (type, serveur). `all` = tous. `prune_error`
+  (1.0.232, story 125b) — Prune en échec ou refusé (envoyé par borgHelper à la fin du `Prune`, CLI, cron ou `POST /prune`) ou interrompu
+  (tué avant sa fin : délai de `POST /prune`, kill ; constaté par le watcher de borgHelperWWW seulement — sans WWW, aucune alerte), une
+  alerte par Prune.
 
 Chemins et passphrase sont masqués dans tout ce qui part (voir TECHNICAL.md, AD-15).
 
@@ -1542,6 +1547,10 @@ borgHelper -c Prune -n ALL
 ```
 
 Requiert au moins une clef `KEEP_*` dans la conf. Chaînable après un Bkp : `-c Bkp,Prune` ou `AFTER_BKP = Prune` (voir [`Bkp`](#bkp)).  
+**Résultat du dernier Prune** (1.0.232) : `Prune` écrit `CACHE_DIR/<conf>-<nick>-prune-last.json` (0600, jetable) : `state` (`running` au départ, y compris pour un refus ; puis
+`ok`, `error`, `refused`, `interrupted`), `code`, `cmd`, `message` (≤ 500 caractères), `gain` (avant − après, ou `null` + `gain_unknown`), `last_ok`, `last_failure`, heures de début et de fin
+(ISO avec décalage), `via` (`cli`, `http`) ; lu par `/access` (`prune_last`, `prune_running`), l'UI et le watcher de borgHelperWWW ; alerte Sentry `prune_error` pour un échec ou un refus.
+Un nick absent du rc n'enregistre rien.  
 Attend qu'un `Index` en cours se mette en pause (1.0.141), enchaîne automatiquement `borg compact`, invalide le cache SQLite, et retire des bases les archives disparues
 (rapprochement, voir `Index`) — leurs lignes de graphique restent affichées pendant `STATS_RETENTION_MONTHS`.
 Met aussi à jour le schéma de `cache.db`/`diff.db` si nécessaire avant toute opération (comme `Bkp`/`Index`)
@@ -3274,7 +3283,7 @@ avec `-y`** — jamais par `borgHelperWWW` ni l'interface :
   lancé sans terminal (cron) **refuse** ce dépôt s'il existe encore (« Do you want to continue? [yN] Aborting », code 2 ;
   mesuré, borg 1.2.6). L'entrée est donc gardée comme une clé : `-y` ne retire que son cache (sans effet mesuré), puis
   elle sort de la notice ; retirée seulement avec `-y --keys` et « oui ».
-- **borgHelper**, dans `CACHE_DIR` : bases, `index-last.json` et verrous morts de nicks retirés du rc — seulement si
+- **borgHelper**, dans `CACHE_DIR` : bases, `index-last.json`, `prune-last.json` et verrous morts de nicks retirés du rc — seulement si
   **aucun** nick actuel ne les produit (dépôts et `DB_NAME` partagés gardés ; verrou tenu par un processus vivant
   jamais proposé, ni aucun fichier de ce nick tant que le verrou vit). `history.db` (historique mesuré, non
   régénérable) : seulement avec `--history`. rc sans nick ou illisible : rien proposé.
@@ -4297,7 +4306,7 @@ GET /api/frontpage[?nick=a,b]      (X-API-Key ; ETag / If-None-Match -> 304 ; Ca
   pendant un lot), d'un PID repris par un autre processus ou d'une horloge reculée est libre aussitôt. Une écriture de facette ne lève jamais le bail d'un autre. La base est un **pur cache** : illisible,
   elle est revalidée toutes les 60 s (jamais figée à faux pour la vie du processus), supprimée à chaud elle est recréée ; ses lignes de nicks retirés du rc sont purgées en fond. Mode dossier : noms `préfixe:nick`, un lot par rc.
 - `/access` garde aussi en mémoire ses parties coûteuses (état de construction, dernier Index, dernier Bkp, bases en clair…) sous l'empreinte du nick et du rc (plus `cache.db`, le fantôme de
-  reconstruction et `index-last.json`) : un nick modifié ou son rc édité ne relit que lui ; l'état du Bkp reste vivant ; une lecture en erreur (base illisible, passphrase absente) n'est jamais gardée ;
+  reconstruction, `index-last.json` et `prune-last.json`) : un nick modifié ou son rc édité ne relit que lui ; l'état du Bkp reste vivant ; une lecture en erreur (base illisible, passphrase absente) n'est jamais gardée ;
   ajouter ou retirer une passphrase dans le rc met le badge 🔓 à jour.
 - `/storage` (vue d'un ensemble de nicks lisibles) est gardée **en mémoire seulement** (jamais dans `pagecache.db` : étiquettes de montage, `df` vivants) **5 min** ; une vue plus vieille est recalculée à
   la requête suivante, comme avant la 104d ; le watcher ne la refait en fond que si l'empreinte de ses nicks change, pour les 50 ensembles au plus demandés dans les 10 dernières minutes ; une vue en erreur n'est jamais gardée.
@@ -4594,6 +4603,17 @@ Depuis 1.28.0, chaque nick lisible par l'appelant porte aussi (lectures locales 
   seulement s'il y a une ligne ouverte ou un marqueur, dans une sonde bornée (1 s ; figée : dernier état lu). borgHelper
   ≥ 1.0.198 : sans marqueur vivant ni orphelin dans le roster, une ligne ouverte non périmée (dépôt local) ajoute un parcours
   de `/proc` (borg create orphelin qui ne tient pas encore le verrou : `orphelin` aussi) — ~10 ms pour 666 processus, mesuré.
+- `prune_last` / `prune_running` (1.41.0, borgHelper ≥ 1.0.232, story 125b) : dernier `Prune` du nick, quel que soit son lanceur (CLI, cron, liste, `-n ALL`,
+  chaîne `-c Bkp,Prune`, `AFTER_BKP`, `POST /prune`) — `{"nick","state","started_at","finished_at","code","via","cmd","message","gain","gain_unknown","last_ok"}` ;
+  `state` ∈ `running` (processus vivant), `ok` (code 0 ou 1 de borg ; `gain` = avant − après en octets, `null` + `gain_unknown` ∈ `before` (mesure d'avant
+  impossible), `after`, `concurrent` (avant < après) sinon), `error` (borg prune ou compact en échec ; `code`, `cmd`, `message` ≤ 500 caractères), `refused`
+  (`KEEP_*`/`GLOB_ARCH` absents : code 3 ; dépôt absent : code 2 ; `message` = la raison), `interrupted` (`running` dont le processus n'existe plus : Prune
+  tué, Ctrl-C) ; `last_ok` (`finished_at`, `gain`) = dernier succès gardé dans un échec ; `prune_running` vrai si `running` (relu à chaque appel, hors mémo) ;
+  `null` sans enregistrement, borgHelper ancien ou fichier illisible. Deux Prune parallèles du même nick : le dernier à écrire gagne. `dryrun=True` (bibliothèque, pas d'option CLI) n'écrit rien. `last_failure` (`state`, `finished_at`, `code`, `message`) : l'échec précédent est reporté par le `running` du Prune suivant et par chaque échec jusqu'au prochain succès — l'UI garde « ⚠ Prune en échec » (avec le dernier succès en infobulle) pendant un Prune en cours ou interrompu. Clé d'alerte du watcher : début du Prune + PID.
+  UI : badges « ⏳ Prune en cours », « ⚠ Prune en échec » (date, code, raison en infobulle, jusqu'au prochain succès), « ⚠ Prune interrompu le JJ/MM HH:MM »,
+  et « ✂ Prune JJ/MM HH:MM · −1,2 Go » (ou « gain inconnu ») ; push « ❌ Échec de Prune — nick » (type d'abonnement « échecs », une notification par Prune,
+  tag `prune-<nick>`). Limites : un Prune refusé avant lancement par une chaîne (`-c Bkp,Prune`, `AFTER_BKP`) n'enregistre rien ; un Prune interrompu n'est alerté
+  que par le watcher WWW.
 - `index_last` (1.28.2, borgHelper ≥ 1.0.149) : résultat du dernier `Index` de ce nick, quel que soit son lanceur
   (CLI, cron, `POST /index`) — `{"nick","started_at","finished_at","outcome","code","via","message"}` avec `outcome`
   ∈ `ok`, `error`, `refused` (code 3), `busy` (« Index déjà en cours », rien fait), `deadline` (échéance atteinte

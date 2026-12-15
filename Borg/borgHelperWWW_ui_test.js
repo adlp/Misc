@@ -173,6 +173,36 @@ async ${grab('pollAccess')}
   ui.set(acc({vi:{bkp_running:true,bkp_detail:'en_attente',bkp_interrupted:{started_at:'2026-10-06 09:00:00',verifie:true}}}));
   const bvi=ui.stateBadges('vi');
   eq('revue : en attente ET ligne interrompue d\'un autre run -> les deux badges',[bvi.includes("⏳ Bkp en attente de l'Index"),bvi.includes('⚠ Bkp interrompu')],[true,true]);
+  // Dernier Prune (UI 1.33.0, story 125b, décision 18) : en cours, échec/refus, interrompu, succès avec gain, gain inconnu, ancien serveur
+  ui.set(acc({pr:{prune_last:{state:'running',started_at:'2026-12-12T10:00:00+01:00'},prune_running:true},
+              pe:{prune_last:{state:'error',code:2,message:'borg prune a échoué : x',started_at:'2026-12-12T10:00:00+01:00',finished_at:'2026-12-12T10:05:00+01:00'}},
+              pf:{prune_last:{state:'refused',code:3,message:'KEEP_* absent',started_at:'2026-12-12T10:00:00+01:00',finished_at:'2026-12-12T10:00:01+01:00',last_ok:{finished_at:'2026-12-11T10:00:00+01:00',gain:5000000}}},
+              pg:{prune_last:{state:'running',started_at:'2026-12-13T10:00:00+01:00',last_failure:{state:'error',finished_at:'2026-12-12T10:05:00+01:00',code:2,message:'borg prune a échoué : x'},last_ok:{finished_at:'2026-12-11T10:00:00+01:00',gain:0}}},
+              ph:{prune_last:{state:'interrupted',started_at:'2026-12-13T10:00:00+01:00',last_failure:{state:'refused',finished_at:'2026-12-12T10:05:00+01:00',code:3,message:'KEEP_* absent'}}},
+              pk:{prune_last:{state:'running',started_at:'2026-12-14T10:00:00+01:00',last_failure:{state:'interrupted',finished_at:'2026-12-13T10:00:00+01:00',code:null,message:null}}},
+              pm:{prune_last:{state:'ok',finished_at:'2026-12-12T10:05:00+01:00',gain:999950}},
+              pj:{prune_last:{state:'interrupted',started_at:'2026-12-13T10:00:00+01:00',finished_at:'2026-12-13T10:00:30+01:00',last_failure:{state:'interrupted',finished_at:'2026-12-13T10:00:30+01:00',code:130}}},
+              pi:{prune_last:{state:'interrupted',started_at:'2026-12-12T10:00:00+01:00'}},
+              po:{prune_last:{state:'ok',code:0,started_at:'2026-12-12T10:00:00+01:00',finished_at:'2026-12-12T10:05:00+01:00',gain:1200000000}},
+              pu:{prune_last:{state:'ok',code:0,finished_at:'2026-12-12T10:05:00+01:00',gain:null,gain_unknown:'before'}},
+              pn:{prune_last:null,prune_running:null},pz:{prune_last:{state:'ok',finished_at:'2026-12-12T10:05:00+01:00',gain:0}}}));
+  const bpr=ui.stateBadges('pr'), bpe=ui.stateBadges('pe'), bpf=ui.stateBadges('pf'), bpi=ui.stateBadges('pi'), bpo=ui.stateBadges('po');
+  eq('Prune en cours : « ⏳ Prune en cours »',bpr.includes('⏳ Prune en cours'),true);
+  eq('Prune en échec : « ⚠ Prune en échec », info-bulle date, code, raison',[bpe.includes('⚠ Prune en échec'),bpe.includes('en échec le 12/12 10:05 (code 2) — borg prune a échoué : x')],[true,true]);
+  eq('Prune refusé : « ⚠ Prune en échec », « refusé », raison',[bpf.includes('⚠ Prune en échec'),bpf.includes('refusé le 12/12 10:00 (code 3) — KEEP_* absent'),bpf.includes('dernier succès le 11/12 10:00 (−5 Mo)')],[true,true,true]);
+  const bpg=ui.stateBadges('pg'), bph=ui.stateBadges('ph'), bpj=ui.stateBadges('pj');
+  eq('Prune en cours après un échec : « ⏳ Prune en cours » ET « ⚠ Prune en échec » (last_failure), succès sans gain : pas de signe moins',
+     [bpg.includes('⏳ Prune en cours'),bpg.includes('⚠ Prune en échec'),bpg.includes('en échec le 12/12 10:05 (code 2) — borg prune a échoué : x'),bpg.includes('dernier succès le 11/12 10:00 (0 o)'),bpg.includes('−0')],[true,true,true,true,false]);
+  eq('Prune interrompu après un refus : « ⚠ Prune interrompu » ET « ⚠ Prune en échec » (refusé)',[bph.includes('⚠ Prune interrompu le 13/12 10:00'),bph.includes('⚠ Prune en échec'),bph.includes('refusé le 12/12 10:05')],[true,true,true]);
+  const bpk=ui.stateBadges('pk');
+  eq('Prune en cours après un Prune tué (code null) : badge « ⚠ Prune en échec » sans « (code null) », « interrompu le »',[bpk.includes('⚠ Prune en échec'),bpk.includes('code null'),bpk.includes('(code'),bpk.includes('interrompu le 13/12 10:00')],[true,false,false,true]);
+  eq('gain 999 950 o : arrondi avant l\'unité, « 1 Mo » (jamais « 1000 Ko »)',[ui.stateBadges('pm').includes('· −1 Mo'),ui.stateBadges('pm').includes('1000')],[true,false]);
+  eq('Prune interrompu dont last_failure est lui-même : un seul badge',[bpj.includes('⚠ Prune interrompu'),bpj.includes('Prune en échec')],[true,false]);
+  eq('Prune interrompu : « ⚠ Prune interrompu le 12/12 10:00 », ni ⏳ ni « en échec »',[bpi.includes('⚠ Prune interrompu le 12/12 10:00'),bpi.includes('⏳'),bpi.includes('en échec')],[true,false,false]);
+  eq('Prune réussi : « ✂ Prune 12/12 10:05 · −1,20 Go », badge discret (pas warn)',[bpo.includes('✂ Prune 12/12 10:05 · −1,2 Go'),bpo.includes('warn')],[true,false]);
+  eq('Prune réussi, gain inconnu : « gain inconnu »',ui.stateBadges('pu').includes('✂ Prune 12/12 10:05 · gain inconnu'),true);
+  eq('Prune réussi, gain 0 : « 0 o », jamais de signe moins',[ui.stateBadges('pz').includes('· 0 o'),ui.stateBadges('pz').includes('−')],[true,false]);
+  eq('ancien serveur (prune_last null ou absent) : aucun badge',[ui.stateBadges('pn'),ui.stateBadges('g')],['','']);
   // résultat du dernier Index (UI 1.19.2) : échec/refus toujours ; « déjà en cours » seulement via HTTP, moins d'1 h
   // Heures écrites par borgHelper ≥ 1.0.149 : ISO avec décalage ; « now » absolu (Date.UTC) : juste dans tout fuseau.
   const fin='2026-09-28T10:00:05+02:00', T0=globalThis.Date.UTC(2026,8,28,8,0,5); now=T0+60000;

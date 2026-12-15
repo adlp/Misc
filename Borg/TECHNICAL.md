@@ -1419,6 +1419,19 @@ demande prioritaire vue → index-paused.lock pris AVANT de relâcher index-runn
 - `Index` est incrémental : `diff_indexed_pairs` garde la sentinelle de chaque paire ; une reprise saute les paires
   déjà traitées.
 
+### Dernier Prune par nick (1.0.232, story 125b)
+
+`BorgHelper.prune()` (seul point d'écriture : CLI, cron, liste, `-n ALL`, `-c Bkp,Prune`, `AFTER_BKP`, `POST /prune`) tient
+`CACHE_DIR/<conf>-<nick>-prune-last.json` (0600, tmp + `os.replace`, jetable : `_BH_KIND`, `cleanup_scan`) : `running` au départ
+(`pid` + `pid_start` = champ 22 de `/proc/<pid>/stat`, même pour un refus 3/2), puis `ok` / `error` / `refused` / `interrupted`
+(Ctrl-C : `KeyboardInterrupt` ou `SystemExit(130)`, relancé). Aucun gestionnaire SIGTERM : un Prune tué (délai de `POST /prune`, kill) ne
+laisse que `running` ; `read_prune_last` le rend `interrupted` quand le processus (pid + starttime) n'existe plus (PID repris : mort ; starttime
+inconnu : existence seule). Gain = avant − après, calculé à l'endroit où les deux mesures de 101 sont en main (`gain_unknown` : `before`, `after`,
+`concurrent`). Un échec garde `last_ok` (dernier succès). `sentry_alert('prune_error')` pour `error` et `refused` (`interrupted` : le
+watcher WWW, `_check_prune_fail`, réservations `<nick>#prune` pour le push et `<nick>#prunesentry` pour Sentry, clé = `started_at|pid`). Un échec
+d'écriture donne un `[WARN]`, jamais un autre code ; `dryrun=True` (bibliothèque, pas d'option CLI) n'écrit rien. Un nick absent du rc : `_prune_run` seul, rien enregistré. `last_failure` {state, finished_at, code, message} : porté par `running` et par chaque échec jusqu'au prochain `ok` (`_prune_failure_of`). Clé de réservation du watcher : `started_at|pid`, plus une mémoire par worker (`_PRUNE_HANDLED`) ; `_check_prune_fail` tourne dans son propre `try` du passage. `_access_fp` contient `prune-last.json` (un échec n'écrit rien dans
+`history.db`). Pas de schéma `history.db` : l'historique long reste `repo_stats`.
+
 ### Résultat du dernier Index par nick (1.0.149, story 12)
 
 Un Index détaché (`POST /index`, cron) écrit sa sortie nulle part : un échec ou un « Index déjà en cours » était
@@ -5387,7 +5400,7 @@ nicks. Maintenant : une **facette** par unité qui change ensemble, **aucun Repo
 | **F1** ligne d'un nick | `Report -n a,b,c -o -j --summary` : ligne de résumé + `raw` (104c) | empreinte du nick (`_facet_fp`) ; filet 24 h ; erreur : 5 min (« passphrase absente » : 1 h) | fil de recalcul (watcher 30 s, ou requête), un sous-processus `nice` par rc et lot de 10, délai `_FACET_TIMEOUT` (300 s) | mémoire + table `facet` |
 | **F2** état vivant | dépôt local présent, place libre locale, Bkp en cours (`_bkp_state`, mention de Report) | jamais gardé | service, sondes bornées (`_bounded_probe`) | — |
 | **F3** heure | « depuis », retard (`***`) | jamais gardée | service : `report_age_mark` sur `raw` | — |
-| **F4** `/access` | état de construction, dernier Index, dernier Bkp, ops, bases en clair | empreinte du nick + cache.db, fantôme, index-last.json | service, `_access_cached` | mémoire |
+| **F4** `/access` | état de construction, dernier Index, dernier Bkp, ops, bases en clair | empreinte du nick + cache.db, fantôme, index-last.json, prune-last.json (1.41.0) | service, `_access_cached` | mémoire |
 | **F5** `/storage` | vue d'un ensemble de nicks lisibles | empreinte de ces nicks (`_storage_fp`) ET moins de `_FACET_F5_TTL` (300 s : `df` vivants) ; jamais une vue en erreur | requête (ou, après un changement d'empreinte, fil de recalcul pour un ensemble DEMANDÉ dans les 10 dernières minutes, 50 au plus) | **mémoire seule** (jamais `pagecache.db` : étiquettes de montage) |
 
 **Base** `PAGECACHE_DB` (`BORGHELPERWWW_PAGECACHE_DB` / `--pagecache-db` / `pagecache_db`, défaut `<CACHE_DIR du maître>/<préfixe>-pagecache.db` : le nom n'a pas de « - »

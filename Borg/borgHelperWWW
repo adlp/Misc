@@ -88,7 +88,7 @@ from borgHelper import (Version as BORGHELPER_VERSION, BorgRunner, BorgHelper, _
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.40.0"
+WWW_VERSION="1.41.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -959,6 +959,11 @@ def _bkp_status_watcher_pass_1():
     AD-7) et le passage de DÉBUT (Story 2b : `started_at` écrit, aucun délai à attendre) — et envoie
     un push réel pour chaque réclamation que CE worker a effectivement gagnée au CAS."""
     for nick in _nick_list('ALL'):
+        # 1.41.0 (story 125b) : dernier Prune en échec, refusé ou interrompu — isolé des étapes du Bkp (une base illisible n'ôte pas l'alerte)
+        try: _check_prune_fail(nick)
+        except (Exception,SystemExit) as e:
+            print(f"[watcher] nick={nick} Prune : erreur {'sortie borgHelper (voir message ci-dessus)' if isinstance(e,SystemExit) else _etxt_rc(e)}",
+                  file=sys.stderr,flush=True)
         try:
             bh,b=_bhn(nick)   # 1.32.0 (story 86) : BorgHelper du rc du nick, nick nu (mode -C : _bh_paths, nick)
             db_path=bh.db.get_diff_db(b)
@@ -1247,6 +1252,52 @@ def _check_long_bkp(nick):
     print(f"[watcher] Bkp anormalement long : nick={nick} en cours depuis {age_h:.1f} h (seuil {limit_h:g} h = {_LONG_BKP_FACTOR} x BKP_STATUS_TIMEOUT) — "
           "notification, pas un échec",file=sys.stderr,flush=True)
     _send_bkp_push(nick,'long','error',{'running_hours':round(age_h,1),'limit_hours':round(limit_h,1),'started_at':r['started_at']})
+
+def _prune_when(iso):
+    """JJ/MM HH:MM d'une date ISO de prune-last (heure locale) ; texte brut si illisible."""
+    try: return datetime.datetime.fromisoformat(str(iso)).astimezone().strftime("%d/%m %H:%M")
+    except (ValueError,TypeError): return str(iso)
+
+_PRUNE_HANDLED={}   # (nick, 'push'|'sentry') -> clé du dernier Prune traité par ce worker (une entrée par nick et par canal)
+
+def _check_prune_fail(nick):
+    """1.41.0 (story 125b) : dernier Prune du nick (prune-last.json, borgHelper >= 1.0.232 ; plus ancien : rien) en échec (`error`), refusé
+    (`refused`) ou interrompu (`interrupted` : tué avant sa fin — délai de POST /prune, kill, Ctrl-C) -> UNE notification push par Prune
+    (réservation `<nick>#prune` de overdue_alerts, clé = début du Prune ; type d'abonnement « échec »), jamais répétée aux passages
+    suivants. Sentry `prune_error` : de borgHelper lui-même pour `error` et `refused` (pas de doublon) ; pour `interrupted`, borgHelper est
+    mort : le watcher l'envoie (réservation `<nick>#prunesentry`). Garde bon marché : un fichier lu, rien pour un succès, un Prune
+    en cours ou sans enregistrement. Envoi indisponible, notifications suspendues, personne d'abonné : réservation NON consommée (comme
+    _check_long_bkp)."""
+    if DIR_MODE and nick.partition(':')[0] in _RC['suspended']: return
+    bh,b=_bhn(nick)
+    rd=getattr(bh.db,'read_prune_last',None)
+    if rd is None: return   # borgHelper < 1.0.232 : pas de dernier Prune
+    rec=rd(b)
+    if not isinstance(rec,dict) or rec.get('state') not in ('error','refused','interrupted'): return
+    key=rec.get('started_at')
+    if not isinstance(key,str) or not key: return
+    key=f"{key}|{rec.get('pid')}"   # deux Prune du même nick dans la même seconde : le PID les distingue
+    state=rec['state']; msg=rec.get('message') if isinstance(rec.get('message'),str) else ''; code=rec.get('code')
+    if _PRUNE_HANDLED.get((nick,'push'))==key and (state!='interrupted' or _PRUNE_HANDLED.get((nick,'sentry'))==key): return
+    # mémoire du worker : un Prune déjà traité (réservation prise ou déjà prise ailleurs) ne rouvre plus la base à chaque passage de 30 s ;
+    # jamais mémorisé quand une garde a rendu la main (abonné ou Sentry à venir)
+    if state=='interrupted' and _PRUNE_HANDLED.get((nick,'sentry'))!=key:
+        try: cfg=bh.borg.cfgread(b)
+        except Exception: cfg=None
+        if 'prune_error' in _sentry_alert_kinds(cfg):
+            if _overdue_claim(f"{nick}#prunesentry",key,1):
+                sentry_alert('prune_error',nick,f"Prune interrompu — {nick} : lancé le {_prune_when(rec['started_at'])}, aucune fin",cfg,
+                             extra={'state':state,'started_at':rec['started_at']},release=f"borgHelperWWW@{WWW_VERSION}")
+            _PRUNE_HANDLED[(nick,'sentry')]=key
+    if _PRUNE_HANDLED.get((nick,'push'))==key: return
+    if not _PYWEBPUSH_AVAILABLE or PUSH_VAPID_PRIVATE_KEY is None: return
+    if _push_muted(nick): return
+    if not _push_subscriptions_for(nick,'error'): return
+    claimed=_overdue_claim(f"{nick}#prune",key,1)
+    _PRUNE_HANDLED[(nick,'push')]=key
+    if not claimed: return
+    print(f"[watcher] Prune {state} : nick={nick} début={key} — notification",file=sys.stderr,flush=True)
+    _send_bkp_push(nick,'prune','error',{'state':state,'code':code,'message':msg or None,'started_at':rec['started_at']})
 
 _LONG_OLD_WARNED=[False]
 def _long_old_borghelper():
@@ -3095,7 +3146,7 @@ def _push_subscriptions_for(nick,kind):
 
 def _send_bkp_push(nick,event,result,warnings=None):
     """Envoie un push réel à chaque abonnement matché pour cet événement (`event`: 'start'|'end'|
-    'overdue'|'long' (1.39.0 : Bkp vivant anormalement long, type « échec / retard », jamais un échec), `result`: None pour un début, 'success'/'error' pour une fin ('absent' : rien envoyé, story 118), 'error' pour un
+    'overdue'|'prune' (1.41.0, story 125b : Prune en échec, refusé ou interrompu, type « échec ») |'long' (1.39.0 : Bkp vivant anormalement long, type « échec / retard », jamais un échec), `result`: None pour un début, 'success'/'error' pour une fin ('absent' : rien envoyé, story 118), 'error' pour un
     retard). Erreur définitive (404/410,
     abonnement mort côté navigateur) -> désabonnement automatique ; toute autre erreur (réseau,
     autre code HTTP, exception non-WebPushException) -> journalisée seule, abonnement conservé,
@@ -3607,6 +3658,7 @@ def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passph
         if isinstance(_ss,str): raise HTTPException(503,detail=_ss)
         if _ss: argv.append('--sans-suite')
     env=os.environ.copy()
+    if cmd.lower()=='prune': env['BORGHELPER_VIA']='http'   # 1.41.0 (story 125b) : prune-last.json dit via=http
     if passphrase: env['BORGHELPERC_RUNTIME_PASSPHRASE']=passphrase
     # 1.28.5 (story 23) : jamais la notice de nettoyage dans /report ou /status texte (état de la machine) — elle ne
     # passe que par /access borg_cleanup, réservé aux admins quand les groupes sont actifs
@@ -5057,12 +5109,15 @@ def frontpage(request: Request, nick: Optional[str]=None, x_api_key: Optional[st
 _ACCESS_MEMO={}   # (nick, partie) -> (empreinte, valeur)
 def _access_fp(n):
     """Empreinte des parties mémorisées de /access : celle de la facette (bases, rc, binaire) + cache.db, fantôme de reconstruction et
-    index-last.json (dernier Index)."""
+    index-last.json (dernier Index) et prune-last.json (dernier Prune, 1.41.0 : un échec n'écrit rien dans history.db)."""
     bh,b=_bhn(n)
     sp=bh.db.get_diff_db(b)+_SHADOW_SUFFIX
     try: il=os.stat(bh.db.index_last_path(b)); ils=f"{il.st_mtime_ns}:{il.st_size}"
     except OSError: ils='-'
-    return '|'.join((_facet_fp(n),_facet_stat_fp(bh.db.get_cache_db(b)),_facet_stat_fp(sp),ils))
+    pp=getattr(bh.db,'prune_last_path',None)   # borgHelper < 1.0.232 : absent
+    try: pl=os.stat(pp(b)); pls=f"{pl.st_mtime_ns}:{pl.st_size}"
+    except (OSError,TypeError): pls='-'
+    return '|'.join((_facet_fp(n),_facet_stat_fp(bh.db.get_cache_db(b)),_facet_stat_fp(sp),ils,pls))
 
 def _access_cached(n,part,compute):
     """`compute()` -> (valeur, propre) ; la valeur est gardée tant que l'empreinte de `n` ne change pas, seulement si `propre` (aucune erreur
@@ -6077,7 +6132,7 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
         permises, Bkp tiré, état de construction et de reconstruction, dernier Index, dernier Bkp) -> (valeurs, propre) ; propre : aucune
         lecture n'a échoué (une erreur passagère n'est jamais gardée). Même corps qu'avant, hors l'état VIVANT du Bkp (_bkp_state), relu
         à chaque appel."""
-        c={'external':False,'ops':None,'build':None,'rebuild':None,'index_last':None,'bkp_last':None,'bkp_pull':None}; clean=True
+        c={'external':False,'ops':None,'build':None,'rebuild':None,'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None}; clean=True
         try:
             cfg=_cfgread(n)
             if cfg is not None: c.update(external=is_external(cfg),ops=allowed_ops(cfg,n))
@@ -6098,6 +6153,10 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
         # 1.28.2 (story 12 A4) : résultat du dernier Index du nick (CLI, cron ou POST /index) ; None si absent/illisible.
         try: bh,b=_bhn(n); c['index_last']=bh.db.read_index_last(b)
         except (Exception,SystemExit): c['index_last']=None; clean=False
+        # 1.41.0 (story 125b) : dernier Prune du nick (prune-last.json) ; None si absent, illisible ou borgHelper < 1.0.232 (jamais un plantage)
+        try:
+            bh,b=_bhn(n); rd=getattr(bh.db,'read_prune_last',None); c['prune_last']=rd(b) if rd is not None else None
+        except (Exception,SystemExit): c['prune_last']=None; clean=False
         # 1.28.3 (story 15) : dernier Bkp du nick (run_id, début, fin, résultat) — l'UI suit un ▶ Backup par run_id, sans
         # minutage ; None si aucune ligne ou lecture impossible (history.db jamais créée).
         try: bh,b=_bhn(n); c['bkp_last']=bh.db.last_bkp_status(b)
@@ -6108,8 +6167,17 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
         construction et Bkp en cours — lectures locales comme Status (jamais borg, rien créé). 1.37.0 (story 104d) : les parties
         coûteuses (_cold) sont gardées par empreinte du nick et du rc (_access_cached) ; l'état du Bkp reste vivant."""
         out={'external':False,'ops':None,'build':None,'rebuild':None,'bkp_running':None,'bkp_detail':None,'bkp_interrupted':None,
-         'index_last':None,'bkp_last':None,'bkp_pull':None}
+         'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None,'prune_running':None}
         out.update(_access_cached(n,'state',lambda: _cold(n)))
+        # 1.41.0 (story 125b) : Prune en cours VIVANT, relu à chaque appel hors mémo (un « running » gardé ne voit pas la mort de son processus :
+        # relu, il devient `interrupted`) ; None = lecture impossible ou borgHelper < 1.0.232
+        pl=out.get('prune_last')
+        if isinstance(pl,dict) and pl.get('state')=='running':
+            try:
+                bh,b=_bhn(n); live=bh.db.read_prune_last(b)
+                if isinstance(live,dict): out['prune_last']=pl=live
+            except (Exception,SystemExit): pass
+        out['prune_running']=(pl.get('state')=='running') if isinstance(pl,dict) else None
         # 1.28.1 (story 8 R3) : Bkp en cours depuis moins de BKP_STATUS_TIMEOUT (au-delà : bloqué, le watcher le traite
         # en échec — 1.39.0, story 122 : sauf marqueur vivant prouvé, « en cours » sans limite) ; None = lecture impossible — l'UI n'y voit jamais une fin de Bkp.
         # 1.28.4 (story 18) : délai du nick ; dernière ligne du nick seulement (borgHelper 1.0.155, comme Status).
@@ -8955,6 +9023,101 @@ def push_selftest():
                 if bad: print(f"  {bad}")
                 return not bad
             check("Bkp vivant anormalement long (4 x BKP_STATUS_TIMEOUT) : une notification « long » par run, ni échec ni Sentry bkp_error/overdue (Sentry long warning si SENTRY_ALERTS) ; marqueur d'un programme étranger : échec au délai comme avant (story 122)",_long_bkp_notification)
+            def _prune_fail_flow():
+                """1.41.0 (story 125b) : _check_prune_fail — Prune refusé / en échec / interrompu : UNE notification par Prune sur deux passes (clé = début),
+                type d'abonnement « échec » ; Sentry prune_error du watcher pour `interrupted` seulement (borgHelper envoie les autres) ; succès, en cours,
+                absent : rien ; personne d'abonné : réservation gardée ; autre Prune : nouvelle alerte ; borgHelper ancien (sans read_prune_last) : rien ;
+                BORGHELPER_VIA=http pour prune ; SW décrit l'événement ; le passage du watcher appelle l'étape."""
+                sent=[]; sen=[]; res={}; cfg={}; rec=[None]; subs_on=[True]
+                import inspect, types
+                with mock.patch.object(_bh_paths.db,'read_prune_last',lambda n: rec[0],create=True), \
+                     mock.patch.object(_bh_paths.borg,'cfgread',lambda n,*a,**k: cfg), \
+                     mock.patch(f"{__name__}._send_bkp_push",lambda n,ev,r,w=None: sent.append((n,ev,r,w))), \
+                     mock.patch(f"{__name__}.sentry_alert",lambda *a,**k: sen.append((a,k))), \
+                     mock.patch(f"{__name__}._PYWEBPUSH_AVAILABLE",True), mock.patch(f"{__name__}.PUSH_VAPID_PRIVATE_KEY",'k'), \
+                     mock.patch(f"{__name__}._push_muted",lambda n: None), \
+                     mock.patch(f"{__name__}._push_subscriptions_for",lambda n,k: [object()] if subs_on[0] else []), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    def fresh(): _overdue_claim('pfx#prune','raz',0); _overdue_claim('pfx#prunesentry','raz',0); del sent[:]; del sen[:]; _PRUNE_HANDLED.clear()
+                    fresh(); rec[0]={'state':'refused','code':3,'message':'aucune clé KEEP_*','started_at':'2026-12-12T10:00:00+01:00'}; cfg['SENTRY_ALERTS']='all'
+                    _check_prune_fail('pfx'); _check_prune_fail('pfx')
+                    res['refusé : une notification sur deux passes, jamais de Sentry du watcher']=(len(sent)==1 and sent[0][:3]==('pfx','prune','error') and sent[0][3]['state']=='refused'
+                        and sent[0][3]['code']==3 and sent[0][3]['message']=='aucune clé KEEP_*' and sent[0][3]['started_at']==rec[0]['started_at'] and sen==[],sent,sen)
+                    # deux Prune du même nick dans la même seconde (PID différents) : deux notifications ; mémoire du worker : aucune réservation rouverte au passage suivant
+                    fresh(); a_={'state':'error','code':2,'message':'m','started_at':'2026-12-12T16:00:00+01:00','pid':101}
+                    rec[0]=a_; _check_prune_fail('pfx'); rec[0]=dict(a_,pid=102); _check_prune_fail('pfx'); n_pid=len(sent)
+                    calls_=[]; _oc=_overdue_claim
+                    with mock.patch(f"{__name__}._overdue_claim",lambda *a,**k: (calls_.append(a),_oc(*a,**k))[1]):
+                        _check_prune_fail('pfx'); _check_prune_fail('pfx')
+                    res['même seconde, PID différents : deux notifications ; Prune déjà traité : aucune réservation rouverte']=(n_pid==2 and len(sent)==2 and calls_==[],n_pid,sent,calls_)
+                    fresh(); rec[0]=a_; subs_on[0]=False; _check_prune_fail('pfx'); subs_on[0]=True; _check_prune_fail('pfx')
+                    res['personne d\'abonné : jamais mémorisé (garde sortie tôt), notifié dès qu\'un abonné existe']=(len(sent)==1,sent)
+                    fresh(); rec[0]={'state':'error','code':2,'message':'m','started_at':'2026-12-12T17:00:00+01:00','pid':7}
+                    _overdue_claim('pfx#prune','2026-12-12T17:00:00+01:00|7',1)   # autre worker : réservation déjà prise
+                    _check_prune_fail('pfx')
+                    res['réservation déjà prise (autre worker) : rien envoyé, mémorisée']=(sent==[] and _PRUNE_HANDLED.get(('pfx','push'))=='2026-12-12T17:00:00+01:00|7',sent)
+                    fresh(); rec[0]={'state':'error','code':2,'message':'borg prune a échoué : x','started_at':'2026-12-12T11:00:00+01:00'}
+                    _check_prune_fail('pfx'); _check_prune_fail('pfx')
+                    res['échec (autre Prune) : nouvelle notification, une seule, sans Sentry du watcher']=(len(sent)==1 and sent[0][3]['state']=='error' and sen==[],sent,sen)
+                    fresh(); rec[0]={'state':'interrupted','started_at':'2026-12-12T12:00:00+01:00'}
+                    _check_prune_fail('pfx'); _check_prune_fail('pfx')
+                    res['interrompu : un push et un Sentry prune_error, rien de plus au passage suivant']=(len(sent)==1 and sent[0][3]['state']=='interrupted' and len(sen)==1
+                        and sen[0][0][0]=='prune_error' and 'interrompu' in sen[0][0][2],sent,sen)
+                    cfg['SENTRY_ALERTS']='bkp_error'; fresh(); _check_prune_fail('pfx')
+                    res['interrompu, SENTRY_ALERTS sans prune_error : push seul']=(len(sent)==1 and sen==[],sent,sen)
+                    cfg.pop('SENTRY_ALERTS')
+                    for st in ('ok','running'):
+                        fresh(); rec[0]={'state':st,'started_at':'2026-12-12T13:00:00+01:00'}; _check_prune_fail('pfx')
+                        res[f'{st} : rien']=(sent==[] and sen==[],sent)
+                    fresh(); rec[0]=None; _check_prune_fail('pfx'); res['aucun enregistrement : rien']=(sent==[],sent)
+                    fresh(); rec[0]={'state':'error','code':2,'message':'m','started_at':'2026-12-12T14:00:00+01:00'}; subs_on[0]=False
+                    _check_prune_fail('pfx'); n1=list(sent); subs_on[0]=True; _check_prune_fail('pfx'); n2=list(sent)
+                    res['personne d\'abonné : réservation non consommée, une notification ensuite']=(n1==[] and len(n2)==1,n1,n2)
+                    fresh(); rec[0]={'state':'error','code':2,'message':'m','started_at':'2026-12-12T15:00:00+01:00'}
+                    with mock.patch.object(_bh_paths,'db',types.SimpleNamespace()):
+                        try: _check_prune_fail('pfx'); exc=None
+                        except Exception as x: exc=x
+                    res['borgHelper ancien (sans read_prune_last) : rien, aucune exception']=(exc is None and sent==[],exc,sent)
+                    # passage du watcher : l'étape Prune est isolée des étapes du Bkp (base illisible -> l'alerte part quand même)
+                    called=[]
+                    with mock.patch(f"{__name__}._nick_list",lambda *a,**k: ['pfx']), mock.patch(f"{__name__}._storage_alert_pass",lambda: None), \
+                         mock.patch(f"{__name__}._facets_scan",lambda: None), mock.patch(f"{__name__}._check_prune_fail",lambda n: called.append(n)), \
+                         mock.patch.object(_bh_paths.db,'get_diff_db',side_effect=OSError('base illisible')):
+                        _bkp_status_watcher_pass_1()
+                    with mock.patch(f"{__name__}._nick_list",lambda *a,**k: ['pfx']), mock.patch(f"{__name__}._storage_alert_pass",lambda: None), \
+                         mock.patch(f"{__name__}._facets_scan",lambda: None), mock.patch(f"{__name__}._check_prune_fail",side_effect=SystemExit(1)):
+                        try: _bkp_status_watcher_pass_1(); exc_w=None
+                        except BaseException as x_: exc_w=x_
+                    res['le passage du watcher appelle _check_prune_fail même si une étape du Bkp échoue ; sa propre erreur est isolée']=(called==['pfx'] and exc_w is None,called,exc_w)
+                    v=lambda c: _build_borghelper_argv_env(c,'pfx',[],cfgfile='/x.rc')[1].get('BORGHELPER_VIA')
+                    res['BORGHELPER_VIA=http pour prune, pas pour bkp ni status']=(v('prune')=='http' and v('bkp') is None and v('status') is None,v('prune'),v('bkp'))
+                subs=[]
+                with mock.patch(f"{__name__}._PYWEBPUSH_AVAILABLE",True),mock.patch(f"{__name__}.PUSH_VAPID_PRIVATE_KEY",'k'), \
+                     mock.patch(f"{__name__}._push_muted",lambda n: None), \
+                     mock.patch(f"{__name__}._push_subscriptions_for",lambda n,k: subs.append((n,k)) or []):
+                    _send_bkp_push('pfx','prune','error',{'state':'error'})
+                res['_send_bkp_push event « prune » : type d\'abonnement « error »']=(subs==[('pfx','error')],subs)
+                sw=open(_SW_FILE,encoding='utf-8').read()
+                node_js=("const fs=require('fs');const src=fs.readFileSync(process.argv[1],'utf8');const hs={};"
+                         "const self={addEventListener(t,h){hs[t]=h;},registration:{showNotification(t,o){self._last={title:t,body:o.body,tag:o.tag};}},clients:{}};"
+                         "new Function('self',src)(self);const out=JSON.parse(process.argv[2]).map(d=>{self._last=null;hs.push({data:{json:()=>d},waitUntil(){}});return self._last;});"
+                         "console.log(JSON.stringify(out));")
+                inp=[{'nick':'pfx','event':'prune','result':'error','state':'error','code':2,'message':'borg prune a échoué : x','started_at':'2026-12-12T10:00:00+01:00'},
+                     {'nick':'pfx','event':'prune','result':'error','state':'refused','code':3,'message':'aucune clé KEEP_*','started_at':'2026-12-12T10:00:00+01:00'},
+                     {'nick':'pfx','event':'prune','result':'error','state':'interrupted','started_at':'2026-12-12T10:07:00+01:00'},
+                     {'nick':'pfx','event':'end','result':'error'}]
+                try:
+                    nj=subprocess.run(['node','-e',node_js,str(_SW_FILE),json.dumps(inp)],capture_output=True,text=True,timeout=30)
+                    got=json.loads(nj.stdout); err=nj.stderr[-300:]
+                except (OSError,ValueError,subprocess.SubprocessError) as e_: got=None; err=repr(e_)
+                res['SW : describe() rendu (node) — « code N : raison », « Prune refusé : raison », « Prune interrompu le JJ/MM HH:MM », tag prune-<nick> (bkp-<nick> pour une fin de Bkp)']=(
+                    isinstance(got,list) and len(got)==4 and all(x['title']=='❌ Échec de Prune — pfx' for x in got[:3])
+                    and [x['body'] for x in got[:3]]==['code 2 : borg prune a échoué : x','Prune refusé : aucune clé KEEP_*','Prune interrompu le 12/12 10:07']
+                    and [x['tag'] for x in got]==['prune-pfx','prune-pfx','prune-pfx','bkp-pfx'],got,err)
+                bad={k:v for k,v in res.items() if not v[0]}
+                if bad: print(f"  {{'125b': {bad}}}")
+                return not bad
+            check("Prune visible (125b) : _check_prune_fail — une notification par Prune en échec, refusé ou interrompu, Sentry du watcher pour interrompu, VIA=http, SW",_prune_fail_flow)
             def _push_mute_flow():
                 """1.27.2 : PUSH_MUTE=true (rc, relu à chaque envoi) -> rien envoyé, alerte de retard NON consommée
                 (part à la reprise) ; BORGHELPERWWW_PUSH_DISABLED -> rien envoyé (fin de sauvegarde comprise)."""
@@ -11044,7 +11207,7 @@ def push_selftest():
                     """/access : external, ops (allowed_ops de borgHelper), build, rebuild, bkp_running, index_last, bkp_last par nick lisible ; nick
                     sans droit : rien de plus."""
                     r=client.get(f"{P}/access",headers=H); nk=r.json()['nicks']
-                    keys={'external','ops','build','rebuild','bkp_running','index_last','bkp_last'}
+                    keys={'external','ops','build','rebuild','bkp_running','index_last','bkp_last','prune_last','prune_running'}
                     ok=r.status_code==200 and all(keys<=set(v) for v in nk.values())
                     if _internal: ok=ok and nk[_internal]['external'] is False and nk[_internal]['ops']==list(sys.modules['borgHelper'].ALL_OPS)
                     if 'demo-externe' in nk:
@@ -14572,9 +14735,9 @@ print('S86JSON:'+json.dumps(out,ensure_ascii=False))
                 cnt['plain'].append(b)
                 if mode['plain']=='raise': raise RuntimeError('lecture')
                 return [] if (cfg or {}).get('BORG_PASSPHRASE') else ['diff.db']
-            ilp=lambda b: os.path.join(w.d,f"{b}-index-last.json")
+            ilp=lambda b: os.path.join(w.d,f"{b}-index-last.json"); ppl=lambda b: os.path.join(w.d,f"{b}-prune-last.json")
             with mock.patch.object(_bh_paths,'_status_one',status), mock.patch.object(_bh_paths.db,'read_index_last',idx), mock.patch.object(_bh_paths.db,'last_bkp_status',last), \
-                 mock.patch.object(_bh_paths.db,'index_last_path',ilp), mock.patch(f"{__name__}.db_plain_anomalies",plain):
+                 mock.patch.object(_bh_paths.db,'index_last_path',ilp), mock.patch.object(_bh_paths.db,'prune_last_path',ppl,create=True), mock.patch(f"{__name__}.db_plain_anomalies",plain):
                 get=lambda: _http104('/access')
                 get()
                 def failing(part,val):
@@ -14597,9 +14760,25 @@ print('S86JSON:'+json.dumps(out,ensure_ascii=False))
                     def run():
                         f_=io.open(path,'w'); f_.write(txt); f_.close()
                     return run
-                parts=[comp('cache.db seule',write_cache),comp('fantôme de reconstruction seul',write_plain(sp,'x')),comp('index-last.json seul',write_plain(ilp('a1'),'{}'))]
-                res['empreinte F4 : cache.db seule, fantôme seul, index-last.json seul — chacun relit le nick']=(all(v for _n,v in parts))
+                parts=[comp('cache.db seule',write_cache),comp('fantôme de reconstruction seul',write_plain(sp,'x')),comp('index-last.json seul',write_plain(ilp('a1'),'{}')),comp('prune-last.json seul',write_plain(ppl('a1'),'{}'))]
+                res['empreinte F4 : cache.db seule, fantôme seul, index-last.json seul, prune-last.json seul — chacun relit le nick']=(all(v for _n,v in parts))
                 if not all(v for _n,v in parts): print(f"  {parts}")
+                # 1.41.0 (story 125b) : prune_last / prune_running de /access — running + processus vivant, puis le même fichier avec le processus mort (valeur mémorisée
+                # relue : interrupted, prune_running faux), puis sans fichier : null et null
+                pp_=subprocess.Popen(['sleep','60'])
+                try:
+                    st_=int(_pid_alive_start(pp_.pid)[1])
+                    with open(ppl('a1'),'w') as f_: json.dump({'state':'running','pid':pp_.pid,'pid_start':st_,'started_at':'2026-12-12T10:00:00+01:00'},f_)
+                    n_a=get().json()['nicks']['a1']
+                    pp_.kill(); pp_.wait()
+                    n_b=get().json()['nicks']['a1']
+                finally:
+                    if pp_.poll() is None: pp_.kill(); pp_.wait()
+                os.unlink(ppl('a1')); n_c=get().json()['nicks']['a1']
+                res['/access : prune_last running + processus vivant -> prune_running vrai ; même fichier, processus mort -> interrupted et prune_running faux (relu hors mémo) ; sans fichier -> null, null']=(
+                    (n_a['prune_last'] or {}).get('state')=='running' and n_a['prune_running'] is True
+                    and (n_b['prune_last'] or {}).get('state')=='interrupted' and n_b['prune_running'] is False
+                    and n_c['prune_last'] is None and n_c['prune_running'] is None,n_a.get('prune_last'),n_a.get('prune_running'),n_b.get('prune_last'),n_b.get('prune_running'),n_c.get('prune_last'),n_c.get('prune_running'))
                 get(); b0=get().json()['nicks']['a1']['db_plain']
                 w.cfg['a1'].pop('BORG_PASSPHRASE'); b1=get().json()['nicks']['a1']['db_plain']; w.cfg['a1']['BORG_PASSPHRASE']='re'; b2=get().json()['nicks']['a1']['db_plain']
                 res["passphrase du rc retirée puis remise : le badge 🔓 suit ([] -> ['diff.db'] -> [])"]=(b0==[] and b1==['diff.db'] and b2==[])

@@ -1,4 +1,4 @@
-// SW_VERSION: 1.6.0
+// SW_VERSION: 1.7.0
 // borgHelperWWW — Service Worker des notifications push (spec-push-ui-prefs-json).
 // Servi par borgHelperWWW sur /sw.js (portée : toute l'origine). Ne fait qu'afficher les notifications
 // envoyées par le serveur (watcher bkp_status ou POST /push/test) et, au clic, amener l'onglet
@@ -34,7 +34,7 @@ function bytes(n) {
 }
 
 function describe(d) {
-  // Payload serveur : {nick, event: 'start'|'end'|'overdue'|'long'|'storage'|'test', result: 'success'|'error'|null, timestamp,
+  // Payload serveur : {nick, event: 'start'|'end'|'overdue'|'long'|'prune'|'storage'|'test', result: 'success'|'error'|null, timestamp,
   //                    changed_during_backup?, read_errors?}  (compteurs : fin de sauvegarde, SW >= 1.1.0)
   const nick = d.nick || '?';
   if (d.event === 'test') return {title: 'borgHelper — test', body: 'Les notifications fonctionnent.'};
@@ -53,6 +53,17 @@ function describe(d) {
     // une notification par Bkp, ni échec ni fin ; le Bkp tourne encore, vérifier qu'il n'est pas bloqué (borg pendu, montage mort).
     return {title: `⏳ Bkp anormalement long — ${nick}`,
             body: `Bkp ${nick} en cours depuis ${hours(d.running_hours)} (anormalement long). Vérifier qu'il n'est pas bloqué.`};
+  }
+  if (d.event === 'prune') {
+    // Prune en échec, refusé ou interrompu (SW >= 1.7.0, borgHelperWWW >= 1.41.0, story 125b) : une notification par Prune ;
+    // corps « code N : raison » / « Prune refusé : raison » / « Prune interrompu le JJ/MM HH:MM » (heure du serveur, telle qu'écrite).
+    let body;
+    if (d.state === 'interrupted') {
+      const m = /^\d{4}-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(d.started_at || '');   // heure ISO de borgHelper telle qu'écrite
+      body = m ? `Prune interrompu le ${m[2]}/${m[1]} ${m[3]}:${m[4]}` : 'Prune interrompu.';
+    } else if (d.state === 'refused') body = `Prune refusé : ${d.message || 'raison inconnue'}`;
+    else body = `code ${d.code == null ? '?' : d.code} : ${d.message || 'raison inconnue'}`;
+    return {title: `❌ Échec de Prune — ${nick}`, body};
   }
   if (d.event === 'storage') {
     // Stockage presque plein (SW >= 1.4.0, borgHelperWWW >= 1.34.0) : une notification par franchissement du seuil, qui cite les
@@ -87,7 +98,7 @@ self.addEventListener('push', e => {
     body,
     // Même tag par nick : une fin de sauvegarde remplace la notif de début au lieu de s'empiler ; stockage : son propre tag.
     // Stockage : tag par rc et identité de stockage (storage_key, revue 87b row 49) — deux rc au même nom de stockage distincts.
-    tag: d.event === 'storage' ? `storage-${d.storage_key || d.storage || '?'}` : (d.nick ? `bkp-${d.nick}` : 'bkp-test'),
+    tag: d.event === 'storage' ? `storage-${d.storage_key || d.storage || '?'}` : (d.nick ? `${d.event === 'prune' ? 'prune' : 'bkp'}-${d.nick}` : 'bkp-test'),
     renotify: true,
     timestamp: when,
     data: d,

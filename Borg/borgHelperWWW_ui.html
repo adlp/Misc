@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.32.0 -->
+<!-- UI_VERSION: 1.33.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -471,6 +471,25 @@ function stateBadges(nick){
       const age=Date.now()-Date.parse(il.finished_at);
       if(age>-300000 && age<3600000) h+=`<span class="badge" title="${escapeAttr(`Index lancé depuis l'interface le ${when(il.finished_at)} : un autre Index tournait déjà sur ce dépôt, rien n'a été lancé${msg(il.message)}`)}">⏸ Index déjà en cours — rien lancé</span> `;
     }
+  }
+  // Dernier Prune (UI 1.33.0, WWW 1.41.0, story 125b, décision 18) : en cours ; en échec / refusé (date, code, raison en infobulle, jusqu'au prochain
+  // succès) ; interrompu (tué avant sa fin) ; succès : badge discret avec le gain (avant - après, « gain inconnu » sinon)
+  const pl=a.prune_last;
+  if(pl && pl.state){
+    const dm=x=>{ const m=/^\d{4}-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(x||''); return m?`${m[2]}/${m[1]} ${m[3]}:${m[4]}`:''; };   // heure ISO de borgHelper telle qu'écrite (comme l'Index)
+    const why=x=>x?` — ${x}`:'';
+    const frBytes=n=>{ const u=['o','Ko','Mo','Go','To','Po']; let i=0,v=n; while(v>=1000&&i<u.length-1){v/=1000;i++;} if(!i) return `${v} o`; let r=Math.round(v*10)/10; if(r>=1000&&i<u.length-1){ r=Math.round(r/1000*10)/10; i++; } return `${String(r).replace('.',',')} ${u[i]}`; };   // unités françaises, virgule décimale (décision 18) ; arrondi avant le changement d'unité
+    const gainTxt=g=>(typeof g==='number')?(g>0?`−${frBytes(g)}`:frBytes(g)):'gain inconnu';
+    // échec à dire : le dernier Prune lui-même (error, refused) ou, pendant un Prune en cours ou interrompu, celui qu'il reporte (last_failure) — jusqu'au prochain succès
+    const f=(pl.state==='error'||pl.state==='refused')?{state:pl.state,finished_at:pl.finished_at,code:pl.code,message:pl.message}
+           :(pl.state==='running'||pl.state==='interrupted')&&pl.last_failure&&pl.last_failure.state&&pl.last_failure.finished_at!==pl.finished_at?pl.last_failure:null;
+    if(pl.state==='running') h+='<span class="badge warn" title="Prune en cours">⏳ Prune en cours</span> ';
+    else if(pl.state==='interrupted') h+=`<span class="badge warn" title="${escapeAttr(`Prune lancé le ${dm(pl.started_at)}, tué avant sa fin (délai, arrêt du processus ou Ctrl-C)`)}">⚠ Prune interrompu le ${dm(pl.started_at)}</span> `;
+    if(f){
+      const lo=pl.last_ok&&pl.last_ok.finished_at?` ; dernier succès le ${dm(pl.last_ok.finished_at)} (${gainTxt(pl.last_ok.gain)})`:'';
+      h+=`<span class="badge warn" title="${escapeAttr(`Prune ${f.state==='refused'?'refusé':f.state==='interrupted'?'interrompu':'en échec'} le ${dm(f.finished_at)}${f.code!=null?` (code ${f.code})`:''}${why(f.message)}${lo}`)}">⚠ Prune en échec</span> `;
+    }
+    if(pl.state==='ok') h+=`<span class="badge" title="${escapeAttr(`Dernier Prune réussi le ${dm(pl.finished_at)}`)}">✂ Prune ${dm(pl.finished_at)} · ${gainTxt(pl.gain)}</span> `;
   }
   return h;
 }

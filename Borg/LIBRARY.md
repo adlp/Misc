@@ -646,6 +646,19 @@ bh.db.index_last_path('mon-serveur')    # chemin du fichier
 # write_index_last(nick, rec) : écriture atomique 0600 ; lève OSError (la CLI n'en fait qu'un avertissement).
 ```
 
+### Dernier Prune d'un nick (1.0.232)
+
+```python
+# Écrit par bh.prune(nick) (hors dry-run) : CACHE_DIR/<conf>-<nick>-prune-last.json. dict ou None (absent, illisible) — jamais d'exception, rien créé.
+# Champs : nick, state, started_at, finished_at (absent tant que running), pid, pid_start (starttime du processus), via, code, cmd, message, gain, gain_unknown,
+# last_ok {finished_at, gain, gain_unknown}, last_failure {state, finished_at, code, message} (reporté jusqu'au prochain ok).
+# state : running | ok | error | refused | interrupted (running dont le processus n'existe plus) ; gain (octets, avant - après) ou None + gain_unknown
+# ('before', 'after', 'concurrent') ; last_ok = dernier succès gardé dans un échec ; code, cmd, message (<= 500 caractères), via ('cli'|'http').
+last = bh.db.read_prune_last('mon-serveur')
+bh.db.prune_last_path('mon-serveur')    # chemin du fichier
+# write_prune_last(nick, rec) : écriture atomique 0600 ; lève OSError (prune() n'en fait qu'un [WARN], jamais un autre code).
+```
+
 ### Consulter les fichiers exclus des filtres d'indexation
 
 ```python

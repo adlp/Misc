@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.231"
+Version="1.0.232"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -250,7 +250,7 @@ def _borg_leftovers(home,repos):
     return out
 
 _BH_KIND=(r'(?:(?:cache|diff|history)\.db(?:\.rebuild)?(?:-wal|-shm|\.vacuum_tmp\.\d+(?:-wal|-shm)?)?'
-          r'|index-last\.json(?:\.\d+\.tmp)?'
+          r'|(?:index|prune)-last\.json(?:\.\d+\.tmp)?'
           r'|(?:priority|index-running|index-paused|index-pending|report-running)\.lock(?:\.\d+)?(?:\.\d+\.tmp|\.stale\.\d+)?)')
 _BH_ORPHAN_RE=re.compile(r'-'+_BH_KIND+r'$')   # 1er '-' dont la suite est une forme connue : ce qui précède = le « tronc »
 
@@ -6601,6 +6601,40 @@ class BorgHelperDB:
             if isinstance(r_,dict) and isinstance(r_.get('message'),str): r_['message']=_rc_text_scrub(r_['message'])
         return rec
 
+    # Dernier Prune par nick (1.0.232, story 125b) : même patron que index-last — fichier JSON jetable dans CACHE_DIR, jamais history.db.
+    # Écrit par BorgHelper.prune() seul : 'running' au départ (pid + starttime du processus), puis ok/error/refused/interrupted.
+    def prune_last_path(self,nick):
+        return os.path.join(self.cache_dir,f"{self.db_prefix}-{re.sub(r'[^a-zA-Z0-9_-]','_',nick)}-prune-last.json")
+    def write_prune_last(self,nick,rec):
+        """Écriture atomique (fichier temporaire 0600 puis os.replace). Lève OSError : l'appelant n'en fait qu'un avertissement."""
+        path=self.prune_last_path(nick); tmp=f"{path}.{os.getpid()}.tmp"
+        try:
+            fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+            with os.fdopen(fd,'w',encoding='utf-8') as f: json.dump(rec,f,ensure_ascii=False)
+            os.replace(tmp,path)
+        except (OSError,ValueError):
+            with contextlib.suppress(OSError): os.unlink(tmp)
+            raise
+    def read_prune_last(self,nick):
+        """dict ou None (absent, illisible, pas un objet) — jamais d'exception, rien créé. Un enregistrement 'running' dont le processus
+        (pid + starttime) n'existe plus est rendu 'interrupted' (Prune tué : aucun gestionnaire de signal, aucune fin écrite)."""
+        try:
+            with open(self.prune_last_path(nick),encoding='utf-8') as f: rec=json.load(f)
+        except (OSError,ValueError): return None
+        if not isinstance(rec,dict): return None
+        if isinstance(rec.get('message'),str): rec['message']=_rc_text_scrub(rec['message'])
+        if rec.get('state')=='running':
+            pid,st=rec.get('pid'),rec.get('pid_start')
+            alive=isinstance(pid,int) and not isinstance(pid,bool) and 0<pid<2**31 and (st is None or isinstance(st,int))
+            if alive:
+                if st is not None: alive=_mark_alive([pid,st])   # même PID ET même starttime : jamais un PID repris
+                else:   # starttime inconnu à l'écriture (/proc illisible) : existence du processus seule, zombie = mort
+                    try: os.kill(pid,0); alive=_pid_state(pid) not in ('Z','X')
+                    except PermissionError: alive=True
+                    except (OSError,OverflowError): alive=False
+            if not alive: rec['state']='interrupted'
+        return rec
+
     def last_index_date(self,nick):
         """1.0.228 (story 122, revue 3 décision 9 ; revue 4 R4-1) : date (datetime locale) du dernier Index de ce nick, pour dire l'âge de la base tirée par
         le repli « dépôt occupé » : la PLUS RÉCENTE de deux sources, aucune ne suffisant seule — `finished_at` de index-last.json si le dernier Index CLI
@@ -12019,15 +12053,94 @@ class BorgHelper:
             return None
 
     def prune(self,nick,dryrun=False,debug=0):
+        """Prune du nick. 1.0.232 (story 125b) : enregistre le dernier Prune (prune-last.json : running au départ, y compris pour un refus,
+        puis ok/error/refused/interrupted, gain, cause) et alerte Sentry (prune_error) pour un échec ou un refus. Jamais en dry-run.
+        Un échec d'enregistrement donne un [WARN], jamais un autre code."""
+        if dryrun or self.borg.cfgread(nick) is None: return self._prune_run(nick,dryrun,debug,{})   # nick absent du rc : comme avant, rien enregistré
+        info={}; mark=_print_mark(); started=_iso_now(); rec={'nick':nick,'state':'running','started_at':started,'pid':os.getpid(),
+            'pid_start':None,'via':'http' if os.environ.get('BORGHELPER_VIA')=='http' else 'cli'}
+        with contextlib.suppress(OSError,ValueError,PermissionError): rec['pid_start']=_pid_start(os.getpid())
+        try:
+            prev=self.db.read_prune_last(nick) or {}
+            lo=prev.get('last_ok')
+            if prev.get('state')=='ok': lo={k:prev.get(k) for k in ('finished_at','gain','gain_unknown')}
+            if isinstance(lo,dict): rec['last_ok']={k:lo.get(k) for k in ('finished_at','gain','gain_unknown')}
+            lf=self._prune_failure_of(prev)   # l'échec reste dit (« ⚠ Prune en échec ») pendant le Prune suivant, jusqu'au prochain succès
+            if lf: rec['last_failure']=lf
+        except Exception: pass   # enregistrement précédent illisible : seuls le dernier succès et le dernier échec sont perdus
+        self._prune_record(nick,rec)
+        try: ret=self._prune_run(nick,dryrun,debug,info)
+        except BaseException as e:
+            self._prune_finish(nick,rec,mark,info,exc=e)
+            raise
+        self._prune_finish(nick,rec,mark,info,ret=ret)
+        return ret
+
+    @staticmethod
+    def _prune_failure_of(rec):
+        """Dernier échec porté par un enregistrement : lui-même (error, refused, interrupted) ou celui qu'un `running` reportait ; None après un ok."""
+        if not isinstance(rec,dict): return None
+        if rec.get('state') in ('error','refused','interrupted'):
+            return {'state':rec['state'],'finished_at':rec.get('finished_at') or rec.get('started_at'),'code':rec.get('code'),'message':rec.get('message')}
+        lf=rec.get('last_failure') if rec.get('state')=='running' else None
+        return lf if isinstance(lf,dict) else None
+
+    def _prune_record(self,nick,rec):
+        try: self.db.write_prune_last(nick,rec)
+        except Exception as e: printer(f"[WARN] {nick}: résultat de Prune non enregistré ({_etxt(e)})")
+
+    def _prune_finish(self,nick,rec,mark,info,ret=None,exc=None):
+        """Fin de prune() : état final de prune-last.json (ok, error, refused, interrupted) et Sentry prune_error (error, refused).
+        interrupted (Ctrl-C) : alerté par le watcher de borgHelperWWW, comme un Prune tué. Ne lève jamais."""
+        try:
+            code=0; state='ok'; msg=info.get('message') or ''; cmd=None
+            if exc is not None:
+                if isinstance(exc,KeyboardInterrupt) or (isinstance(exc,SystemExit) and exc.code==130): state='interrupted'; code=130
+                elif isinstance(exc,SystemExit):
+                    c=exc.code
+                    if c is None: c=0
+                    elif not isinstance(c,int): msg=msg or str(c); c=1
+                    code=_exit_code(c); state='ok' if code==0 else 'error'
+                else:
+                    code=2 if isinstance(exc,(DbKeyError,DbModeError,DbTamperError,DbCodecError,configparser.Error)) else 1
+                    state='error'; msg=msg or (_etn(exc) if str(exc) else type(exc).__name__)
+            elif isinstance(ret,dict) and ret.get('exitcode',0)!=0:
+                code=_exit_code(ret['exitcode'])
+                if ret.get('annonce'): state='refused'
+                else:
+                    state='error'; cmd=ret.get('cmd','borg prune')
+                    msg=f"{cmd} a échoué : {_rb_errmsg(ret,cmd)}"
+            if state in ('error','refused') and not msg:
+                seen=[l.strip() for l in _print_since(mark) if l.strip() and '[WARN]' not in l]
+                msg=' | '.join(seen[-2:])
+            if state=='interrupted' and not msg: msg='Prune interrompu'
+            out={'nick':nick,'state':state,'started_at':rec['started_at'],'finished_at':_iso_now(),'code':code,'via':rec['via'],
+                 'pid':rec['pid'],'pid_start':rec['pid_start']}
+            if cmd: out['cmd']=cmd
+            if msg: out['message']=msg[:500]
+            if state=='ok': out['gain']=info.get('gain'); out['gain_unknown']=info.get('gain_unknown') if info.get('gain') is None else None
+            else:
+                if rec.get('last_ok'): out['last_ok']=rec['last_ok']
+                out['last_failure']=self._prune_failure_of(out)
+            self._prune_record(nick,out)
+            if state in ('error','refused'):
+                try: cfg=self.borg.cfgread(nick)
+                except (Exception,SystemExit): cfg=None
+                sentry_alert('prune_error',nick,("Prune refusé" if state=='refused' else f"Prune en échec (code {code})")+f" — {nick} : {out.get('message','')}",cfg,
+                             extra={'exitcode':code,'state':state,'started_at':rec['started_at']})
+        except (Exception,SystemExit) as e: printer(f"[WARN] {nick}: résultat de Prune non enregistré ({_etxt(e)})")
+
+    def _prune_run(self,nick,dryrun,debug,info):
         cfg=self.borg.cfgreaded(nick,debug=debug)
         # 1.0.142 : sans filtre, borg prune élaguerait toutes les archives du dépôt, celles des autres hôtes comprises.
         # Retour (pas sys.exit) : Prune -n ALL continue avec les nicks suivants. 1.0.230 : même prédicat avant le lancement d'une chaîne.
         _pp=_prune_rc_problem(cfg)
         if _pp:
-            printer(f"{nick}: {_pp}")
+            printer(f"{nick}: {_pp}"); info['message']=str(_pp)
             return {'exitcode':3,'stdout':[],'stderr':[],'annonce':True}
         if self.borg.repoLocalAbsent(nick):   # 1.0.172 (A60) : avant toute base créée ou verrou ; retour (Prune -n ALL continue)
-            printer(self._borg_fail_msg(nick,'borg prune')); return {'exitcode':2,'stdout':[],'stderr':[],'annonce':True}
+            _m=self._borg_fail_msg(nick,'borg prune'); info['message']=_m[len(nick)+2:] if _m.startswith(f"{nick}: ") else _m
+            printer(_m); return {'exitcode':2,'stdout':[],'stderr':[],'annonce':True}
         # Garantit que cache.db/diff.db sont à jour (migrations auto) avant que Prune n'y touche —
         # Prune ne passait jusqu'ici par aucun ensure_*_db(), contrairement à Bkp/Index/Report.
         # 1.0.200 (story 78, D115) : base existante (sonde 2 s, _READER_WRITE_WAIT ; illisible ou occupée comprise) -> ensure écrivain comme avant (migrations,
@@ -12047,6 +12160,7 @@ class BorgHelper:
             # (jamais « après - mesure précédente du nick », faux sur un dépôt partagé ou Bkp non mesuré). Échec : NULL (gain inconnu),
             # [WARN], le Prune continue. Jamais en --dry-run (rien n'est supprimé, rien n'est mesuré après).
             before=None if dryrun else self._prune_measure_before(nick,debug=debug)
+            if before is None and not dryrun: info['gain_unknown']='before'   # 1.0.232 (story 125b) : cause du gain inconnu
             cmd=['prune']
             for i in list(cfg.keys()):
                 if 'KEEP_DAILY'==i: cmd.extend(['--keep-daily',cfg[i]])
@@ -12074,8 +12188,14 @@ class BorgHelper:
                             self.borg._boex_check_stdout(rbi,nick,'borg info')
                             cst=rbi['stdout'][0].get('cache',{}).get('stats',{})
                             if cst.get('unique_csize') is not None:
+                                # 1.0.232 (story 125b) : gain = avant - après, seul endroit où les deux sont connus ; avant < après (autre écrivain) : inconnu
+                                if before is not None:
+                                    if before>=cst['unique_csize']: info['gain']=before-cst['unique_csize']; info.pop('gain_unknown',None)
+                                    else: info['gain_unknown']='concurrent'
                                 self.db.store_repo_stats(nick,'prune',cst['unique_csize'],cst.get('total_size'),cst.get('total_csize'),before_unique_csize=before)
-                        except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError): pass
+                            elif before is not None: info['gain_unknown']='after'
+                        except (RuntimeError,KeyError,TypeError,IndexError,AttributeError,ValueError):
+                            if before is not None: info['gain_unknown']='after'
                     # 1.0.172 (revue story 35) : borg prune en échec (>= 2, ou tué : < 0) -> SON résultat (avant : celui de compact,
                     # code 0 si compact réussissait) ; « cmd » : commande citée par le message de main
                     if not _borg_ok(rp): return dict(rp,cmd='borg prune')
@@ -15284,7 +15404,7 @@ class BorgHelper:
         """Lecture seule, jamais borg. borg : _borg_leftovers du dossier personnel (pwd par défaut : celui qu'utilise
         borg lancé par boex, sans HOME) contre les BORG_REPO du rc — dépôts disparus, et (1.0.161) anciens dépôts recréés
         au même chemin (autre identifiant dans <dépôt>/config). borgHelper : fichiers de CACHE_DIR au préfixe du rc,
-        de forme connue (_BH_ORPHAN_RE), qu'AUCUN nick actuel ne produit (base par nick ou DB_NAME, index-last par nick,
+        de forme connue (_BH_ORPHAN_RE), qu'AUCUN nick actuel ne produit (base par nick ou DB_NAME, index-last et prune-last par nick,
         verrous par dépôt : dépôts et DB_NAME partagés gardés) ; verrou tenu par un processus vivant jamais proposé.
         BORGHELPERC_CLEANUP_HOME (env) : autre dossier à scruter (le selftest y met un dossier vide : jamais les vraies
         entrées de l'utilisateur). Rend {'borg':[…], 'bh':[{'path','size','kind':'history'|'regen'}]}."""
@@ -17036,7 +17156,7 @@ _FOG_WL={'borgHelper':{
     '_atomic_write_rc|os.open':(1,'dossier du rc (fsync)'),
     '_rc_check|open':(2,'rc de la CLI : octets puis texte (story 96, jamais une base)'),
     'BorgHelperDB._set_pid_lock|open':(1,'verrou PID (temporaire)'), 'BorgHelperDB._lock_holder|open':(1,'verrou PID'),
-    'BorgHelperDB.write_index_last|os.open':(1,'index-last.json (temporaire)'), 'BorgHelperDB.read_index_last|open':(1,'index-last.json'),
+    'BorgHelperDB.write_index_last|os.open':(1,'index-last.json (temporaire)'), 'BorgHelperDB.read_index_last|open':(1,'index-last.json'), 'BorgHelperDB.write_prune_last|os.open':(1,'prune-last.json (temporaire)'), 'BorgHelperDB.read_prune_last|open':(1,'prune-last.json'),
     'BorgHelperDB._acquire_pid_lock_excl|open':(1,'verrou PID (temporaire)'), 'BorgHelperDB._acquire_pid_lock_excl|os.open':(1,'verrou PID'),
     'BorgHelperDB._release_own_lock|open':(1,'verrou PID'), 'BorgHelperDB.set_index_pending_lock|open':(1,'index-pending.lock'),
     'BorgHelperDB.repo_lock_holders|open':(1,'lock.roster d\'un dépôt borg'),
@@ -25911,7 +26031,7 @@ def codec_selftest(pattern=None,list_only=False):
         check("SENTRY_ALERTS : analyse (liste, 'all', casse, valeurs inconnues ignorées, absent = aucune)",
               lambda: _sentry_alert_kinds({'SENTRY_ALERTS':'bkp_error'})=={'bkp_error'}
                       and _sentry_alert_kinds({'SENTRY_ALERTS':' Overdue , BKP_ERROR x'})=={'overdue','bkp_error'}
-                      and _sentry_alert_kinds({'SENTRY_ALERTS':'all'})=={'bkp_error','overdue','storage','long'}
+                      and _sentry_alert_kinds({'SENTRY_ALERTS':'all'})=={'bkp_error','overdue','storage','long','prune_error'}
                       and _sentry_alert_kinds({'SENTRY_ALERTS':'Long, overdue'})=={'long','overdue'}
                       and _sentry_alert_kinds({'SENTRY_ALERTS':'Storage'})=={'storage'}
                       and _sentry_alert_kinds({})==set() and _sentry_alert_kinds(None)==set()
@@ -29788,8 +29908,11 @@ fail()
                         try: ok=ok and set(json.loads(out))=={'error'} and want in json.loads(out)['error']
                         except ValueError: ok=False
                     if not ok: bad[f"{lbl} {nick}"]=(code,o[-220:])
-            cache=os.path.join(d,'cache'); made=[f for f in (os.listdir(cache) if os.path.isdir(cache) else ()) if '-za-' in f]
-            if made: bad['fichiers za']=made
+            cache=os.path.join(d,'cache'); made=[f for f in (os.listdir(cache) if os.path.isdir(cache) else ()) if '-za-' in f and not f.endswith('-prune-last.json')]
+            if made: bad['fichiers za']=made   # 1.0.232 (story 125b) : seul le dernier Prune (refusé) est enregistré — jamais une base
+            try: pl=json.load(open(os.path.join(cache,'rc-za-prune-last.json')))
+            except (OSError,ValueError): pl={}
+            if (pl.get('state'),pl.get('code'))!=('refused',2) or 'dépôt absent' not in pl.get('message',''): bad['prune-last za']=pl
             if not os.listdir(os.path.join(d,'dest'))==[]: bad['dest']=os.listdir(os.path.join(d,'dest'))
             if bad: print(f"  {bad}")
             return not bad
@@ -36001,12 +36124,131 @@ print(json.dumps(dict(pw=pw)))
                 fake.prune_rc[0]=prc; fake.compact_rc[0]=crc; seen.clear()
                 with mock.patch.object(b.borg,'boex',fake): r=_wk_run(lambda: b.prune('pn'))
                 ret=r[2] if isinstance(r[2],dict) else {}
-                left=sorted(os.listdir(os.path.join(d2,'cache')))
+                left=sorted(f for f in os.listdir(os.path.join(d2,'cache')) if 'prune-last' not in f)   # 1.0.232 : le dernier Prune est enregistré, jamais une base
                 res[lbl]=(ret.get('exitcode')==2 and ret.get('cmd')==cmd and seen==['info','prune','compact'] and left==[],ret.get('exitcode'),seen,left)
             ok=all(v[0] for v in res.values())
             if not ok: print(f"  {res}")
             return ok
         check("Prune sans base, dépôt injoignable : échec de borg dit, code 2, aucune base créée",_s78_prune_unreachable)
+        def _p125b_prune_last():
+            """Story 125b : dernier Prune par nick (prune-last.json), borg simulé et Sentry simulé. Matrice : succès (gain avant - après), gain
+            inconnu (mesure d'avant en échec ; avant < après : concurrent ; mesure d'après en échec), échec de borg prune (code, commande, raison,
+            Sentry une fois, dernier succès gardé), refus (KEEP_*/GLOB_ARCH code 3, dépôt absent code 2 : refusé, raison, Sentry une fois), Ctrl-C
+            (interrupted, relancé, pas de Sentry de borgHelper), dry-run (rien écrit), enregistrement 'running' pendant le Prune (pid), PID mort ou
+            repris lu interrupted, écriture ratée = [WARN] sans autre code, fichier illisible = None, fichier jetable reconnu, ancienne base sans le fichier."""
+            d,b,fake,seen=_s78_prune_env('p125b'); res={}; al=[]; alfull=[]
+            infos=[]; during=[]
+            def boex(nick,args,debug=0,**k):
+                if args[0]=='info' and infos:
+                    v=infos.pop(0)
+                    if v is None: return {'exitcode':2,'stdout':[],'stderr':['info en échec']}
+                    return {'exitcode':0,'stdout':[{'cache':{'stats':{'unique_csize':v,'total_size':2,'total_csize':3}}}],'stderr':[]}
+                if args[0]=='prune': during.append(b.db.read_prune_last(nick))
+                return fake(nick,args,debug)
+            def run(nick='pe',**kw):
+                al.clear(); alfull.clear(); during.clear(); seen.clear(); fake.prune_rc[0]=kw.pop('prc',0); fake.compact_rc[0]=0
+                infos[:]=kw.pop('infos',[200,111])
+                with mock.patch.object(b.borg,'boex',boex),mock.patch.dict(globals(),{'sentry_alert':lambda *a,**k: (al.append((a[0],a[1])),alfull.append((a,k)))}):
+                    o=_wk_run(lambda: b.prune(nick,**kw))
+                return o,b.db.read_prune_last(nick)
+            o,r=run()
+            res['succès']=(r and r.get('state')=='ok' and r.get('gain')==89 and r.get('gain_unknown') is None and r.get('code')==0 and r.get('via')=='cli'
+                           and r.get('finished_at') and not al and o[1] is None,r)
+            res['en cours pendant borg prune']=(len(during)==1 and during[0] and during[0].get('state')=='running' and during[0].get('pid')==os.getpid()
+                                                 and during[0].get('started_at')==r.get('started_at'),during)
+            ok1=r
+            for lbl,infs,cause in (('avant en échec',[None,111],'before'),('avant < après',[100,111],'concurrent'),('après en échec',[200,None],'after')):
+                o,r=run(infos=infs)
+                res[lbl]=(r.get('state')=='ok' and r.get('gain') is None and r.get('gain_unknown')==cause and not al,r)
+            o,r=run(prc=2)
+            res['échec borg prune']=(r.get('state')=='error' and r.get('code')==2 and r.get('cmd')=='borg prune' and 'Connection closed' in r.get('message','')
+                                     and al==[('prune_error','pe')] and o[2].get('exitcode')==2
+                                     and (r.get('last_ok') or {}).get('gain')==None and (r.get('last_ok') or {}).get('finished_at'),r,al)
+            o,r=run()   # un succès (gain 89) puis un échec : dernier succès gardé
+            o,r=run(prc=2)
+            res['dernier succès gardé']=((r.get('last_ok') or {}).get('gain')==89 and (r.get('last_ok') or {}).get('finished_at'),r)
+            o,r=run(prc=1)
+            res['code 1 de borg = succès']=(r.get('state')=='ok' and not al and 'last_ok' not in r,r,al)
+            with mock.patch.dict(globals(),{'_prune_rc_problem':lambda c:'aucune clé KEEP_* — Prune impossible'}):
+                o,r=run()
+            res['refus KEEP_*']=(r.get('state')=='refused' and r.get('code')==3 and 'KEEP_' in r.get('message','') and al==[('prune_error','pe')]
+                                 and o[2].get('exitcode')==3 and seen==[] and infos==[200,111]
+                                 and len(alfull)==1 and 'Prune refusé' in alfull[0][0][2] and 'KEEP_' in alfull[0][0][2] and hasattr(alfull[0][0][3],'get')
+                                 and alfull[0][0][3].get('BORG_REPO')==os.path.join(d,'repo'),r,list(al),list(seen))
+            with mock.patch.object(b.borg,'repoLocalAbsent',lambda n: True):
+                o,r=run()
+            res['refus dépôt absent']=(r.get('state')=='refused' and r.get('code')==2 and 'dépôt absent' in r.get('message','') and al==[('prune_error','pe')] and seen==[] and 'prune' not in seen and infos==[200,111],r,al,seen)
+            def kbd(nick,args,debug=0,**k):
+                if args[0]=='prune': raise KeyboardInterrupt()
+                return fake(nick,args,debug)
+            al.clear()
+            with mock.patch.object(b.borg,'boex',kbd),mock.patch.dict(globals(),{'sentry_alert':lambda *a,**k: al.append((a[0],a[1]))}):
+                try: b.prune('pe'); raised=False
+                except KeyboardInterrupt: raised=True
+            r=b.db.read_prune_last('pe')
+            res['Ctrl-C']=(raised and r.get('state')=='interrupted' and r.get('code')==130 and not al and not os.path.exists(b.db._priority_holder_path('pe')),r,al)
+            def sx(nick,args,debug=0,**k):
+                if args[0]=='prune': sys.exit(130)
+                return fake(nick,args,debug)
+            with mock.patch.object(b.borg,'boex',sx):
+                try: b.prune('pe'); raised=False
+                except SystemExit as e: raised=e.code==130
+            r=b.db.read_prune_last('pe'); res['SystemExit 130']=(raised and r.get('state')=='interrupted',r)
+            # échec reporté (last_failure) pendant le Prune suivant, jusqu'au prochain succès
+            o,r=run(prc=2); lf0=(r or {}).get('last_failure')
+            o,r=run(); lf_run=(during[0] or {}).get('last_failure') if during else None
+            res['last_failure : l\'échec précédent est reporté par le running, absent après un ok']=(
+                (lf0 or {}).get('state')=='error' and (lf0 or {}).get('code')==2 and (lf_run or {}).get('state')=='error' and r.get('state')=='ok' and 'last_failure' not in r,lf0,lf_run,r)
+            # SystemExit(1) / SystemExit(0) / DbKeyError / RuntimeError levés DANS _prune_run, et message de repli (_print_since)
+            for lbl,exc,want in (('sys.exit(1)',SystemExit(1),('error',1)),('sys.exit(0)',SystemExit(0),('ok',0)),('DbKeyError',DbKeyError('clé'),('error',2)),
+                                 ('RuntimeError',RuntimeError('boum'),('error',1))):
+                al.clear()
+                with mock.patch.object(b,'_prune_run',side_effect=exc),mock.patch.dict(globals(),{'sentry_alert':lambda *a,**k: al.append((a[0],a[1]))}):
+                    try: b.prune('pe'); got='rien'
+                    except BaseException as e: got=type(e)
+                r=b.db.read_prune_last('pe') or {}
+                res['levée dans _prune_run : '+lbl]=((r.get('state'),r.get('code'))==want and got==type(exc) and (al==[('prune_error','pe')])==(want[0]=='error'),r,got,al)
+            def _fallback(nick,dryrun,debug,info):
+                printer('pe: raison de repli'); return {'exitcode':2,'stdout':[],'stderr':[],'annonce':True}
+            with mock.patch.object(b,'_prune_run',_fallback): b.prune('pe')
+            r=b.db.read_prune_last('pe') or {}
+            res['message de repli (_print_since)']=(r.get('state')=='refused' and 'raison de repli' in r.get('message',''),r)
+            with mock.patch.dict(os.environ,{'BORGHELPER_VIA':'http'}): o,r=run()
+            res['via http']=(r.get('via')=='http',r)
+            # nick absent du rc : comme avant (code 3, rien enregistré)
+            o1=_wk_run(lambda: b.prune('inconnu')); o2=_wk_run(lambda: b._prune_run('inconnu',False,0,{}))
+            res['nick inconnu : même sortie qu\'avant, aucun fichier']=(o1[1]==o2[1] and o1[1] is not None and o1[0]==o2[0] and not os.path.exists(b.db.prune_last_path('inconnu')),o1[:2],o2[:2])
+            # cleanup_scan : prune-last.json d'un nick retiré proposé, celui d'un nick actuel gardé
+            gone=os.path.join(b.db.cache_dir,f"{b.db.db_prefix}-gone-prune-last.json"); open(gone,'w').write('{}')
+            hm=os.path.join(d,'home'); os.makedirs(hm,exist_ok=True)
+            cs=b.cleanup_scan(home=hm); paths=[x['path'] for x in cs['bh']]
+            res['cleanup_scan : orphelin proposé, nick actuel gardé']=(gone in paths and b.db.prune_last_path('pe') not in paths and os.path.exists(b.db.prune_last_path('pe')),paths)
+            os.unlink(gone)
+            os.unlink(b.db.prune_last_path('pe')); o,r=run(dryrun=True,infos=[])
+            res['dry-run']=(r is None and not os.path.exists(b.db.prune_last_path('pe')) and not al,r)
+            # PID mort, PID repris, vivant
+            pth=b.db.prune_last_path('pd'); me=os.getpid(); st=_pid_start(me)
+            pc=subprocess.Popen([sys.executable,'-c','pass']); pc.wait()
+            for lbl,pid,pst,want in (('vivant',me,st,'running'),('vivant sans starttime',me,None,'running'),('PID mort',pc.pid,1,'interrupted'),('PID repris',me,(st or 0)+7,'interrupted'),
+                                     ('PID absurde',-5,None,'interrupted'),('PID texte','x',None,'interrupted')):
+                with open(pth,'w') as f: json.dump({'state':'running','pid':pid,'pid_start':pst,'started_at':'2026-12-12T10:00:00+01:00'},f)
+                got=(b.db.read_prune_last('pd') or {}).get('state'); res['lecture '+lbl]=(got==want,got)
+            with open(pth,'w') as f: f.write('{pas du json')
+            res['illisible']=(b.db.read_prune_last('pd') is None and b.db.read_prune_last('inconnu') is None,)
+            with open(pth,'w') as f: f.write('[1]')
+            res['pas un objet']=(b.db.read_prune_last('pd') is None,)
+            res['jetable']=(all(_BH_ORPHAN_RE.search('-'+x) for x in ('x-prune-last.json','x-prune-last.json.123.tmp')),)
+            with mock.patch.object(b.db,'write_prune_last',side_effect=OSError('disque plein')):
+                o,r=run(nick='pe')
+            res['écriture ratée']=(o[1] is None and o[2].get('exitcode')==0 and o[0].count('[WARN] pe: résultat de Prune non enregistré')>=1,o[0][-300:])
+            um=os.umask(0)
+            try: b.db.write_prune_last('pm',{'state':'ok'}); mode=stat.S_IMODE(os.stat(b.db.prune_last_path('pm')).st_mode)
+            finally: os.umask(um)
+            res['mode 0600']=(mode==0o600,oct(mode))
+            ok=all(v[0] for v in res.values())
+            if not ok: print(f"  {{'125b': {[(k,v) for k,v in res.items() if not v[0]]}}}")
+            return ok
+        check("dernier Prune (125b) : prune-last.json — succès et gain, gain inconnu, échec, refus, Ctrl-C, dry-run, PID mort ou repris, écriture ratée, Sentry une fois",_p125b_prune_last)
         def _s78_prune_existing():
             """D115 base existante : Prune réussi, diff.db au palier 10 (ancien schéma) et cache.db présentes -> diff.db migrée (version
             courante), archive disparue purgée (a), gardée (b) ; cache du nick vidé (pe, pe:prune), cache.db mise à jour (version de
@@ -43431,13 +43673,13 @@ def _sentry_capture(e,nick):
     except Exception: return False
     finally: _clear_exc_frames(e)   # 1.0.182 (story 48, revue 2) : Dedupe garde l'exception -> ses connexions libérables
 
-_SENTRY_ALERT_KINDS=('bkp_error','overdue','storage','long')   # storage : 1.0.209 (story 87b), stockage presque plein (franchissement) ; long : 1.0.228 (story 122, revue 3 décision 7), Bkp vivant anormalement long (borgHelperWWW 1.39.0)
+_SENTRY_ALERT_KINDS=('bkp_error','overdue','storage','long','prune_error')   # storage : 1.0.209 (story 87b), stockage presque plein (franchissement) ; long : 1.0.228 (story 122, revue 3 décision 7), Bkp vivant anormalement long (borgHelperWWW 1.39.0)
 
 def _sentry_alert_kinds(cfg):
     """SENTRY_ALERTS du nick (rc, [DEFAULT] hérité) -> ensemble de types d'alerte actifs. Liste séparée par
     des virgules/espaces : bkp_error (sauvegarde en échec), overdue (dernière sauvegarde plus vieille que
     MAX_AGE_BKP), storage (1.0.209 : stockage presque plein, au franchissement), long (1.0.228, story 122 : Bkp vivant en cours depuis plus de
-    4 x BKP_STATUS_TIMEOUT, niveau warning — ni un échec ni un retard) ; 'all' = les quatre ; absent/vide/'none' = aucune
+    4 x BKP_STATUS_TIMEOUT, niveau warning — ni un échec ni un retard), prune_error (1.0.232, story 125b : Prune en échec, refusé ou interrompu) ; 'all' = tous ; absent/vide/'none' = aucune
     (défaut). Valeur inconnue ignorée."""
     raw=(cfg.get('SENTRY_ALERTS','') if cfg is not None else '') or ''
     toks={t.strip().lower() for t in re.split(r'[,\s]+',raw) if t.strip()}
