@@ -27,7 +27,7 @@ last-authentik [-V] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E E
                [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ] [-s SECTION]
 ```
 
-Les options de filtre sont répétables. `-f` affiche l'événement complet en JSON. `-V` affiche la version.
+Les options de filtre sont répétables. `-f` affiche l'événement complet en JSON. `-l N` limite le nombre de lignes (`-l 0` = sans limite, remplace `event_limit`). `-V` affiche la version.
 
 ### Codes de sortie
 

@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.10"
+__version__ = "2.1.11"
 
 def parse_date(date_str):
     return datetime.strptime(date_str, "%Y-%m-%d")
@@ -124,7 +124,7 @@ if args.brand:
     brands      = [b.lower() for b in args.brand]
 if args.exclude_brand:
     nobrands    = [b.lower() for b in args.exclude_brand]
-if args.limit:
+if args.limit is not None:
     limit=args.limit
 
 if args.no_exclude_config:

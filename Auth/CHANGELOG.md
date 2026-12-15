@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.11 — -l 0 = sans limite — 2026-12-15
+
+- **`-l 0`** : affiche tout ; était ignoré (0 pris pour « absent ») et `event_limit` de la configuration s'appliquait.
+
 ## last-authentik 2.1.10 — -h/-V sans configuration, dsn par section — 2026-12-15
 
 - **`-h`/`-V`** : fonctionnent sans `~/.authentikrc` (la configuration est lue après les options ; sortait avant en code 4). Message « No config file » envoyé sur stderr.
