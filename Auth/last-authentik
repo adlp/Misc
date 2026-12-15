@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 # 🕰️ Instants --since/--until (heure locale)
 
@@ -185,12 +185,14 @@ def footer():
         return
     base = {'ordering': '-created', 'page_size': 1}
     data = ak.api_get(cfg, cfg.query_event, params=base, soft=True)
-    count = ((data or {}).get('pagination') or {}).get('count') if isinstance(data, dict) else None
+    pagination = data.get('pagination') if isinstance(data, dict) else None
+    count = pagination.get('count') if isinstance(pagination, dict) else None
     if not isinstance(count, int) or count < 1:
         return
     data = ak.api_get(cfg, cfg.query_event, params={**base, 'page': count}, soft=True)
-    results = data.get('results') if isinstance(data, dict) else None
-    oldest = ak.parse_created(results[0].get('created')) if results and isinstance(results[0], dict) else None
+    lp = ak.list_page(data)
+    results = lp[0] if lp else None
+    oldest = ak.parse_created(results[0].get('created')) if results else None
     if oldest is None:
         return
     local = oldest.astimezone()
@@ -273,7 +275,7 @@ class Active:
                 self.by_name = {}
                 for s in self.sessions:
                     self.by_name.setdefault(ak.session_names(cfg, s)[0].lower(), []).append(s)
-            mine = self.by_name.get((user.get('username') or '').lower(), [])
+            mine = self.by_name.get((ak.as_text(user.get('username')) or '').lower(), [])
         return [ak.parse_created(s.get('last_used')) for s in mine]
 
 active = Active()
@@ -305,9 +307,9 @@ page = 1
 shown = 0
 done = False
 while not done:
-    data = ak.api_get(cfg, cfg.query_event, params={**params, 'page': page})
-    for event in data.get('results', []):
-        action = (event.get('action') or '').lower()
+    events, next_page = ak.fetch_event_page(cfg, params, page)
+    for event in events:
+        action = (ak.as_text(event.get('action')) or '').lower()
         if action not in ('login', 'logout'):
             continue
         created = ak.parse_created(event.get('created'))
@@ -339,7 +341,7 @@ while not done:
             continue
         if args.date_max and datetime.strptime(event['created'][:10], "%Y-%m-%d") > args.date_max:
             continue
-        if not ak.event_selected(flt, event, username, brand, client_ip, event.get('action') or ''):
+        if not ak.event_selected(flt, event, username, brand, client_ip, ak.as_text(event.get('action')) or ''):
             continue
         if hide and ak.event_hidden(cfg, username, brand):
             continue
@@ -357,9 +359,8 @@ while not done:
             print(json.dumps(event, indent=2))
         shown += 1
 
-    pagination = data.get("pagination", {})
-    if pagination.get("next") and not done:
-        page = pagination["next"]
+    if next_page and not done:
+        page = next_page
     else:
         break
 footer()

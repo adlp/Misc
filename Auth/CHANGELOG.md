@@ -1,5 +1,13 @@
 # Changelog — Auth
 
+## authentik-ctl 1.1.2 / last-authentik 3.0.1 — événements robustes aux réponses inattendues — 2026-12-15
+
+- Pages d'événements de forme inattendue (`results` null ou pas une liste d'objets, `pagination` pas un objet, corps liste) : `Réponse inattendue (événements, page N)`, code 5, au lieu d'une trace Python (`authentik-ctl events`, `last-authentik` tous modes).
+- Champs d'un type inattendu (`action`, `client_ip`, `username`, `email`, nom du brand non textes ; `brand` pas un objet) : convertis en texte à l'affichage et aux filtres au lieu d'une trace Python. Même chose pour les champs des sessions et des comptes lus pour elles (`last_used`, `expires`, `last_ip`, `username`, `email`).
+- `created` illisible avec `--date-min`/`--date-max` : événement écarté (comme un `created` absent) au lieu d'une trace Python.
+- `last-authentik` : pied `authentik begins` omis si la pagination ou la dernière page sont de forme inattendue.
+- Données valides : sortie inchangée (comparée à la version précédente sur les jeux de test).
+
 ## authentik-ctl 1.1.1 — disable-user / enable-user robustes aux pannes — 2026-12-15
 
 - Erreur réseau sur le `PATCH` d'un compte : le compte est relu au lieu d'arrêter à l'aveugle ; appliqué = fait (filet des sessions compris), non appliqué = échec et compte suivant, illisible = code 3.

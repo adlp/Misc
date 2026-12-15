@@ -31,6 +31,11 @@ def parse_uuid(value):
     except ValueError:
         raise argparse.ArgumentTypeError(f"uuid de session invalide : {value!r}")
 
+def as_text(value):
+    """Champ texte d'une réponse de l'API : tel quel si chaîne, None si absent, sinon converti
+    (un nombre, une liste… à la place d'une chaîne ne doit pas faire planter l'affichage)."""
+    return value if isinstance(value, str) or value is None else str(value)
+
 def newGet(dico: dict, path: str, default=None, split=","):
     """
     Récupère une valeur dans un dictionnaire imbriqué en suivant un chemin de clés séparées par des virgules.
@@ -208,8 +213,8 @@ def session_names(cfg, sess):
     """(nom d'utilisateur, email en minuscules, ip) d'une session."""
     upk = sess.get('user')
     info = user_info(cfg, upk)
-    username = info.get('username') or (f'#{upk}' if upk is not None else 'None')
-    return username, (info.get('email') or '').lower(), sess.get('last_ip') or 'None'
+    username = as_text(info.get('username')) or (f'#{upk}' if upk is not None else 'None')
+    return username, (as_text(info.get('email')) or '').lower(), as_text(sess.get('last_ip')) or 'None'
 
 def session_line(sess, username, ip):
     ua = sess.get('user_agent') or {}
@@ -219,7 +224,7 @@ def session_line(sess, username, ip):
     uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
     geo = sess.get('geo_ip') or {}
     geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
-    return f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
+    return f"{username[:20]:20} {ip[:15]:15} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
 def fetch_sessions(cfg, soft=False):
     """Toutes les sessions authentifiées, la plus récemment utilisée d'abord.
@@ -646,7 +651,8 @@ def event_params(cfg, flt):
 
 def event_brand(event):
     """brand affiché : "Brand authentik.santeol.com" → "authentik.santeol.com", "Default brand" → "Default"."""
-    brand=(event.get('brand') or {}).get('name') or 'None'
+    b=event.get('brand')
+    brand=as_text(b.get('name') if isinstance(b, dict) else None) or 'None'
     if brand=="Default brand":
         brand="Default"
     elif ' ' in brand:
@@ -685,15 +691,15 @@ def event_fields(event, attempted=False):
     """(username en minuscules ou 'None', brand affiché, client_ip ou 'None', action) d'un événement.
     attempted : nom saisi (context.username) d'abord — un login_failed sur un nom inconnu,
     et tout login_failed en 2024.2, porte dans `user` l'utilisateur anonyme de la requête."""
-    client_ip=event.get('client_ip','None')
+    client_ip=as_text(event.get('client_ip','None'))
     if client_ip == None:
         client_ip='None'
-    username=(attempted and newGet(event,'context,username')) or newGet(event,'user,username')
+    username=as_text((attempted and newGet(event,'context,username')) or newGet(event,'user,username'))
     if username == None:
         username= 'None'
     else:
         username=username.lower()
-    return username, event_brand(event), client_ip, event.get('action') or ''
+    return username, event_brand(event), client_ip, as_text(event.get('action')) or ''
 
 def event_selected(flt, event, username, brand, client_ip, action):
     """Vrai si l'événement passe les filtres locaux flt (dont l'exclusion nouseractip)."""
@@ -717,7 +723,7 @@ def event_selected(flt, event, username, brand, client_ip, action):
         return False
     if flt.nousernames and username.lower() in flt.nousernames:
         return False
-    email=(newGet(event,'user,email') or '').lower()
+    email=(as_text(newGet(event,'user,email')) or '').lower()
     if flt.emails and not email in flt.emails:
         return False
     if flt.noemails and email in flt.noemails:
@@ -727,6 +733,25 @@ def event_selected(flt, event, username, brand, client_ip, action):
 def event_hidden(cfg, username, brand):
     """Vrai si la clé hideuser masque cet utilisateur sur ce brand (`utilisateur%brand`, sans casse)."""
     return f'{username}%{brand}'.lower() in cfg.hideuser
+
+def fetch_event_page(cfg, params, page):
+    """(événements, page suivante ou 0) d'une page d'événements ; forme inattendue : code 5."""
+    data = api_get(cfg, cfg.query_event, params={**params, 'page': page})
+    lp = list_page(data)
+    if lp is None:
+        print(f"Réponse inattendue (événements, page {page}) : {str(data)[:300]}", file=sys.stderr)
+        sys.exit(5)
+    return lp
+
+def created_day(event):
+    """Jour (datetime à minuit) des 10 premiers caractères de `created`, None si absent ou illisible."""
+    created = event.get('created')
+    if not isinstance(created, str):
+        return None
+    try:
+        return datetime.strptime(created[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
 
 def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=True, render=raw_line,
                 since=None, until=None, params=None, attempted=False):
@@ -741,16 +766,14 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
     shown=0       # lignes affichées
     done=False    # limite atteinte ou date_min/since dépassée
     while not done:
-        data = api_get(cfg, cfg.query_event, params={**params, 'page': page})
-        events = data.get('results', [])
+        events, next_page = fetch_event_page(cfg, params, page)
 
         # 🔍 Filtrage
         for event in events:
             if date_min or date_max:
-                created = event.get("created")
-                if not created:
+                event_date = created_day(event)
+                if event_date is None:
                     continue
-                event_date = datetime.strptime(created[:10], "%Y-%m-%d")
                 # tri -created : tous les suivants sont plus anciens → fin
                 if date_min and event_date < date_min:
                     done=True
@@ -782,8 +805,7 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
                 print(json.dumps(event, indent=2))
             shown+=1
 
-        pagination=data.get("pagination",{})
-        if pagination.get("next") and not done:
-            page=pagination["next"]
+        if next_page and not done:
+            page=next_page
         else:
             break
