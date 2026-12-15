@@ -12,14 +12,22 @@ from datetime import datetime
 import ipaddress
 import os
 import sys
+import uuid
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 def parse_date(date_str):
     try:
         return datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
         raise argparse.ArgumentTypeError(f"date invalide : {date_str!r} (attendu AAAA-MM-JJ)")
+
+def parse_uuid(value):
+    """uuid de session, normalisé ; refuse toute autre chaîne (elle irait dans le chemin du DELETE)."""
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"uuid de session invalide : {value!r}")
 
 def newGet(dico: dict, path: str, default=None, split=","):
     """
@@ -39,6 +47,8 @@ def newGet(dico: dict, path: str, default=None, split=","):
 parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
 parser.add_argument('-S','--sessions', help='Lister les sessions authentifiées au lieu des événements (filtres : -u -U -e -E --ip --exclude-ip -l -f)',action='store_true')
+parser.add_argument('-R','--revoke', help='Révoquer la session d’uuid donné (répétable ; confirmation sauf -y)',action='append',type=parse_uuid,metavar='UUID')
+parser.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
 parser.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
 parser.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
@@ -57,6 +67,19 @@ parser.add_argument("--date-min", type=parse_date, help="Date de début, incluse
 parser.add_argument("--date-max", type=parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
+if args.revoke:
+    bad = [o for o, v in (('-S', args.sessions), ('-a', args.action), ('-A', args.exclude_action),
+                         ('-u', args.username), ('-U', args.exclude_username), ('-e', args.email),
+                         ('-E', args.exclude_email), ('-b', args.brand), ('-B', args.exclude_brand),
+                         ('-C', args.no_exclude_config), ('-i', args.id), ('--ip', args.ip),
+                         ('--exclude-ip', args.noip), ('-l', args.limit is not None),
+                         ('--date-min', args.date_min), ('--date-max', args.date_max)) if v]
+    if bad:
+        parser.error(f"{', '.join(bad)} : sans objet avec -R/--revoke")
+    if not args.yes and not sys.stdin.isatty():
+        parser.error("-R/--revoke hors terminal : confirmer par -y/--yes")
+elif args.yes:
+    parser.error("-y/--yes : seulement avec -R/--revoke")
 if args.sessions:
     bad = [o for o, v in (('-a', args.action), ('-A', args.exclude_action), ('-b', args.brand),
                          ('-B', args.exclude_brand), ('-C', args.no_exclude_config), ('-i', args.id),
@@ -197,6 +220,16 @@ def api_get(path, params=None, soft=False):
         print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
         sys.exit(5)
 
+def api_request(method, path):
+    """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3."""
+    try:
+        return requests.request(method, f"{url}{path}", headers=headers, timeout=timeout)
+    except requests.RequestException as e:
+        if dsn:
+            sentry_sdk.capture_exception(e)
+        print(f"Erreur réseau : {e}", file=sys.stderr)
+        sys.exit(3)
+
 users_cache = {}
 users_warned = False
 
@@ -213,6 +246,65 @@ def user_info(pk):
         users_cache[pk] = d
     return users_cache[pk]
 
+def session_names(sess):
+    """(nom d'utilisateur, email en minuscules, ip) d'une session."""
+    upk = sess.get('user')
+    info = user_info(upk)
+    username = info.get('username') or (f'#{upk}' if upk is not None else 'None')
+    return username, (info.get('email') or '').lower(), sess.get('last_ip') or 'None'
+
+def session_line(sess, username, ip):
+    ua = sess.get('user_agent') or {}
+    browser = newGet(ua, 'user_agent,family') or ''
+    major = newGet(ua, 'user_agent,major')
+    osname = newGet(ua, 'os,family') or ''
+    uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
+    geo = sess.get('geo_ip') or {}
+    geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
+    return f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
+
+def revoke_sessions():
+    """-R : révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
+    Code 0 si toutes sont révoquées, 1 sinon (refusée, introuvable, échec)."""
+    failed = 0
+    for sid in dict.fromkeys(args.revoke):
+        r = api_request('GET', f"{query_authsess}{sid}/")
+        if r.status_code == 404:
+            print(f"{sid} : session introuvable", file=sys.stderr)
+            failed += 1
+            continue
+        try:
+            sess = r.json() if r.status_code == 200 else None
+        except ValueError:
+            sess = None
+        if not isinstance(sess, dict):
+            print(f"{sid} : lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+            failed += 1
+            continue
+        username, _, ip = session_names(sess)
+        print(session_line(sess, username, ip))
+        if args.full:
+            print(json.dumps(sess, indent=2))
+        if not args.yes:
+            try:
+                answer = input("Révoquer cette session ? [o/N] ")
+            except EOFError:
+                answer = ''
+            except KeyboardInterrupt:
+                print("\nInterrompu : rien d'autre n'est révoqué.", file=sys.stderr)
+                sys.exit(1)
+            if answer.strip().lower() not in ('o', 'oui', 'y', 'yes'):
+                print(f"{sid} : non révoquée")
+                failed += 1
+                continue
+        r = api_request('DELETE', f"{query_authsess}{sid}/")
+        if r.status_code in (200, 202, 204):
+            print(f"{sid} : révoquée")
+        else:
+            print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+            failed += 1
+    sys.exit(1 if failed else 0)
+
 def list_sessions():
     """-S : sessions authentifiées, la plus récemment utilisée d'abord.
     Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
@@ -227,11 +319,7 @@ def list_sessions():
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
     shown = 0
     for sess in sessions:
-        upk = sess.get('user')
-        info = user_info(upk)
-        username = info.get('username') or (f'#{upk}' if upk is not None else 'None')
-        email = (info.get('email') or '').lower()
-        ip = sess.get('last_ip') or 'None'
+        username, email, ip = session_names(sess)
         if usernames and not username.lower() in usernames:
             continue
         if nousernames and username.lower() in nousernames:
@@ -246,17 +334,13 @@ def list_sessions():
             continue
         if limit and shown >= limit:
             break
-        ua = sess.get('user_agent') or {}
-        browser = newGet(ua, 'user_agent,family') or ''
-        major = newGet(ua, 'user_agent,major')
-        osname = newGet(ua, 'os,family') or ''
-        uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
-        geo = sess.get('geo_ip') or {}
-        geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
-        print(f"{username[:20]:20} {ip[:15]:15} {(sess.get('last_used') or '')[:19]:19} → {(sess.get('expires') or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})")
+        print(session_line(sess, username, ip))
         if args.full:
             print(json.dumps(sess, indent=2))
         shown += 1
+
+if args.revoke:
+    revoke_sessions()
 
 if args.sessions:
     list_sessions()

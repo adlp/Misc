@@ -2,7 +2,7 @@
 
 ## last-authentik
 
-Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`).
+Script Python 3 qui liste les événements (events) de l'API Authentik, à la manière de `last`, ou les sessions authentifiées (`-S`), et révoque une session (`-R`).
 
 ### Configuration
 
@@ -25,7 +25,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 ### Usage
 
 ```
-last-authentik [-V] [-S] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
+last-authentik [-V] [-S] [-R UUID [-y]] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
                [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP]
                [-f] [-l N] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ] [-s SECTION]
 ```
@@ -40,6 +40,15 @@ Les options de filtre sont répétables. Comparaisons insensibles à la casse (o
 - L'API ne donne que le numéro (pk) de l'utilisateur : nom et email sont lus sur `query_users`, une fois par utilisateur. Si le jeton n'a pas le droit de lire les utilisateurs, la session s'affiche `#pk` (filtrable par `-u '#pk'`), avec un avertissement unique sur stderr.
 - Le jeton ne voit que ses propres sessions s'il n'appartient pas à un administrateur.
 - Tous les filtres sont locaux (les sessions sont peu nombreuses).
+
+### Révocation (`-R`)
+
+`-R UUID` (répétable, uuid tel qu'affiché par `-S`) révoque la session : elle est lue et affichée, puis une confirmation `[o/N]` est demandée avant la suppression (`DELETE`). L'utilisateur devra se reconnecter.
+
+- `-y`/`--yes` : sans confirmation ; obligatoire hors terminal (cron, tube), sinon refus (code 2).
+- L'uuid est validé (toute autre chaîne est refusée, code 2) ; un uuid donné deux fois n'est traité qu'une fois.
+- Seuls `-s`, `-f` (session en JSON avant confirmation) et `-y` accompagnent `-R` ; les autres options sont refusées (code 2).
+- Session introuvable, refus de confirmation ou révocation refusée par le serveur (droits du jeton) : message, puis passage à la suivante ; code de sortie 1.
 
 ### Préfiltrage côté serveur
 
@@ -57,6 +66,7 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | Code | Sens |
 |---|---|
 | 0 | succès |
+| 1 | `-R` : au moins une session non révoquée (introuvable, non confirmée, refusée) |
 | 2 | option invalide (argparse) |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |

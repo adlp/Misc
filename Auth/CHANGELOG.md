@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## last-authentik 2.4.0 — révocation de session (-R) — 2026-12-15
+
+- **`-R UUID`/`--revoke UUID`** (répétable) : révoque une session authentifiée (`DELETE /api/v3/core/authenticated_sessions/<uuid>/`, même chemin en 2024.2 et en version actuelle). La session est d'abord lue et affichée, puis confirmée par `[o/N]`.
+- **`-y`/`--yes`** : sans confirmation ; obligatoire hors terminal (sinon code 2, rien n'est envoyé). Seul avec `-R`.
+- L'uuid est validé et normalisé (une chaîne comme `../users/1` ne peut pas viser une autre ressource) ; doublons traités une fois.
+- Avec `-R`, seuls `-s`, `-f`, `-y` sont acceptés (code 2 sinon).
+- Code **1** si au moins une session n'est pas révoquée (introuvable, non confirmée, refus du serveur) ; les suivantes sont quand même traitées. Ctrl-C à la question : arrêt, rien d'autre n'est révoqué.
+- Ligne de session et lecture du nom d'utilisateur mises en commun avec `-S` ; sortie de `-S` et des événements identique à 2.3.0.
+
 ## last-authentik 2.3.0 — sessions authentifiées (-S) — 2026-12-15
 
 - **`-S`/`--sessions`** : liste les sessions authentifiées (`/api/v3/core/authenticated_sessions/`), la plus récemment utilisée d'abord : utilisateur, dernière IP, dernière utilisation → expiration, navigateur/système, pays et ville, uuid. Compatible Authentik 2024.2 et version actuelle (champs vérifiés dans le source).
