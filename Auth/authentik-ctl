@@ -11,7 +11,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.1.4"
+__version__ = "1.2.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -40,7 +40,7 @@ def add_filters(p):
 p_sess = sub.add_parser('sessions', parents=[common], help='Lister les sessions authentifiées',
                         description="Liste les sessions authentifiées, la plus récemment utilisée d'abord. hideuser (partie avant %) appliqué sauf --no-hide.")
 add_filters(p_sess)
-p_sess.add_argument('-l','-n','--limit', type=int, help="Nombre maximum de sessions à afficher (0 = sans limite)")
+p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de sessions à afficher (entier ≥ 0, 0 = sans limite)")
 
 # revoke : l'ancien -R
 p_rev = sub.add_parser('revoke', parents=[common], help='Révoquer des sessions par uuid',
@@ -79,7 +79,7 @@ p_ev.add_argument('-b','--brand', help='Filtrer par brand',action="append")
 p_ev.add_argument('-B','--exclude-brand', help='Exclure un brand',action="append")
 p_ev.add_argument('-C','--no-exclude-config',help='Exclusion de l’exclusion nouseractip',action='store_true')
 p_ev.add_argument('-i','--id',help="Filtrer par id d'event",action="append")
-p_ev.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher (0 = sans limite)")
+p_ev.add_argument('-l',"--limit", type=ak.parse_limit, help="Nombre maximum de logs à afficher (entier ≥ 0, 0 = sans limite)")
 p_ev.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
 p_ev.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 

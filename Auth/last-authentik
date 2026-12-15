@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.1.1"
+__version__ = "3.2.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -28,8 +28,9 @@ UNITS = {'min': 60, 'mins': 60, 'minute': 60, 'minutes': 60,
          'w': 604800, 'week': 604800, 'weeks': 604800}
 
 def parse_when(value):
-    """Instant en heure locale, comme last : AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday,
-    now, -N<unité> / +N<unité> (min, hours, days, weeks) → datetime avec fuseau."""
+    """Instant en heure locale, comme last : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss]
+    (aujourd'hui), today, yesterday, tomorrow, now, -N<unité> / +N<unité> (min, hours, days,
+    weeks) → datetime avec fuseau."""
     v = value.strip()
     now = datetime.now().astimezone()
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -39,6 +40,14 @@ def parse_when(value):
         return midnight.astimezone()
     if v == 'yesterday':
         return (midnight - timedelta(days=1)).astimezone()
+    if v == 'tomorrow':
+        return (midnight + timedelta(days=1)).astimezone()
+    m = re.fullmatch(r'(\d{2}):(\d{2})(?::(\d{2}))?', v)
+    if m:   # heure du jour, aujourd'hui (secondes à 00 sans elles)
+        try:
+            return midnight.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0)).astimezone()
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (heure hh:mm[:ss] hors limites)")
     m = re.match(r'^([-+])(\d+)\s*([a-z]+)$', v)
     if m and m.group(3) in UNITS:
         try:
@@ -46,7 +55,7 @@ def parse_when(value):
             return now - delta if m.group(1) == '-' else now + delta
         except (OverflowError, ValueError):   # durée ou date résultante hors des bornes de datetime
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
-    for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
+    for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S') + (('%Y%m%d%H%M%S',) if re.fullmatch(r'\d{14}', v) else ()):
         try:
             # datetime naïf = heure locale (astimezone() le situe dans le fuseau local)
             return datetime.strptime(v, fmt).astimezone()
@@ -54,10 +63,30 @@ def parse_when(value):
             pass
         except (OverflowError, OSError):   # an 1 ou 9999 : hors des bornes une fois converti en heure locale
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
-    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday, now, -N<min|hours|days|weeks> ou +N…)")
+    raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, -N<min|hours|days|weeks> ou +N…)")
 
 def fix_relative_argv(argv):
-    """`--since -2days` : argparse prendrait -2days pour une option ; recollé en `--since=-2days`."""
+    """`--since -2days` : argparse prendrait -2days pour une option ; recollé en `--since=-2days`.
+    Aussi pour une abréviation sans ambiguïté de --since/--until (`--sin`, `--unt`, comme argparse)
+    et pour `-t` en fin de grappe d'options sans valeur (`-Ft -2days` → `-Ft-2days`)."""
+    def ends_with_instant_option(a):
+        """Vrai si le jeton a est --since/--until (ou une abréviation unique) sans valeur collée,
+        ou une grappe d'options sans valeur finissant par -t (la valeur est le jeton suivant)."""
+        acts = parser._option_string_actions
+        if a.startswith('--'):
+            if '=' in a or len(a) < 3:
+                return False
+            names = {o for o in acts if o.startswith(a) and o.startswith('--')}
+            return len(names) == 1 and next(iter(names)) in ('--since', '--until')
+        if len(a) < 2 or a[1] == '-':
+            return False
+        for i, ch in enumerate(a[1:], 1):
+            act = acts.get('-' + ch)
+            if act is None:
+                return False
+            if act.nargs != 0:
+                return ch == 't' and i == len(a) - 1
+        return False
     out = []
     i = 0
     while i < len(argv):
@@ -65,7 +94,7 @@ def fix_relative_argv(argv):
         if a == '--':
             out += argv[i:]
             break
-        if a in ('--since', '--until', '-t') and i + 1 < len(argv) and re.match(r'^[-+]\d', argv[i + 1]):
+        if ends_with_instant_option(a) and i + 1 < len(argv) and re.match(r'^[-+]\d', argv[i + 1]):
             out.append(f'{a}={argv[i + 1]}' if a.startswith('--') else f'{a}{argv[i + 1]}')
             i += 2
             continue
@@ -126,10 +155,10 @@ parser.add_argument('-i','--id',help="Filtrer par id d'event",action="append")
 parser.add_argument('--ip',help="Filtrer par ip client",action="append")
 parser.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
 parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',action='store_true')
-parser.add_argument('-l','-n',"--limit", type=int, help="Nombre maximum de lignes à afficher (0 = sans limite)")
+parser.add_argument('-l','-n',"--limit", type=ak.parse_limit, help="Nombre maximum de lignes à afficher (entier ≥ 0, 0 = sans limite)")
 parser.add_argument("--date-min", type=ak.parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("--date-max", type=ak.parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
-parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday, now, -N<min|hours|days|weeks>)")
+parser.add_argument("--since", type=parse_when, metavar='T', help="Depuis l'instant T, inclus (heure locale : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss] = aujourd'hui, today, yesterday, tomorrow, now, -N<min|hours|days|weeks>)")
 parser.add_argument("-t","--until", type=parse_when, metavar='T', help="Jusqu'à l'instant T, inclus (mêmes formes que --since)")
 parser.add_argument('-F','--fulltimes', help="Dates et heures complètes (= --time-format full)",action='store_const',const='full',dest='time_format')
 parser.add_argument('--time-format', choices=('notime','short','full','iso'), dest='time_format', help="Format des heures (défaut short)")
@@ -253,7 +282,11 @@ if args.failed:
         start = ak.parse_created(event.get('created'))
         if start is None:
             # horodatage illisible (cas d'école) : ligne sans heure plutôt qu'un événement perdu
-            return f"{username:<8.8} {brand:<12.12} {client_ip:<16.16} {event.get('created')}"
+            # (mêmes colonnes que last_line : -w sans troncature, -R sans la colonne IP)
+            cols = [f'{username:<8}' if args.fullnames else f'{username:<8.8}', f'{brand:<12.12}']
+            if not args.nohostname:
+                cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
+            return ' '.join(cols + [str(event.get('created'))])
         return last_line(username, brand, client_ip, start, start, 'normal')
     ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=hide,
                    render=lastb_render, since=args.since, until=args.until, attempted=True)
@@ -350,6 +383,7 @@ class Unpaired:
 params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
 if cfg.page_size > 0:
     params['page_size'] = cfg.page_size
+seen = set()    # pk d'événements déjà lus (pages décalées : un événement relu est ignoré)
 pending = {}    # (utilisateur, ip, brand) → fins disponibles (datetime), la plus récente d'abord
 unpaired = {}   # identité de l'utilisateur → Unpaired
 page = 1
@@ -360,6 +394,8 @@ while not done:
     for event in events:
         action = (ak.as_text(event.get('action')) or '').lower()
         if action not in ('login', 'logout'):
+            continue
+        if ak.already_seen(seen, event):
             continue
         created = ak.parse_created(event.get('created'))
         if created is None:

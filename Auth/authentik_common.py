@@ -27,6 +27,17 @@ def parse_date(date_str):
     except ValueError:
         raise argparse.ArgumentTypeError(f"date invalide : {date_str!r} (attendu AAAA-MM-JJ)")
 
+def parse_limit(value):
+    """Limite de lignes (option -l/-n) : entier ≥ 0 (0 = sans limite) ; une limite négative ne
+    montrerait rien sans erreur : refusée (erreur argparse, code 2)."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"limite négative refusée : {value!r} (0 = sans limite)")
+    return n
+
 def parse_uuid(value):
     """uuid de session, normalisé ; refuse toute autre chaîne (elle irait dans le chemin du DELETE)."""
     try:
@@ -136,7 +147,8 @@ def load_config(section, script, version):
             sys.exit(4)
     cfg.url = cfg.url.rstrip('/')
 
-    cfg.event_limit = _config_number(config, cfgfile, section, 'event_limit', int, 20, "entier")
+    cfg.event_limit = _config_number(config, cfgfile, section, 'event_limit', int, 20, "entier ≥ 0",
+                                     lambda v: v >= 0)
     cfg.headers = {
         'Authorization': f'Bearer {cfg.token}',
         'Accept': 'application/json'
@@ -253,14 +265,24 @@ class Filters:
 # 👤 Sessions authentifiées
 
 def user_info(cfg, pk):
-    """Utilisateur (dict) d'après son pk, mis en cache ; {} si illisible (droits du jeton)."""
+    """Utilisateur (dict) d'après son pk, mis en cache ; {} si illisible (affiché #pk). Avertissement
+    unique « utilisateurs illisibles » seulement si le serveur refuse le jeton (HTTP 401 ou 403)."""
     if pk not in cfg.users_cache:
-        d = api_get(cfg, f"{cfg.query_users}{pk}/", soft=True) if pk is not None else None
-        if not isinstance(d, dict):
-            d = {}
-            if pk is not None and not cfg.users_warned:
+        d = None
+        if pk is not None:
+            r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/")
+            if r.status_code == 200:
+                try:
+                    d = r.json()
+                except ValueError:
+                    pass
+            elif r.status_code in (401, 403) and not cfg.users_warned:
+                # droits du jeton : avertissement unique ; un autre échec (404 d'un compte supprimé…)
+                # ne concerne que ce compte, affiché #pk sans avertissement
                 print(f"Avertissement : utilisateurs illisibles via {cfg.query_users} (droits du jeton ?), affichés #pk", file=sys.stderr)
                 cfg.users_warned = True
+        if not isinstance(d, dict):
+            d = {}
         cfg.users_cache[pk] = d
     return cfg.users_cache[pk]
 
@@ -352,12 +374,16 @@ def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est r�
         sys.exit(1)
     return answer.strip().lower() in ('o', 'oui', 'y', 'yes')
 
-def delete_session(cfg, sid):
-    """DELETE d'une session ; vrai si révoquée."""
+def delete_session(cfg, sid, gone_ok=False):
+    """DELETE d'une session ; vrai si révoquée. gone_ok : un 404 (déjà supprimée par le serveur)
+    est un succès, rendu None (distinct de « révoquée » par nous)."""
     r = api_request(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
     if r.status_code in (200, 202, 204):
         print(f"{sid} : révoquée")
         return True
+    if gone_ok and r.status_code == 404:
+        print(f"{sid} : déjà supprimée")
+        return None
     print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
     return False
 
@@ -613,9 +639,10 @@ def sweep_sessions(cfg, label, pk):
             print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
             ok = False
             continue
-        if delete_session(cfg, sid):
+        done = delete_session(cfg, sid, gone_ok=True)   # None : déjà partie, succès non compté
+        if done:
             revoked += 1
-        else:
+        elif done is not None:
             ok = False
     if revoked:
         print(f"{label} : {revoked} session(s) restante(s) révoquée(s)")
@@ -868,6 +895,18 @@ def fetch_event_page(cfg, params, page):
         sys.exit(5)
     return lp
 
+def already_seen(seen, event):
+    """Vrai si un événement de même pk a déjà été lu (pages décalées par un événement créé
+    pendant le parcours) ; sinon le mémorise. Sans pk : jamais dédoublonné."""
+    pk = event.get('pk')
+    if pk is None:
+        return False
+    key = str(pk)
+    if key in seen:
+        return True
+    seen.add(key)
+    return False
+
 def created_day(event):
     """Jour (datetime à minuit) des 10 premiers caractères de `created` (espaces autour retirés,
     comme parse_created), None si absent ou illisible."""
@@ -891,11 +930,14 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
     page=1
     shown=0       # lignes affichées
     done=False    # limite atteinte ou date_min/since dépassée
+    seen=set()    # pk déjà lus (un événement relu sur la page suivante est ignoré)
     while not done:
         events, next_page = fetch_event_page(cfg, params, page)
 
         # 🔍 Filtrage
         for event in events:
+            if already_seen(seen, event):
+                continue
             if date_min or date_max:
                 event_date = created_day(event)
                 if event_date is None:

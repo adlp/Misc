@@ -1,5 +1,16 @@
 # Changelog — Auth
 
+## authentik-ctl 1.2.0 / last-authentik 3.2.0 — limites, filet, instants — 2026-12-15
+
+- Limite négative refusée : `-l`/`-n` négatif (`last-authentik`, `authentik-ctl sessions`/`events`) → erreur argparse, code 2 ; `event_limit` négatif dans `~/.authentikrc` → message (section, clé, valeur), code 4. Elle n'affichait rien, sans erreur, code 0.
+- `disable-user` : au filet de vérification des sessions, un `DELETE` qui répond 404 (session déjà supprimée par le serveur) est un succès (`UUID : déjà supprimée`), plus un échec code 1. `revoke` et `revoke-user` inchangés : un 404 y reste un échec.
+- Avertissement « utilisateurs illisibles » seulement sur HTTP 401 ou 403 (droits du jeton) ; un compte supprimé (404) ou une autre erreur affiche ce seul compte en `#pk`, sans avertissement global.
+- Événements dédoublonnés par `pk` entre les pages (`authentik-ctl events`, `last-authentik`, tous modes) : une page décalée par un événement créé pendant le parcours ne répète plus une ligne, ne la compte plus dans la limite et n'apparie plus un `logout` deux fois.
+- `last-authentik` : `--sin -2days` / `--unt -1days` (abréviations sans ambiguïté) et `-Ft -2days` (grappe finissant par `-t`) acceptés comme `--since -2days`.
+- `last-authentik --failed` : la ligne de secours (horodatage illisible) respecte `-R` (sans la colonne IP) et `-w` (sans troncature).
+- Formes d'instant de `last` ajoutées à `--since`/`--until` : `AAAAMMJJhhmmss`, `hh:mm`, `hh:mm:ss` (aujourd'hui, heure locale), `tomorrow`.
+- Sortie inchangée par ailleurs (comparée à la version précédente sur les bancs de test).
+
 ## Auth — documentation — 2026-12-15
 
 README.md aligné sur le comportement réel du code (aucun changement de code ni de version) :
