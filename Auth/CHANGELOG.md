@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.2 — -b/-B insensibles à la casse — 2026-12-15
+
+- **`-b`/`-B`** : le brand de l'événement est comparé en minuscules, comme les valeurs données (`-b Default` trouve enfin le brand par défaut ; `Other.example.com` est trouvé par `-b other.example.com`).
+
 ## last-authentik 2.1.1 — event sans brand — 2026-12-15
 
 - **Brand absent, `null` ou nom sans espace** : plus de `IndexError`/`AttributeError` ; affiché `None` (absent) ou le nom entier (sans espace). Un nom à plusieurs espaces garde tout ce qui suit le premier mot.
