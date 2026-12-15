@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.6 — séquence d'échappement invalide — 2026-12-15
+
+- **Colonne application\\outpost\\action** : `'\{'` → `'\\{'` ; plus de `SyntaxWarning: invalid escape sequence` au lancement sous Python ≥ 3.12. Affichage inchangé.
+
 ## last-authentik 2.1.5 — -e/-E réparés — 2026-12-15
 
 - **`-e`/`-E`** : lisaient `email` au premier niveau de l'événement (`KeyError` systématique) ; lisent maintenant `user.email`, comparé en minuscules. Événement sans email : jamais trouvé par `-e`, jamais exclu par `-E`.

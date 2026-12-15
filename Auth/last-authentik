@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.5"
+__version__ = "2.1.6"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -206,7 +206,7 @@ while cpt:
                 outPost=newGet(user,"context,outpost,instance,name") or ''
                 There=newGet(user,'context,authorized_application,name') or ''
                 kwhat=action
-                what=f'{There}\{outPost}\{kwhat}'
+                what=f'{There}\\{outPost}\\{kwhat}'
                 whatd=f"{what[:20]:20}"
                 affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
                 print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
