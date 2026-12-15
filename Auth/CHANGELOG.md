@@ -1,5 +1,16 @@
 # Changelog — Auth
 
+## Auth — documentation — 2026-12-15
+
+README.md aligné sur le comportement réel du code (aucun changement de code ni de version) :
+- anciennes options refusées par `last-authentik` (`-S/--sessions`, `--revoke/--revoke-user`, `-y/--yes`, tout uuid en positionnel, dont l'ancien `-R UUID`) ;
+- `-t` est la forme courte de `--until` (`--since` n'en a pas) ; une date seule vaut minuit local (`--until` exclut le jour après 00:00, contrairement à `--date-max`) ; unités réellement acceptées (`min`, `h`, `d`, `w` et variantes), espace toléré ;
+- `hideuser` : brand tel qu'affiché, entrée sans `%` (masque les sessions, aucun événement), `#pk` pour les comptes illisibles, nom saisi en `--failed` ;
+- `nouseractip` appliqué par `last-authentik` et `authentik-ctl events`, pas par `sessions` ; `-i` sensible à la casse ;
+- `authentik-ctl events` : filtres exacts, ni `--since`/`--until`, ni `-n`, ni positionnels ;
+- table des codes de sortie complétée (1 : lecture impossible, uuid invalide renvoyé par le serveur, Ctrl-C des commandes de modification ; 2 : instant hors bornes, pas de sous-commande, hors terminal sans `-y`, uuid invalide à `revoke` ; 5 : forme inattendue ; 130) ;
+- résolution des noms (filtre `username`, bascule sur `search`) ; formes de réponse inattendues précisées ; `last_used` absent ou illisible compté comme postérieur ; `created` illisible (écarté par les filtres de date et l'appariement, affiché tel quel sinon, ligne `--failed` sans heure).
+
 ## authentik-ctl 1.1.4 / last-authentik 3.1.1 — plantages — 2026-12-15
 
 - `~/.authentikrc` invalide : message clair sur stderr (section, clé, valeur) et code 4, sans trace Python, pour `timeout` (nombre fini > 0 ; vide, illisible, 0, négatif, nan, inf refusés), `page_size`, `event_limit` (entiers ; vides ou illisibles refusés), `dsn` invalide (clé publique masquée dans le message), syntaxe INI invalide (option ou section en double, ligne sans `=`, pas d'en-tête de section) et fichier non UTF-8.

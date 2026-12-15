@@ -7,7 +7,7 @@ Deux commandes pour l'API Authentik, avec le même fichier de configuration `~/.
 
 ## last-authentik
 
-Script Python 3 qui liste les connexions à Authentik (événements `login`, appariés avec les `logout`) au plus près de la commande `last`, les échecs de connexion comme `lastb` (`--failed`), ou les événements bruts (`-a`/`-A`, affichage de la version 2). Les sessions et la révocation sont dans `authentik-ctl` (les anciennes options `-S`, `-R UUID`, `--revoke-user`, `-y` sont refusées avec un renvoi, code 2).
+Script Python 3 qui liste les connexions à Authentik (événements `login`, appariés avec les `logout`) au plus près de la commande `last`, les échecs de connexion comme `lastb` (`--failed`), ou les événements bruts (`-a`/`-A`, affichage de la version 2). Les sessions et la révocation sont dans `authentik-ctl` (les anciennes options `-S`/`--sessions`, `--revoke`/`--revoke-user` et `-y`/`--yes` sont refusées avec un renvoi, code 2 ; de même tout argument positionnel qui se lit comme un uuid, p. ex. l'ancien `-R UUID` : `-R` est désormais `--nohostname`, l'uuid serait pris pour un nom d'utilisateur).
 
 ### Installation
 
@@ -29,8 +29,8 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 | `url` | URL de base d'Authentik (ex. `https://auth.example.com`) |
 | `token` | jeton API (Bearer) |
 | `event_limit` | nombre maximum de lignes affichées (défaut 20, `0` = sans limite) |
-| `nouseractip` | exclusions `utilisateur:action:ip`, séparées par des virgules (`-C` pour les ignorer) |
-| `hideuser` | lignes masquées `utilisateur%brand`, séparées par des virgules (`--no-hide` pour les afficher) |
+| `nouseractip` | exclusions `utilisateur:action:ip`, séparées par des virgules (`-C` pour les ignorer) ; appliquées par `last-authentik` (tous les modes) et `authentik-ctl events`, pas par `authentik-ctl sessions` |
+| `hideuser` | lignes masquées `utilisateur%brand`, séparées par des virgules, sans casse (`--no-hide` pour les afficher) : `utilisateur` = le nom, `brand` = le brand **affiché** dans la colonne brand (`Default`, ou ce qui suit le premier espace du nom de brand : `Brand auth.example.com` s'écrit `auth.example.com`), `None` pour un champ absent ; en mode `--failed`, l'utilisateur est le nom saisi. Une entrée sans `%` ne masque aucun événement (voir `authentik-ctl sessions`) |
 | `timeout` | délai maximum d'une requête HTTP, en secondes (défaut 30) |
 | `page_size` | événements demandés par page (défaut 100, plafonné par le serveur ; `0` = taille par défaut du serveur) |
 | `query_event` | chemin de l'API events (défaut `/api/v3/events/events/`) |
@@ -57,12 +57,12 @@ Trois modes :
 
 Options communes aux trois modes :
 
-- Filtres (répétables, sans casse) : `-u`/`-U` utilisateur, et les noms donnés en arguments (`last-authentik alice bob` = `-u alice -u bob`), `-e`/`-E` email, `-b`/`-B` brand, `-i` id d'événement, `--ip`/`--exclude-ip` IP cliente ; exclusions `nouseractip` de la configuration (`-C` pour les ignorer). `None` désigne un champ absent (utilisateur, IP, brand).
+- Filtres (répétables, sans casse, sauf `-i` : l'id doit être identique) : `-u`/`-U` utilisateur, et les noms donnés en arguments (`last-authentik alice bob` = `-u alice -u bob`), `-e`/`-E` email, `-b`/`-B` brand, `-i` id d'événement, `--ip`/`--exclude-ip` IP cliente ; exclusions `nouseractip` de la configuration (`-C` pour les ignorer). `None` désigne un champ absent (utilisateur, IP, brand).
 - `-l N` ou `-n N` : nombre maximum de lignes affichées (`0` = sans limite, remplace `event_limit`). `-N` (N chiffres, ex. `-5`) est équivalent à `-n N`, comme `last -5` : conversion de la ligne de commande avant l'analyse des options, seulement pour un `-N` en position d'option (pas la valeur d'une autre option, ex. `-u -5` ou `-n -2`, ni ce qui suit `--`) ; le dernier de `-N`/`-n`/`-l` l'emporte.
-- `--since T` / `-t T`, `--until T` : bornes incluses, à l'instant près, en **heure locale**. `T` : `AAAA-MM-JJ`, `AAAA-MM-JJ hh:mm`, `AAAA-MM-JJ hh:mm:ss`, `today`, `yesterday`, `now`, ou relatif `-N`/`+N` suivi de `min`, `hours`, `days`, `weeks` (ex. `--since -2days`, `-t -3hours`). Forme invalide ou hors des bornes des dates (p. ex. `+99999999days`) : code 2. (`-s` reste la section : `--since` n'a pas de forme courte.)
+- `--since T` et `--until T` (forme courte de `--until` : `-t T` ; `--since` n'a pas de forme courte, `-s` reste la section) : bornes incluses, à l'instant près, en **heure locale**. `T` : `AAAA-MM-JJ` (= **minuit local** au début de ce jour : `--until 2026-12-15` exclut donc les événements de ce jour après 00:00, alors que `--date-max` prend le jour entier), `AAAA-MM-JJ hh:mm`, `AAAA-MM-JJ hh:mm:ss`, `today` et `yesterday` (minuit local), `now`, ou relatif `-N`/`+N` suivi d'une unité parmi `min`, `mins`, `minute`, `minutes`, `h`, `hour`, `hours`, `d`, `day`, `days`, `w`, `week`, `weeks` (ex. `--since -2days`, `-t -3hours`, `--since '-2 days'` : une espace entre le nombre et l'unité est tolérée ; pas d'autre unité : ni `s`, `m`, `months` ni `years`). Forme invalide ou hors des bornes des dates (p. ex. `+99999999days`) : code 2.
 - `--date-min`/`--date-max` : bornes incluses, comparées à la date **UTC** de l'événement (inchangé ; espaces autour de `created` ignorés, comme pour `--since`/`--until`).
 - `-f` : l'événement complet en JSON après sa ligne.
-- `hideuser` appliqué par défaut (entrée `utilisateur%brand` : cet utilisateur est masqué sur ce brand) ; `--no-hide` le désactive.
+- `hideuser` appliqué par défaut (entrée `utilisateur%brand` : cet utilisateur est masqué sur ce brand, brand tel qu'affiché) ; `--no-hide` le désactive.
 - `-V` : version (sans lire la configuration).
 
 ### Format des lignes (modes last et lastb)
@@ -89,7 +89,7 @@ Authentik n'a pas d'identifiant de session commun aux événements `login` et `l
 
 Un `login` sans `logout` est `still logged in` si son utilisateur a des sessions authentifiées actives (non expirées), sinon `gone - no logout` :
 
-- k = nombre de sessions actives de l'utilisateur ; seuls ses k `login` non appariés les plus récents sont candidats, et chacun doit trouver une session pas encore attribuée dont la dernière utilisation (`last_used`) est postérieure ou égale à l'heure du `login` ;
+- k = nombre de sessions actives de l'utilisateur ; seuls ses k `login` non appariés les plus récents sont candidats, et chacun doit trouver une session pas encore attribuée dont la dernière utilisation (`last_used`) est postérieure ou égale à l'heure du `login` (un `last_used` absent ou illisible compte comme postérieur) ;
 - sessions lues une seule fois, seulement si une ligne en a besoin ; l'utilisateur est reconnu par son pk (événements récents), sinon par son nom lu sur `query_users` ; pour le décompte (k et attribution des sessions), un utilisateur est **une seule identité**, son nom sans casse, qu'un `login` porte un pk ou non : un `login` récent avec pk et un `login` ancien sans pk du même nom se partagent les mêmes sessions (une session n'est attribuée qu'une fois ; un événement sans nom est compté par son pk) ;
 - sessions illisibles (droits du jeton, HTTP ≠ 200) : avertissement unique sur stderr, toutes ces lignes en `gone - no logout`.
 
@@ -114,18 +114,18 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | Code | Sens |
 |---|---|
 | 0 | succès |
-| 1 | `authentik-ctl revoke` : au moins une session non révoquée (introuvable, non confirmée, refusée) ; `revoke-user` : au moins une session non révoquée (non confirmée, refusée) ou un argument non résolu (introuvable, ambigu, recherche impossible) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) |
-| 2 | option invalide (argparse), options incompatibles, option déplacée dans `authentik-ctl` |
+| 1 | `authentik-ctl` seulement. `revoke` : au moins une session non révoquée (introuvable, lecture impossible — HTTP ≠ 200 ou non JSON à la lecture de la session, ce n'est pas un code 5 —, non confirmée, refusée) ; `revoke-user` : au moins une session non révoquée (non confirmée, refusée, uuid de session invalide renvoyé par le serveur) ou un argument non résolu (introuvable, ambigu, recherche impossible) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) ; les quatre : Ctrl-C pendant la confirmation (`Interrompu : rien d'autre n'est révoqué.` / `…modifié.`) ou une requête |
+| 2 | option invalide (argparse : valeur illisible, instant invalide ou hors bornes, sans sous-commande…), options incompatibles, option ou uuid déplacés dans `authentik-ctl` (voir plus haut), `revoke`/`revoke-user`/`disable-user`/`enable-user` hors terminal sans `-y`, uuid de session invalide donné à `revoke` |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, de syntaxe invalide (option en double, ligne sans `=`, pas d'en-tête de section, encodage), section absente, `url` ou `token` absent ou vide, valeur invalide d'une clé numérique (`timeout` : nombre fini > 0 ; `page_size`, `event_limit` : entier ; valeur vide ou illisible) ou `dsn` invalide : message sur stderr (section, clé, valeur), sans trace |
+| 5 | réponse HTTP en erreur (≠ 200), non JSON ou de forme inattendue (voir « Pannes et interruptions ») (sauf sessions du mode last et pied de page : avertissement ou rien) |
 | 130 | Ctrl-C pendant une liste (`sessions`, `events`, `last-authentik`) : `Interrompu.` sur stderr, sans trace (pour `revoke`, `revoke-user`, `disable-user`, `enable-user` : code 1, voir leur description) |
-| 5 | réponse HTTP en erreur (≠ 200) ou non JSON (sauf sessions du mode last et pied de page : avertissement ou rien) |
 
 Sortie dans un tube fermé (`last-authentik … | head`, `authentik-ctl sessions | head`) : fin silencieuse comme les outils Unix (SIGPIPE à son action par défaut, code 141 vu du shell), sans trace Python. Pendant une requête réseau, SIGPIPE reste ignoré : une connexion coupée par le serveur est une erreur réseau (code 3). Une commande de révocation dont la sortie est coupée s'arrête de même, sans message.
 
 ## authentik-ctl
 
-Sessions authentifiées, révocation, désactivation/réactivation de comptes et événements, en sous-commandes. Même configuration que `last-authentik` (section `-s`, clés `url`, `token`, `event_limit`, `hideuser`, `page_size`, `timeout`, `query_*`, `dsn` : voir plus haut) ; même installation (module à côté du script).
+Sessions authentifiées, révocation, désactivation/réactivation de comptes et événements, en sous-commandes. Même configuration que `last-authentik` (section `-s`, clés `url`, `token`, `event_limit`, `nouseractip` (pour `events`, `-C` l'ignore), `hideuser`, `page_size`, `timeout`, `query_*`, `dsn` : voir plus haut) ; même installation (module à côté du script).
 
 ```
 authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
@@ -142,21 +142,21 @@ authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
 - `sessions` : l'ancien `last-authentik -S` (même ligne, même tri, même limite `event_limit`, `-l 0` = sans limite). `-n` est un alias de `-l`.
 - `revoke UUID…` : l'ancien `-R` ; `revoke-user USER…` : l'ancien `--revoke-user`. Confirmation `[o/N]` par session (`revoke`) ou par utilisateur (`revoke-user`), `-y` obligatoire hors terminal (code 2). Sessions introuvables, non confirmées ou refusées : code 1 ; `revoke-user` : argument introuvable, ambigu ou recherche impossible : message sur stderr, code 1 ; utilisateur résolu sans session : pas un échec.
 - `disable-user USER…` / `enable-user USER…` (alias `kick-ban` / `unban`) : désactive / réactive des comptes (voir plus bas). Mêmes options que `revoke-user` : `-y` (obligatoire hors terminal, code 2), `-f`.
-- `events` : l'ancien affichage d'événements de `last-authentik` (tous les types d'action par défaut), mêmes filtres, mêmes règles de préfiltrage serveur.
-- `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke`, `revoke-user`, `disable-user` ni `enable-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), elle masque **toutes** les sessions de `utilisateur` (partie avant `%`, sans casse ; `#pk` possible). `--no-hide` désactive le masquage.
-- Codes de sortie : ceux de `last-authentik` (0, 2, 3, 4, 5) ; 1 : au moins une session non révoquée (`revoke`, `revoke-user`) un argument de `revoke-user` non résolu, ou un compte en échec (`disable-user`, `enable-user`).
+- `events` : l'ancien affichage d'événements de `last-authentik` (tous les types d'action par défaut), mêmes filtres (`-a -A -u -U -e -E -b -B --ip --exclude-ip -i -C -f -l --date-min --date-max`) et mêmes règles de préfiltrage serveur, mais ni `--since`/`--until`, ni `-n` (seulement `-l`), ni noms d'utilisateur en arguments positionnels (`-u`).
+- `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke`, `revoke-user`, `disable-user` ni `enable-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), seule la partie avant `%` compte (sans casse) et elle masque **toutes** les sessions de `utilisateur` ; une entrée sans `%` (`alice`) masque donc les sessions de `alice` mais aucun événement. `#pk` ne masque qu'une session affichée `#pk`, c'est-à-dire dont le compte est illisible (jeton sans droit de lecture des utilisateurs) : pour un compte lisible, utiliser son nom. `--no-hide` désactive le masquage.
+- Codes de sortie : ceux de `last-authentik` (0, 2, 3, 4, 5, 130), plus 1 : voir la table des codes de sortie (sessions non révoquées, argument de `revoke-user` non résolu, compte en échec, Ctrl-C d'une révocation ou d'une désactivation).
 
 Détails repris de l'ancien `last-authentik -S`/`-R`/`--revoke-user` :
 
 - `sessions` : utilisateur, dernière IP, dernière utilisation → expiration (UTC), navigateur/système, pays et ville (GeoIP du serveur), uuid. L'API ne donne que le pk de l'utilisateur : nom et email sont lus sur `query_users`, une fois par utilisateur ; si le jeton ne peut pas lire les utilisateurs, la session s'affiche `#pk` (filtrable par `-u '#pk'`), avec un avertissement unique. Le jeton ne voit que ses propres sessions s'il n'appartient pas à un administrateur. Tous les filtres sont locaux.
-- `revoke` : uuid validé (toute autre chaîne : code 2), un uuid donné deux fois n'est traité qu'une fois ; la session est lue et affichée avant la confirmation, puis supprimée (`DELETE`) : l'utilisateur devra se reconnecter.
+- `revoke` : uuid validé (toute autre chaîne : code 2), un uuid donné deux fois n'est traité qu'une fois ; la session est lue et affichée avant la confirmation (introuvable : 404 ; HTTP ≠ 200 ou corps non JSON : `lecture impossible`, échec code 1, pas code 5), puis supprimée (`DELETE`) : l'utilisateur devra se reconnecter.
 - `revoke-user` : chaque argument est résolu comme pour `disable-user` (voir « Résolution » plus bas : `#pk`, nom exact, sinon sans casse si un seul compte correspond ; plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`), puis ses sessions sont choisies par **pk** (champ `user` de la session), jamais par nom : `Zed` ne vise pas `ZED`. Introuvable, ambigu ou recherche impossible (p. ex. jeton sans droit de lecture des utilisateurs) : échec sur stderr, code 1, rien n'est révoqué pour cet argument ; `#pk` n'exige pas la lecture du compte (sessions filtrées par pk) mais `users/<pk>/` en 404 = introuvable. Un même compte (même pk, p. ex. `bob` et `#2`) n'est traité qu'une fois. Une suppression par session (compatible 2024.2) ; refus de confirmation : toutes ses sessions comptent comme non révoquées (code 1).
 
 ### disable-user / enable-user (kick-ban / unban)
 
 `authentik-ctl disable-user USER…` désactive des comptes (`PATCH /api/v3/core/users/<pk>/` avec `{"is_active": false}`), `enable-user USER…` les réactive (`true`). Alias : `kick-ban` = `disable-user` (bloque le compte et coupe toutes ses sessions en une commande), `unban` = `enable-user`. `USER` : nom d'utilisateur ou `#pk` ; un même compte (même pk, p. ex. `bob` et `#2`) n'est traité qu'une fois ; `Zed` et `ZED` sont deux arguments distincts, chacun résolu (exact d'abord) ; `hideuser` n'est pas appliqué. Le jeton doit pouvoir modifier les utilisateurs.
 
-Résolution (commune à `disable-user`, `enable-user` et `revoke-user`) : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `username` du serveur (égalité, sensible à la casse), puis, s'il n'y a rien, par `search` ; parmi les résultats, l'égalité exacte l'emporte, sinon l'égalité sans casse. Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`. Un argument commençant par `#` est toujours un pk (un nom d'utilisateur commençant par `#` se vise par son pk) ; un nom commençant par `-` se donne après `--`. Introuvable : message sur stderr, échec.
+Résolution (commune à `disable-user`, `enable-user` et `revoke-user`) : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `username` du serveur (égalité ; la casse n'est pas garantie selon la version d'Authentik), puis par `search` dès que cette première réponse ne contient aucun compte qui corresponde (exactement ou sans casse), même si elle n'est pas vide ; dans les résultats, l'égalité exacte l'emporte, sinon l'égalité sans casse. Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`. Un argument commençant par `#` est toujours un pk (un nom d'utilisateur commençant par `#` se vise par son pk) ; un nom commençant par `-` se donne après `--`. Introuvable : message sur stderr, échec.
 
 `disable-user`, pour chaque compte :
 
@@ -172,8 +172,8 @@ Pannes et interruptions :
 - erreur réseau (délai dépassé…) sur le `PATCH` : le compte est relu ; s'il est dans l'état voulu, c'est fait (`désactivé (vérifié après l'erreur réseau)`, filet compris) ; s'il est resté dans l'ancien état, échec pour ce compte et on passe au suivant ; s'il est illisible, arrêt en code 3 ;
 - `revoke UUID…` et `revoke-user USER…` : Ctrl-C hors confirmation (pendant une lecture, une résolution ou un `DELETE`) : `Interrompu.`, état de l'élément en cours (`non révoquée` / `non traité`, ou `état incertain` si le `DELETE` était parti, avec la commande à relancer pour `revoke`), sessions et arguments non traités listés, code 1 (comme le Ctrl-C de la confirmation) ;
 - arrêt (Ctrl-C, code 1 ; erreur réseau, code 3) : message sur l'état du compte en cours — `non modifié` (rien n'était parti), `état incertain` (`PATCH` envoyé, sans réponse), ou `désactivé, mais vérification des sessions restantes interrompue` — avec la commande à relancer (`… -y` : relance sans risque, un compte déjà désactivé ne passe que par le filet), puis la liste `Non traités : …` ;
-- réponse du serveur de forme inattendue (`results` absent de type liste, `pagination` pas un objet, corps qui n'est pas un objet) : utilisateurs → `recherche impossible`, échec ; sessions → illisibles (comme un refus) ; pour `sessions` et `revoke-user`, code 5 au lieu d'une trace Python ; pour `last-authentik`, sessions illisibles (avertissement, `gone - no logout`).
-- événements (`events`, `last-authentik`) : page de forme inattendue → `Réponse inattendue (événements, page N)`, code 5 ; champ d'un type inattendu (nombre à la place d'un texte, `brand` qui n'est pas un objet…) → affiché converti en texte ; date `created` illisible → événement écarté par les filtres de date (et par l'appariement de `last-authentik`) ; pied `authentik begins` absent si la réponse est inattendue.
+- réponse du serveur de forme inattendue (`results` présent mais pas une liste d'objets — `null` compris —, `pagination` présente et non vide mais pas un objet, corps qui n'est pas un objet ; `results` ou `pagination` absents ou vides sont acceptés, comme une page vide) : utilisateurs → `recherche impossible`, échec ; sessions → illisibles (comme un refus) ; pour `sessions` et `revoke-user`, code 5 au lieu d'une trace Python ; pour `last-authentik`, sessions illisibles (avertissement, `gone - no logout`).
+- événements (`events`, `last-authentik`) : page de forme inattendue → `Réponse inattendue (événements, page N)`, code 5 ; champ d'un type inattendu (nombre à la place d'un texte, `brand` qui n'est pas un objet…) → affiché converti en texte ; date `created` illisible → événement écarté par les filtres de date et d'instant (`--date-min`/`--date-max`, `--since`/`--until`) et par l'appariement du mode last ; sans de tels filtres, `events`/`-a` l'affichent tel quel et `--failed` l'affiche en ligne sans heure (utilisateur, brand, IP, valeur brute de `created`) ; pied `authentik begins` absent si la réponse est inattendue.
 
 Effet exact de la désactivation, tel que vérifié dans le source d'Authentik (`main` et 2024.2) :
 
