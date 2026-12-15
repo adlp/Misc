@@ -169,10 +169,63 @@ def exit_on_interrupt():
         sys.exit(130)
     signal.signal(signal.SIGINT, handler)
 
+class _MutedStdout:
+    """sys.stdout d'une commande qui modifie des choses : une sortie coupée (`| head` fermé,
+    BrokenPipeError ; toute autre erreur d'écriture de même, disque plein par exemple) ne doit
+    jamais interrompre le travail. À la première coupure la sortie
+    devient muette (écritures suivantes avalées ; le descripteur 1 est redirigé vers /dev/null,
+    donc plus d'erreur non plus à la fermeture de l'interpréteur) ; stderr n'est pas touché."""
+    def __init__(self, real):
+        self._real = real
+        self._muted = False
+
+    def _mute(self):
+        self._muted = True
+        try:
+            fd = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(fd, self._real.fileno())
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            self._real.flush()   # vide le tampon vers /dev/null (sinon rejeté à la destruction)
+        except (OSError, ValueError):
+            pass
+
+    def write(self, text):
+        if not self._muted:
+            try:
+                return self._real.write(text)
+            except OSError:
+                self._mute()
+        return len(text)
+
+    def flush(self):
+        if not self._muted:
+            try:
+                self._real.flush()
+            except OSError:
+                self._mute()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+def mute_broken_stdout():
+    """À appeler au début d'une commande qui modifie des choses (revoke, revoke-user, disable-user,
+    enable-user) : SIGPIPE ignoré (c'est le défaut de Python) et sortie standard devenant muette
+    quand son lecteur est parti (voir _MutedStdout) ; le travail va jusqu'au bout, le code de
+    sortie est celui du travail."""
+    if hasattr(signal, 'SIGPIPE'):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    if sys.stdout is not None and not isinstance(sys.stdout, _MutedStdout):
+        sys.stdout = _MutedStdout(sys.stdout)
+
 @contextlib.contextmanager
 def _sigpipe_ignored():
-    """Les outils laissent SIGPIPE à son action par défaut (sortie vers `| head` : fin silencieuse) ;
-    pendant une requête réseau il est ignoré, comme le fait Python : un serveur qui ferme la
+    """Les commandes de liste laissent SIGPIPE à son action par défaut (sortie vers `| head` : fin
+    silencieuse) ; pendant une requête réseau il est ignoré, comme le fait Python : un serveur qui ferme la
     connexion donne une erreur réseau (code 3), pas la mort silencieuse du processus."""
     if not hasattr(signal, 'SIGPIPE'):
         yield
@@ -374,10 +427,33 @@ def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est r�
         sys.exit(1)
     return answer.strip().lower() in ('o', 'oui', 'y', 'yes')
 
+def _session_gone(cfg, sid):
+    """Session relue après une erreur réseau : True si supprimée (404), False si toujours là (200),
+    None si illisible (réseau, autre statut)."""
+    r, _ = api_try(cfg, 'GET', f"{cfg.query_authsess}{sid}/")
+    if r is None:
+        return None
+    if r.status_code == 404:
+        return True
+    return False if r.status_code == 200 else None
+
 def delete_session(cfg, sid, gone_ok=False):
     """DELETE d'une session ; vrai si révoquée. gone_ok : un 404 (déjà supprimée par le serveur)
-    est un succès, rendu None (distinct de « révoquée » par nous)."""
-    r = api_request(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
+    est un succès, rendu None (distinct de « révoquée » par nous).
+    Erreur réseau : la session est relue ; 404 = supprimée (succès, `vérifié après l'erreur réseau`),
+    200 = non supprimée (échec, l'appelant continue), illisible = arrêt, code 3 (l'état de la
+    session est alors incertain : l'appelant le dit)."""
+    r, neterr = api_try(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
+    if r is None:
+        print(f"{sid} : erreur réseau pendant l'envoi ({neterr}) : relecture de la session", file=sys.stderr)
+        gone = _session_gone(cfg, sid)
+        if gone is None:
+            _network_error(cfg, neterr)   # code 3
+        if not gone:
+            print(f"{sid} : non révoquée (suppression non appliquée)", file=sys.stderr)
+            return False
+        print(f"{sid} : révoquée (vérifié après l'erreur réseau)")
+        return True
     if r.status_code in (200, 202, 204):
         print(f"{sid} : révoquée")
         return True
@@ -391,10 +467,21 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
     """Révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
     Rend le nombre de sessions non révoquées (refusée, introuvable, échec).
     Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de la session en
-    cours (DELETE parti = incertain), sessions non traitées, code 1."""
+    cours (DELETE parti = incertain), sessions non traitées, code 1.
+    Erreur réseau (code 3) : mêmes indications sur l'état de la session en cours et les non traitées.
+    Erreur réseau sur le DELETE : session relue (voir delete_session)."""
     failed = 0
     todo = list(dict.fromkeys(sids))
     idx, phase = 0, None   # phase : 'avant' (rien envoyé), 'envoi' (DELETE en vol)
+    def stop_notice():
+        sid = todo[idx]
+        if phase == 'envoi':
+            print(f"{sid} : état incertain (la suppression a pu être appliquée) ; relancer `authentik-ctl revoke {sid} -y` pour vérifier", file=sys.stderr)
+        elif phase == 'avant':
+            print(f"{sid} : non révoquée", file=sys.stderr)
+        rest = todo[idx + 1:]
+        if rest:
+            print(f"Non traitées : {' '.join(rest)}", file=sys.stderr)
     try:
         for idx, sid in enumerate(todo):
             phase = 'avant'
@@ -425,15 +512,12 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
             phase = None
     except KeyboardInterrupt:
         print("\nInterrompu.", file=sys.stderr)
-        sid = todo[idx]
-        if phase == 'envoi':
-            print(f"{sid} : état incertain (la suppression a pu être appliquée) ; relancer `authentik-ctl revoke {sid} -y` pour vérifier", file=sys.stderr)
-        elif phase == 'avant':
-            print(f"{sid} : non révoquée", file=sys.stderr)
-        rest = todo[idx + 1:]
-        if rest:
-            print(f"Non traitées : {' '.join(rest)}", file=sys.stderr)
+        stop_notice()
         sys.exit(1)
+    except SystemExit as e:
+        if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
+            stop_notice()
+        raise
     return failed
 
 def revoke_user_sessions(cfg, users, full=False, yes=False):
@@ -445,17 +529,35 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     révoquées comprises).
     Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de l'utilisateur en
     cours (DELETE parti = session incertaine, sessions pas encore supprimées), arguments non
-    traités, code 1."""
+    traités, code 1. Erreur réseau (code 3) : mêmes indications ; sur un DELETE, la session est
+    relue d'abord (voir delete_session) et l'arrêt n'a lieu que si elle est illisible."""
     failed = 0
     labels = list(dict.fromkeys(users))
-    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en vol)
-    mine, j = [], 0
+    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours)
+    mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
+    def stop_notice():
+        if label is not None:
+            if phase == 'envoi':
+                nxt = k
+                if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
+                    print(f"{label} : état incertain pour la session {mine[inflight].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
+                    nxt = inflight + 1
+                left = [str(s.get('uuid')) for s in mine[nxt:]]
+                if left:
+                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+            elif mine:
+                print(f"{label} : {len(mine)} session(s) non révoquée(s)", file=sys.stderr)
+            else:
+                print(f"{label} : non traité", file=sys.stderr)
+        rest = labels[idx + 1:]
+        if rest:
+            print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
     try:
         sessions = fetch_sessions(cfg)
         done_pks = set()
         for idx, label in enumerate(labels):
             phase = 'avant'
-            mine = []
+            mine, k, inflight = [], 0, None
             target = label
             user, err = find_user(cfg, target, unreadable_ok=True)
             if user is None:
@@ -486,33 +588,30 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 failed += len(mine)
                 continue
             phase = 'envoi'
-            for j, sess in enumerate(mine):
-                sid = sess.get('uuid')
+            while k < len(mine):
+                sid = mine[k].get('uuid')
                 try:
                     sid = str(uuid.UUID(str(sid)))
                 except ValueError:
                     print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
                     failed += 1
+                    k += 1
                     continue
-                if not delete_session(cfg, sid):
+                inflight = k
+                done = delete_session(cfg, sid)
+                inflight = None
+                k += 1
+                if not done:
                     failed += 1
-            phase, mine = 'avant', []
+            phase, mine, k = 'avant', [], 0
     except KeyboardInterrupt:
         print("\nInterrompu.", file=sys.stderr)
-        if label is not None:
-            if phase == 'envoi':
-                left = [str(s.get('uuid')) for s in mine[j + 1:]]
-                print(f"{label} : état incertain pour la session {mine[j].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
-                if left:
-                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
-            elif mine:
-                print(f"{label} : {len(mine)} session(s) non révoquée(s)", file=sys.stderr)
-            else:
-                print(f"{label} : non traité", file=sys.stderr)
-        rest = labels[idx + 1:]
-        if rest:
-            print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
+        stop_notice()
         sys.exit(1)
+    except SystemExit as e:
+        if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
+            stop_notice()
+        raise
     return failed
 
 # 🔒 Désactivation / réactivation de comptes

@@ -4,14 +4,16 @@ import argparse
 import os
 import signal
 import sys
-# sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux)
+# sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux), pour les
+# commandes qui ne font que lister ; les commandes de modification remettent SIGPIPE à « ignoré »
+# plus bas (ak.mute_broken_stdout) : une sortie coupée ne doit jamais interrompre une révocation
 if hasattr(signal, 'SIGPIPE'):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 # module commun, à côté du script (installation par lien symbolique : realpath)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -92,6 +94,10 @@ shown_cmd = args.cmd
 args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user'}.get(args.cmd, args.cmd)
 if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and not sys.stdin.isatty():
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
+
+# commandes de modification : sortie coupée = sortie muette, le travail continue (code = celui du travail)
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user'):
+    ak.mute_broken_stdout()
 
 # 🔧 Lecture du fichier INI
 cfg = ak.load_config(args.section, os.path.basename(__file__), __version__)

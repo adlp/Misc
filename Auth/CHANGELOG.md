@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## authentik-ctl 1.2.1 — révocations jamais coupées par la sortie ou le réseau — 2026-12-15
+
+- `revoke`, `revoke-user`, `disable-user`, `enable-user` : une sortie standard fermée (`| head`) n'interrompt plus le travail. SIGPIPE reste ignoré, la sortie devient muette (sans erreur à la fermeture), stderr reste utilisé, le code de sortie est celui du travail. `sessions` et `events` gardent la fin silencieuse (141).
+- `revoke`, `revoke-user` et le filet de `disable-user` : erreur réseau sur un DELETE : la session est relue ; 404 = révoquée (`vérifié après l'erreur réseau`), 200 = échec pour cette session et on continue, illisible = arrêt code 3 avec l'état incertain de la session en cours et les sessions/arguments non traités (comme le Ctrl-C). Erreur réseau sur une lecture avant suppression : code 3 + non traités.
+- `revoke-user` : Ctrl-C : l'indice de session est remis à jour pour chaque utilisateur (plus d'IndexError possible) ; une session dont le DELETE a abouti n'est plus annoncée incertaine.
+
 ## last-authentik 3.7.1 — nombre sans unité refusé, comme last — 2026-12-15
 
 - Annule la 3.7.0 : un nombre sans unité (`--since -300`, `-t -5`, `--since '-1h 30'`) est de nouveau refusé (code 2). La 3.7.0 affirmait à tort que `last` le lit en secondes ; vérifié sur util-linux 2.37.2 : `last -s -300` répond `invalid time value`.
