@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 3.6.0 — durées enchaînées comme last — 2026-12-15
+
+- `--since`/`--until` relatifs : plusieurs durées additionnées, comme `last` : `--since '-1h 30min'`, `--since -1h30min`, `-t '+2d 3h'` (chaque nombre suivi de son unité, espaces facultatifs, un seul signe en tête pour toute la somme ; guillemets nécessaires si la valeur contient des espaces). Un second signe (`-1h -30min`) ou un nombre sans unité restent refusés (code 2). Durées simples : résultats inchangés.
+
 ## last-authentik 3.5.0 — unités ms et us comme last — 2026-12-15
 
 - `--since`/`--until` relatifs : `ms`, `msec` (millisecondes) et `us`, `usec` (microsecondes) ajoutés, comme `last` (`--since -500ms`). Durées calculées en microsecondes, comme util-linux ; résultats des autres unités inchangés.
