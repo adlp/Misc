@@ -8,10 +8,13 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.12"
+__version__ = "2.1.13"
 
 def parse_date(date_str):
-    return datetime.strptime(date_str, "%Y-%m-%d")
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"date invalide : {date_str!r} (attendu AAAA-MM-JJ)")
 
 def newGet(dico: dict, path: str, default=None, split=","):
     """
@@ -44,8 +47,8 @@ parser.add_argument('--ip',help="Filtrer par ip client",action="append")
 parser.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
 parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',action='store_true')
 parser.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher")
-parser.add_argument("--date-min", type=str, help="Date de début (YYYY-MM-DD)")
-parser.add_argument("--date-max", type=str, help="Date de fin (YYYY-MM-DD)")
+parser.add_argument("--date-min", type=parse_date, help="Date de début, incluse (YYYY-MM-DD, UTC)")
+parser.add_argument("--date-max", type=parse_date, help="Date de fin, incluse (YYYY-MM-DD, UTC)")
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 args = parser.parse_args()
 
@@ -216,9 +219,9 @@ while cpt:
                     continue
                 event_date = datetime.strptime(created[:10], "%Y-%m-%d")
             
-                if args.date_min and event_date < parse_date(args.date_min):
+                if args.date_min and event_date < args.date_min:
                     continue
-                if args.date_max and event_date > parse_date(args.date_max):
+                if args.date_max and event_date > args.date_max:
                     continue
     
             if limit and cpt > limit:

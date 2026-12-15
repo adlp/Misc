@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.13 — dates invalides refusées — 2026-12-15
+
+- **`--date-min`/`--date-max`** : une date mal formée ou impossible est refusée par argparse (message clair, code **2**, avant tout appel API) au lieu d'une `ValueError` au premier événement lu. Aide : bornes incluses, date UTC.
+
 ## last-authentik 2.1.12 — listes de configuration et casse — 2026-12-15
 
 - **`nouseractip`, `hideuser`** : espaces autour des virgules ignorés (`a, b` masquait `a` mais pas `b`), entrées vides ignorées, comparaison insensible à la casse (une majuscule dans le nom d'utilisateur ne masquait jamais rien).
