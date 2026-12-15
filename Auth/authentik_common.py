@@ -2,6 +2,9 @@
 # Pas d'état global caché : la configuration et les caches vivent dans un objet Config.
 
 import configparser
+import contextlib
+import math
+import signal
 import warnings
 # requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
 # RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
@@ -56,6 +59,21 @@ class Config:
     """Configuration d'une section de ~/.authentikrc + caches de l'exécution."""
     pass
 
+def _config_number(config, cfgfile, section, key, cast, default, expected, valid=None):
+    """Valeur numérique d'une clé de la section : `default` si la clé est absente ; valeur vide,
+    illisible ou refusée par `valid` : message (section, clé, valeur) sur stderr, code 4."""
+    raw = config.get(section, key, fallback=None)
+    if raw is None:
+        return default
+    try:
+        value = cast(raw.strip())
+        if valid is not None and not valid(value):
+            raise ValueError(raw)
+    except ValueError:
+        print(f'Valeur invalide pour {key} dans [{section}] de {cfgfile} : {raw!r} ({expected} attendu)', file=sys.stderr)
+        sys.exit(4)
+    return value
+
 def load_config(section, script, version):
     """Lit ~/.authentikrc, section `section`. Fichier, section, url ou token absent :
     message sur stderr, code 4. Initialise Sentry (release `script@version`) si un dsn
@@ -63,7 +81,11 @@ def load_config(section, script, version):
     cfgfile = os.path.expanduser("~/.authentikrc")
     if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
         config = configparser.ConfigParser(interpolation=None)
-        config.read(cfgfile)
+        try:
+            config.read(cfgfile)
+        except (configparser.Error, UnicodeDecodeError) as e:   # syntaxe INI invalide, encodage
+            print(f'Fichier de configuration invalide {cfgfile} : {e}', file=sys.stderr)
+            sys.exit(4)
     else:
         print(f'No config file {cfgfile}', file=sys.stderr)
         sys.exit(4)
@@ -79,16 +101,22 @@ def load_config(section, script, version):
     cfg.dsn = config.get(section, 'dsn', fallback=config.get('authentik', 'dsn', fallback=None))
     if cfg.dsn:
         import sentry_sdk
+        from sentry_sdk.utils import BadDsn
         cfg.sentry = sentry_sdk
-        sentry_sdk.init(
-            dsn=cfg.dsn,
-            environment="production",
-            release=f"{script}@{version}",
-            # Set traces_sample_rate to 1.0 to capture 100%
-            # of transactions for performance monitoring.
-            # We recommend adjusting this value in production.
-            traces_sample_rate=1.0
-            )
+        try:
+            sentry_sdk.init(
+                dsn=cfg.dsn,
+                environment="production",
+                release=f"{script}@{version}",
+                # Set traces_sample_rate to 1.0 to capture 100%
+                # of transactions for performance monitoring.
+                # We recommend adjusting this value in production.
+                traces_sample_rate=1.0
+                )
+        except BadDsn as e:
+            shown = re.sub(r'//[^@/]*@', '//***@', cfg.dsn)   # la clé publique du dsn n'est pas répétée
+            print(f'Valeur invalide pour dsn dans [{section}] (ou [authentik]) de {cfgfile} : {shown!r} ({e})', file=sys.stderr)
+            sys.exit(4)
 
     cfg.url             = config.get(section, 'url',fallback=None)
     cfg.token           = config.get(section, 'token',fallback=None)
@@ -96,8 +124,9 @@ def load_config(section, script, version):
     cfg.query_event     = config.get(section,'query_event', fallback="/api/v3/events/events/")
     cfg.query_authsess  = config.get(section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
     cfg.query_users     = config.get(section,'query_users', fallback="/api/v3/core/users/")
-    cfg.timeout         = config.getfloat(section,'timeout',fallback=30)
-    cfg.page_size       = config.getint(section,'page_size',fallback=100)
+    cfg.timeout         = _config_number(config, cfgfile, section, 'timeout', float, 30, "nombre de secondes fini > 0",
+                                         lambda v: math.isfinite(v) and v > 0)
+    cfg.page_size       = _config_number(config, cfgfile, section, 'page_size', int, 100, "entier")
     hideusertmp         = config.get(section,'hideuser',fallback='')
     cfg.hideuser        = [h.strip().lower() for h in hideusertmp.split(',') if h.strip()]
 
@@ -107,7 +136,7 @@ def load_config(section, script, version):
             sys.exit(4)
     cfg.url = cfg.url.rstrip('/')
 
-    cfg.event_limit = int(config.get(section,'event_limit',fallback='20'))
+    cfg.event_limit = _config_number(config, cfgfile, section, 'event_limit', int, 20, "entier")
     cfg.headers = {
         'Authorization': f'Bearer {cfg.token}',
         'Accept': 'application/json'
@@ -120,6 +149,32 @@ def load_config(section, script, version):
 
 # 📡 Requêtes API
 
+def exit_on_interrupt():
+    """Ctrl-C pendant une commande qui ne fait que lister : « Interrompu. » sur stderr, code 130
+    (convention du shell), sans trace Python."""
+    def handler(signum, frame):
+        os.write(2, b"\nInterrompu.\n")
+        sys.exit(130)
+    signal.signal(signal.SIGINT, handler)
+
+@contextlib.contextmanager
+def _sigpipe_ignored():
+    """Les outils laissent SIGPIPE à son action par défaut (sortie vers `| head` : fin silencieuse) ;
+    pendant une requête réseau il est ignoré, comme le fait Python : un serveur qui ferme la
+    connexion donne une erreur réseau (code 3), pas la mort silencieuse du processus."""
+    if not hasattr(signal, 'SIGPIPE'):
+        yield
+        return
+    previous = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGPIPE, previous)
+
+def _http(method, url, **kwargs):
+    with _sigpipe_ignored():
+        return requests.request(method, url, **kwargs)
+
 def _network_error(cfg, e):
     if cfg.dsn:
         cfg.sentry.capture_exception(e)
@@ -130,7 +185,7 @@ def api_get(cfg, path, params=None, soft=False):
     """GET JSON sur l'API. Erreur réseau : code 3. HTTP ≠ 200 ou réponse non JSON :
     code 5, ou None si soft (l'appelant se débrouille)."""
     try:
-        response = requests.get(f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
+        response = _http('GET', f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
         _network_error(cfg, e)
     if response.status_code != 200:
@@ -150,7 +205,7 @@ def api_request(cfg, method, path, json=None, params=None):
     """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3.
     json : corps JSON (Content-Type posé par requests) ; params : paramètres d'URL."""
     try:
-        return requests.request(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
+        return _http(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
         _network_error(cfg, e)
 
@@ -158,7 +213,7 @@ def api_try(cfg, method, path, json=None, params=None):
     """Comme api_request, sans arrêt sur erreur réseau : (réponse, None) ou (None, exception).
     Pour une requête dont l'effet doit être vérifié après une erreur (PATCH d'un compte)."""
     try:
-        return requests.request(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout), None
+        return _http(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout), None
     except requests.RequestException as e:
         return None, e
 
@@ -308,32 +363,51 @@ def delete_session(cfg, sid):
 
 def revoke_sessions(cfg, sids, full=False, yes=False):
     """Révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
-    Rend le nombre de sessions non révoquées (refusée, introuvable, échec)."""
+    Rend le nombre de sessions non révoquées (refusée, introuvable, échec).
+    Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de la session en
+    cours (DELETE parti = incertain), sessions non traitées, code 1."""
     failed = 0
-    for sid in dict.fromkeys(sids):
-        r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/")
-        if r.status_code == 404:
-            print(f"{sid} : session introuvable", file=sys.stderr)
-            failed += 1
-            continue
-        try:
-            sess = r.json() if r.status_code == 200 else None
-        except ValueError:
-            sess = None
-        if not isinstance(sess, dict):
-            print(f"{sid} : lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
-            failed += 1
-            continue
-        username, _, ip = session_names(cfg, sess)
-        print(session_line(sess, username, ip))
-        if full:
-            print(json.dumps(sess, indent=2))
-        if not confirm("Révoquer cette session ? [o/N] ", yes):
-            print(f"{sid} : non révoquée")
-            failed += 1
-            continue
-        if not delete_session(cfg, sid):
-            failed += 1
+    todo = list(dict.fromkeys(sids))
+    idx, phase = 0, None   # phase : 'avant' (rien envoyé), 'envoi' (DELETE en vol)
+    try:
+        for idx, sid in enumerate(todo):
+            phase = 'avant'
+            r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/")
+            if r.status_code == 404:
+                print(f"{sid} : session introuvable", file=sys.stderr)
+                failed += 1
+                continue
+            try:
+                sess = r.json() if r.status_code == 200 else None
+            except ValueError:
+                sess = None
+            if not isinstance(sess, dict):
+                print(f"{sid} : lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+                failed += 1
+                continue
+            username, _, ip = session_names(cfg, sess)
+            print(session_line(sess, username, ip))
+            if full:
+                print(json.dumps(sess, indent=2))
+            if not confirm("Révoquer cette session ? [o/N] ", yes):
+                print(f"{sid} : non révoquée")
+                failed += 1
+                continue
+            phase = 'envoi'
+            if not delete_session(cfg, sid):
+                failed += 1
+            phase = None
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        sid = todo[idx]
+        if phase == 'envoi':
+            print(f"{sid} : état incertain (la suppression a pu être appliquée) ; relancer `authentik-ctl revoke {sid} -y` pour vérifier", file=sys.stderr)
+        elif phase == 'avant':
+            print(f"{sid} : non révoquée", file=sys.stderr)
+        rest = todo[idx + 1:]
+        if rest:
+            print(f"Non traitées : {' '.join(rest)}", file=sys.stderr)
+        sys.exit(1)
     return failed
 
 def revoke_user_sessions(cfg, users, full=False, yes=False):
@@ -342,49 +416,77 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     révoque après une confirmation unique. Argument introuvable, ambigu ou recherche impossible :
     échec (1 par argument). Utilisateur résolu sans session : rien à faire, pas un échec.
     Un même compte (même pk) n'est traité qu'une fois. Rend le nombre d'échecs (sessions non
-    révoquées comprises)."""
+    révoquées comprises).
+    Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de l'utilisateur en
+    cours (DELETE parti = session incertaine, sessions pas encore supprimées), arguments non
+    traités, code 1."""
     failed = 0
-    sessions = fetch_sessions(cfg)
-    done_pks = set()
-    for target in dict.fromkeys(users):
-        user, err = find_user(cfg, target, unreadable_ok=True)
-        if user is None:
-            print(f"{target} : {err}", file=sys.stderr)
-            failed += 1
-            continue
-        pk = user.get('pk')
-        if not re.fullmatch(r'[0-9]+', str(pk)):
-            print(f"{target} : réponse inattendue du serveur (pk {pk!r})", file=sys.stderr)
-            failed += 1
-            continue
-        if str(pk) in done_pks:
-            continue
-        done_pks.add(str(pk))
-        if isinstance(pk, int) and user.get('username') is not None:
-            cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
-        mine = [x for x in sessions if str(x.get('user')) == str(pk)]
-        if not mine:
-            print(f"{target} : aucune session")
-            continue
-        for sess in mine:
-            username, _, ip = session_names(cfg, sess)
-            print(session_line(sess, username, ip))
-            if full:
-                print(json.dumps(sess, indent=2))
-        if not confirm(f"Révoquer ces {len(mine)} session(s) de {target} ? [o/N] ", yes):
-            print(f"{target} : {len(mine)} session(s) non révoquée(s)")
-            failed += len(mine)
-            continue
-        for sess in mine:
-            sid = sess.get('uuid')
-            try:
-                sid = str(uuid.UUID(str(sid)))
-            except ValueError:
-                print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+    labels = list(dict.fromkeys(users))
+    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en vol)
+    mine, j = [], 0
+    try:
+        sessions = fetch_sessions(cfg)
+        done_pks = set()
+        for idx, label in enumerate(labels):
+            phase = 'avant'
+            mine = []
+            target = label
+            user, err = find_user(cfg, target, unreadable_ok=True)
+            if user is None:
+                print(f"{target} : {err}", file=sys.stderr)
                 failed += 1
                 continue
-            if not delete_session(cfg, sid):
+            pk = user.get('pk')
+            if not re.fullmatch(r'[0-9]+', str(pk)):
+                print(f"{target} : réponse inattendue du serveur (pk {pk!r})", file=sys.stderr)
                 failed += 1
+                continue
+            if str(pk) in done_pks:
+                continue
+            done_pks.add(str(pk))
+            if isinstance(pk, int) and user.get('username') is not None:
+                cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
+            mine = [x for x in sessions if str(x.get('user')) == str(pk)]
+            if not mine:
+                print(f"{target} : aucune session")
+                continue
+            for sess in mine:
+                username, _, ip = session_names(cfg, sess)
+                print(session_line(sess, username, ip))
+                if full:
+                    print(json.dumps(sess, indent=2))
+            if not confirm(f"Révoquer ces {len(mine)} session(s) de {target} ? [o/N] ", yes):
+                print(f"{target} : {len(mine)} session(s) non révoquée(s)")
+                failed += len(mine)
+                continue
+            phase = 'envoi'
+            for j, sess in enumerate(mine):
+                sid = sess.get('uuid')
+                try:
+                    sid = str(uuid.UUID(str(sid)))
+                except ValueError:
+                    print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+                    failed += 1
+                    continue
+                if not delete_session(cfg, sid):
+                    failed += 1
+            phase, mine = 'avant', []
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        if label is not None:
+            if phase == 'envoi':
+                left = [str(s.get('uuid')) for s in mine[j + 1:]]
+                print(f"{label} : état incertain pour la session {mine[j].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
+                if left:
+                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+            elif mine:
+                print(f"{label} : {len(mine)} session(s) non révoquée(s)", file=sys.stderr)
+            else:
+                print(f"{label} : non traité", file=sys.stderr)
+        rest = labels[idx + 1:]
+        if rest:
+            print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
+        sys.exit(1)
     return failed
 
 # 🔒 Désactivation / réactivation de comptes
@@ -767,12 +869,13 @@ def fetch_event_page(cfg, params, page):
     return lp
 
 def created_day(event):
-    """Jour (datetime à minuit) des 10 premiers caractères de `created`, None si absent ou illisible."""
+    """Jour (datetime à minuit) des 10 premiers caractères de `created` (espaces autour retirés,
+    comme parse_created), None si absent ou illisible."""
     created = event.get('created')
     if not isinstance(created, str):
         return None
     try:
-        return datetime.strptime(created[:10], "%Y-%m-%d")
+        return datetime.strptime(created.strip()[:10], "%Y-%m-%d")
     except ValueError:
         return None
 

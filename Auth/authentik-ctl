@@ -2,12 +2,16 @@
 
 import argparse
 import os
+import signal
 import sys
+# sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux)
+if hasattr(signal, 'SIGPIPE'):
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 # module commun, à côté du script (installation par lien symbolique : realpath)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -109,6 +113,8 @@ if args.cmd == 'enable-user':
     sys.exit(1 if failed else 0)
 
 limit = args.limit if args.limit is not None else cfg.event_limit
+
+ak.exit_on_interrupt()   # listes : Ctrl-C = « Interrompu. », code 130 (les révocations ont leur propre arrêt)
 
 if args.cmd == 'sessions':
     flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,

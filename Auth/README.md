@@ -59,8 +59,8 @@ Options communes aux trois modes :
 
 - Filtres (répétables, sans casse) : `-u`/`-U` utilisateur, et les noms donnés en arguments (`last-authentik alice bob` = `-u alice -u bob`), `-e`/`-E` email, `-b`/`-B` brand, `-i` id d'événement, `--ip`/`--exclude-ip` IP cliente ; exclusions `nouseractip` de la configuration (`-C` pour les ignorer). `None` désigne un champ absent (utilisateur, IP, brand).
 - `-l N` ou `-n N` : nombre maximum de lignes affichées (`0` = sans limite, remplace `event_limit`). `-N` (N chiffres, ex. `-5`) est équivalent à `-n N`, comme `last -5` : conversion de la ligne de commande avant l'analyse des options, seulement pour un `-N` en position d'option (pas la valeur d'une autre option, ex. `-u -5` ou `-n -2`, ni ce qui suit `--`) ; le dernier de `-N`/`-n`/`-l` l'emporte.
-- `--since T` / `-t T`, `--until T` : bornes incluses, à l'instant près, en **heure locale**. `T` : `AAAA-MM-JJ`, `AAAA-MM-JJ hh:mm`, `AAAA-MM-JJ hh:mm:ss`, `today`, `yesterday`, `now`, ou relatif `-N`/`+N` suivi de `min`, `hours`, `days`, `weeks` (ex. `--since -2days`, `-t -3hours`). Forme invalide : code 2. (`-s` reste la section : `--since` n'a pas de forme courte.)
-- `--date-min`/`--date-max` : bornes incluses, comparées à la date **UTC** de l'événement (inchangé).
+- `--since T` / `-t T`, `--until T` : bornes incluses, à l'instant près, en **heure locale**. `T` : `AAAA-MM-JJ`, `AAAA-MM-JJ hh:mm`, `AAAA-MM-JJ hh:mm:ss`, `today`, `yesterday`, `now`, ou relatif `-N`/`+N` suivi de `min`, `hours`, `days`, `weeks` (ex. `--since -2days`, `-t -3hours`). Forme invalide ou hors des bornes des dates (p. ex. `+99999999days`) : code 2. (`-s` reste la section : `--since` n'a pas de forme courte.)
+- `--date-min`/`--date-max` : bornes incluses, comparées à la date **UTC** de l'événement (inchangé ; espaces autour de `created` ignorés, comme pour `--since`/`--until`).
 - `-f` : l'événement complet en JSON après sa ligne.
 - `hideuser` appliqué par défaut (entrée `utilisateur%brand` : cet utilisateur est masqué sur ce brand) ; `--no-hide` le désactive.
 - `-V` : version (sans lire la configuration).
@@ -117,8 +117,11 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | 1 | `authentik-ctl revoke` : au moins une session non révoquée (introuvable, non confirmée, refusée) ; `revoke-user` : au moins une session non révoquée (non confirmée, refusée) ou un argument non résolu (introuvable, ambigu, recherche impossible) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) |
 | 2 | option invalide (argparse), options incompatibles, option déplacée dans `authentik-ctl` |
 | 3 | erreur réseau (connexion, délai dépassé) |
-| 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |
+| 4 | configuration : fichier `~/.authentikrc` absent, de syntaxe invalide (option en double, ligne sans `=`, pas d'en-tête de section, encodage), section absente, `url` ou `token` absent ou vide, valeur invalide d'une clé numérique (`timeout` : nombre fini > 0 ; `page_size`, `event_limit` : entier ; valeur vide ou illisible) ou `dsn` invalide : message sur stderr (section, clé, valeur), sans trace |
+| 130 | Ctrl-C pendant une liste (`sessions`, `events`, `last-authentik`) : `Interrompu.` sur stderr, sans trace (pour `revoke`, `revoke-user`, `disable-user`, `enable-user` : code 1, voir leur description) |
 | 5 | réponse HTTP en erreur (≠ 200) ou non JSON (sauf sessions du mode last et pied de page : avertissement ou rien) |
+
+Sortie dans un tube fermé (`last-authentik … | head`, `authentik-ctl sessions | head`) : fin silencieuse comme les outils Unix (SIGPIPE à son action par défaut, code 141 vu du shell), sans trace Python. Pendant une requête réseau, SIGPIPE reste ignoré : une connexion coupée par le serveur est une erreur réseau (code 3). Une commande de révocation dont la sortie est coupée s'arrête de même, sans message.
 
 ## authentik-ctl
 
@@ -167,6 +170,7 @@ Résolution (commune à `disable-user`, `enable-user` et `revoke-user`) : `#pk` 
 Pannes et interruptions :
 
 - erreur réseau (délai dépassé…) sur le `PATCH` : le compte est relu ; s'il est dans l'état voulu, c'est fait (`désactivé (vérifié après l'erreur réseau)`, filet compris) ; s'il est resté dans l'ancien état, échec pour ce compte et on passe au suivant ; s'il est illisible, arrêt en code 3 ;
+- `revoke UUID…` et `revoke-user USER…` : Ctrl-C hors confirmation (pendant une lecture, une résolution ou un `DELETE`) : `Interrompu.`, état de l'élément en cours (`non révoquée` / `non traité`, ou `état incertain` si le `DELETE` était parti, avec la commande à relancer pour `revoke`), sessions et arguments non traités listés, code 1 (comme le Ctrl-C de la confirmation) ;
 - arrêt (Ctrl-C, code 1 ; erreur réseau, code 3) : message sur l'état du compte en cours — `non modifié` (rien n'était parti), `état incertain` (`PATCH` envoyé, sans réponse), ou `désactivé, mais vérification des sessions restantes interrompue` — avec la commande à relancer (`… -y` : relance sans risque, un compte déjà désactivé ne passe que par le filet), puis la liste `Non traités : …` ;
 - réponse du serveur de forme inattendue (`results` absent de type liste, `pagination` pas un objet, corps qui n'est pas un objet) : utilisateurs → `recherche impossible`, échec ; sessions → illisibles (comme un refus) ; pour `sessions` et `revoke-user`, code 5 au lieu d'une trace Python ; pour `last-authentik`, sessions illisibles (avertissement, `gone - no logout`).
 - événements (`events`, `last-authentik`) : page de forme inattendue → `Réponse inattendue (événements, page N)`, code 5 ; champ d'un type inattendu (nombre à la place d'un texte, `brand` qui n'est pas un objet…) → affiché converti en texte ; date `created` illisible → événement écarté par les filtres de date (et par l'appariement de `last-authentik`) ; pied `authentik begins` absent si la réponse est inattendue.

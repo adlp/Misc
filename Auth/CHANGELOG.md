@@ -1,5 +1,13 @@
 # Changelog — Auth
 
+## authentik-ctl 1.1.4 / last-authentik 3.1.1 — plantages — 2026-12-15
+
+- `~/.authentikrc` invalide : message clair sur stderr (section, clé, valeur) et code 4, sans trace Python, pour `timeout` (nombre fini > 0 ; vide, illisible, 0, négatif, nan, inf refusés), `page_size`, `event_limit` (entiers ; vides ou illisibles refusés), `dsn` invalide (clé publique masquée dans le message), syntaxe INI invalide (option ou section en double, ligne sans `=`, pas d'en-tête de section) et fichier non UTF-8.
+- `last-authentik` : instant relatif ou date hors des bornes de `datetime` (`-t +99999999days`, `--since "9999-12-31 23:59:59"` selon le fuseau) : erreur argparse, code 2, au lieu d'une trace `OverflowError`.
+- `created` avec des espaces autour combiné à `--date-min`/`--date-max` : plus de trace ; le mode brut (`events`, `-a`) ne l'ignore plus en silence.
+- Sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (SIGPIPE à son action par défaut ; pendant une requête réseau il reste ignoré : connexion coupée = erreur réseau, code 3).
+- Ctrl-C hors confirmation : listes (`sessions`, `events`, `last-authentik`) → `Interrompu.` sur stderr, code 130, sans trace ; `revoke` et `revoke-user` → `Interrompu.`, état de l'élément en cours (`état incertain` si le DELETE était parti), sessions ou arguments non traités listés, code 1.
+
 ## last-authentik 3.1.0 — appariement par brand, identité unique, -NOMBRE — 2026-12-15
 
 - Appariement login/logout : la clé devient (utilisateur, IP, brand) ; le brand joue le rôle du tty de `last`. Un `logout` sur un brand ne ferme plus un `login` plus récent d'un autre brand (qui affichait une fin fausse tandis que le vrai `login` restait « still logged in »).

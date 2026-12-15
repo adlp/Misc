@@ -3,6 +3,7 @@
 import argparse
 import os
 import re
+import signal
 import sys
 import json
 import uuid
@@ -11,7 +12,13 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.1.0"
+__version__ = "3.1.1"
+
+# sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
+# Ctrl-C : « Interrompu. », code 130, sans trace
+if hasattr(signal, 'SIGPIPE'):
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+ak.exit_on_interrupt()
 
 # 🕰️ Instants --since/--until (heure locale)
 
@@ -34,14 +41,19 @@ def parse_when(value):
         return (midnight - timedelta(days=1)).astimezone()
     m = re.match(r'^([-+])(\d+)\s*([a-z]+)$', v)
     if m and m.group(3) in UNITS:
-        delta = timedelta(seconds=int(m.group(2)) * UNITS[m.group(3)])
-        return now - delta if m.group(1) == '-' else now + delta
+        try:
+            delta = timedelta(seconds=int(m.group(2)) * UNITS[m.group(3)])
+            return now - delta if m.group(1) == '-' else now + delta
+        except (OverflowError, ValueError):   # durée ou date résultante hors des bornes de datetime
+            raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
     for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
         try:
             # datetime naïf = heure locale (astimezone() le situe dans le fuseau local)
             return datetime.strptime(v, fmt).astimezone()
         except ValueError:
             pass
+        except (OverflowError, OSError):   # an 1 ou 9999 : hors des bornes une fois converti en heure locale
+            raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
     raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAA-MM-JJ[ hh:mm[:ss]], today, yesterday, now, -N<min|hours|days|weeks> ou +N…)")
 
 def fix_relative_argv(argv):
@@ -356,7 +368,10 @@ while not done:
         if args.since and created < args.since:
             done = True
             break
-        if args.date_min and datetime.strptime(event['created'][:10], "%Y-%m-%d") < args.date_min:
+        day = ak.created_day(event) if args.date_min or args.date_max else None
+        if (args.date_min or args.date_max) and day is None:
+            continue
+        if args.date_min and day < args.date_min:
             done = True
             break
         username, brand, client_ip, _ = ak.event_fields(event)
@@ -381,7 +396,7 @@ while not done:
         # 🔍 Filtres d'affichage
         if args.until and created > args.until:
             continue
-        if args.date_max and datetime.strptime(event['created'][:10], "%Y-%m-%d") > args.date_max:
+        if args.date_max and day > args.date_max:
             continue
         if not ak.event_selected(flt, event, username, brand, client_ip, ak.as_text(event.get('action')) or ''):
             continue
