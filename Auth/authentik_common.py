@@ -337,13 +337,32 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
     return failed
 
 def revoke_user_sessions(cfg, users, full=False, yes=False):
-    """Pour chaque utilisateur (nom comparé sans casse, ou #pk), liste ses sessions
-    puis les révoque après une confirmation unique. Utilisateur sans session : rien
-    à faire, pas un échec. Rend le nombre de sessions non révoquées."""
+    """Pour chaque utilisateur (même résolution que disable-user : find_user, `#pk`, nom exact
+    sinon sans casse si unique), liste ses sessions (choisies par pk, jamais par nom) puis les
+    révoque après une confirmation unique. Argument introuvable, ambigu ou recherche impossible :
+    échec (1 par argument). Utilisateur résolu sans session : rien à faire, pas un échec.
+    Un même compte (même pk) n'est traité qu'une fois. Rend le nombre d'échecs (sessions non
+    révoquées comprises)."""
     failed = 0
     sessions = fetch_sessions(cfg)
-    for target in dict.fromkeys(u.lower() for u in users):
-        mine = [x for x in sessions if session_names(cfg, x)[0].lower() == target]
+    done_pks = set()
+    for target in dict.fromkeys(users):
+        user, err = find_user(cfg, target, unreadable_ok=True)
+        if user is None:
+            print(f"{target} : {err}", file=sys.stderr)
+            failed += 1
+            continue
+        pk = user.get('pk')
+        if not re.fullmatch(r'[0-9]+', str(pk)):
+            print(f"{target} : réponse inattendue du serveur (pk {pk!r})", file=sys.stderr)
+            failed += 1
+            continue
+        if str(pk) in done_pks:
+            continue
+        done_pks.add(str(pk))
+        if isinstance(pk, int) and user.get('username') is not None:
+            cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
+        mine = [x for x in sessions if str(x.get('user')) == str(pk)]
         if not mine:
             print(f"{target} : aucune session")
             continue
@@ -403,9 +422,11 @@ def _users_query(cfg, params):
         page = lp[1]
     return users, None
 
-def find_user(cfg, target):
+def find_user(cfg, target, unreadable_ok=False):
     """Résout `#pk` ou un nom : (utilisateur dict, None) ou (None, message d'échec).
-    #pk : lecture directe (le pk ne contient que des chiffres : il va dans le chemin).
+    #pk : lecture directe (le pk ne contient que des chiffres : il va dans le chemin) ;
+    unreadable_ok : un compte illisible (HTTP autre que 200 et 404, droits du jeton) est rendu
+    réduit à son pk {'pk': N}, pour l'appelant qui n'a besoin que du pk (404 = introuvable).
     Nom : filtre serveur `username` (égalité, casse non garantie) puis, faute de mieux,
     recherche `search` ; dans les résultats : égalité exacte, sinon égalité sans casse.
     Plusieurs candidats sans casse : refus (action destructrice : on ne devine pas)."""
@@ -421,6 +442,8 @@ def find_user(cfg, target):
         except ValueError:
             user = None
         if not isinstance(user, dict):
+            if unreadable_ok:
+                return {'pk': int(pk)}, None
             return None, f"lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}"
         return user, None
     for params in ({'username': target}, {'search': target}):

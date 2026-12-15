@@ -114,7 +114,7 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 | Code | Sens |
 |---|---|
 | 0 | succès |
-| 1 | `authentik-ctl revoke`/`revoke-user` : au moins une session non révoquée (introuvable, non confirmée, refusée) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) |
+| 1 | `authentik-ctl revoke` : au moins une session non révoquée (introuvable, non confirmée, refusée) ; `revoke-user` : au moins une session non révoquée (non confirmée, refusée) ou un argument non résolu (introuvable, ambigu, recherche impossible) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) |
 | 2 | option invalide (argparse), options incompatibles, option déplacée dans `authentik-ctl` |
 | 3 | erreur réseau (connexion, délai dépassé) |
 | 4 | configuration : fichier `~/.authentikrc` absent, section absente, `url` ou `token` absent ou vide |
@@ -137,23 +137,23 @@ authentik-ctl [-V] [-s SECTION] [--no-hide] COMMANDE [options]
 
 - Les options globales `-s`, `-V` et `--no-hide` s'écrivent avant ou après la sous-commande. Sans sous-commande : aide, code 2. `-V` ne lit pas la configuration.
 - `sessions` : l'ancien `last-authentik -S` (même ligne, même tri, même limite `event_limit`, `-l 0` = sans limite). `-n` est un alias de `-l`.
-- `revoke UUID…` : l'ancien `-R` ; `revoke-user USER…` : l'ancien `--revoke-user`. Confirmation `[o/N]` par session (`revoke`) ou par utilisateur (`revoke-user`), `-y` obligatoire hors terminal (code 2). Sessions introuvables, non confirmées ou refusées : code 1 ; utilisateur sans session : pas un échec.
+- `revoke UUID…` : l'ancien `-R` ; `revoke-user USER…` : l'ancien `--revoke-user`. Confirmation `[o/N]` par session (`revoke`) ou par utilisateur (`revoke-user`), `-y` obligatoire hors terminal (code 2). Sessions introuvables, non confirmées ou refusées : code 1 ; `revoke-user` : argument introuvable, ambigu ou recherche impossible : message sur stderr, code 1 ; utilisateur résolu sans session : pas un échec.
 - `disable-user USER…` / `enable-user USER…` (alias `kick-ban` / `unban`) : désactive / réactive des comptes (voir plus bas). Mêmes options que `revoke-user` : `-y` (obligatoire hors terminal, code 2), `-f`.
 - `events` : l'ancien affichage d'événements de `last-authentik` (tous les types d'action par défaut), mêmes filtres, mêmes règles de préfiltrage serveur.
 - `hideuser` est appliqué par défaut aux listes (`sessions`, `events`), jamais à `revoke`, `revoke-user`, `disable-user` ni `enable-user` (cible explicite). Pour les événements, l'entrée `utilisateur%brand` masque cet utilisateur sur ce brand ; pour les sessions (qui n'ont pas de brand), elle masque **toutes** les sessions de `utilisateur` (partie avant `%`, sans casse ; `#pk` possible). `--no-hide` désactive le masquage.
-- Codes de sortie : ceux de `last-authentik` (0, 2, 3, 4, 5) ; 1 : au moins une session non révoquée (`revoke`, `revoke-user`) ou un compte en échec (`disable-user`, `enable-user`).
+- Codes de sortie : ceux de `last-authentik` (0, 2, 3, 4, 5) ; 1 : au moins une session non révoquée (`revoke`, `revoke-user`) un argument de `revoke-user` non résolu, ou un compte en échec (`disable-user`, `enable-user`).
 
 Détails repris de l'ancien `last-authentik -S`/`-R`/`--revoke-user` :
 
 - `sessions` : utilisateur, dernière IP, dernière utilisation → expiration (UTC), navigateur/système, pays et ville (GeoIP du serveur), uuid. L'API ne donne que le pk de l'utilisateur : nom et email sont lus sur `query_users`, une fois par utilisateur ; si le jeton ne peut pas lire les utilisateurs, la session s'affiche `#pk` (filtrable par `-u '#pk'`), avec un avertissement unique. Le jeton ne voit que ses propres sessions s'il n'appartient pas à un administrateur. Tous les filtres sont locaux.
 - `revoke` : uuid validé (toute autre chaîne : code 2), un uuid donné deux fois n'est traité qu'une fois ; la session est lue et affichée avant la confirmation, puis supprimée (`DELETE`) : l'utilisateur devra se reconnecter.
-- `revoke-user` : nom sans casse ou `#pk` ; une suppression par session (compatible 2024.2) ; refus de confirmation : toutes ses sessions comptent comme non révoquées (code 1).
+- `revoke-user` : chaque argument est résolu comme pour `disable-user` (voir « Résolution » plus bas : `#pk`, nom exact, sinon sans casse si un seul compte correspond ; plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`), puis ses sessions sont choisies par **pk** (champ `user` de la session), jamais par nom : `Zed` ne vise pas `ZED`. Introuvable, ambigu ou recherche impossible (p. ex. jeton sans droit de lecture des utilisateurs) : échec sur stderr, code 1, rien n'est révoqué pour cet argument ; `#pk` n'exige pas la lecture du compte (sessions filtrées par pk) mais `users/<pk>/` en 404 = introuvable. Un même compte (même pk, p. ex. `bob` et `#2`) n'est traité qu'une fois. Une suppression par session (compatible 2024.2) ; refus de confirmation : toutes ses sessions comptent comme non révoquées (code 1).
 
 ### disable-user / enable-user (kick-ban / unban)
 
 `authentik-ctl disable-user USER…` désactive des comptes (`PATCH /api/v3/core/users/<pk>/` avec `{"is_active": false}`), `enable-user USER…` les réactive (`true`). Alias : `kick-ban` = `disable-user` (bloque le compte et coupe toutes ses sessions en une commande), `unban` = `enable-user`. `USER` : nom d'utilisateur ou `#pk` ; un même compte (même pk, p. ex. `bob` et `#2`) n'est traité qu'une fois ; `Zed` et `ZED` sont deux arguments distincts, chacun résolu (exact d'abord) ; `hideuser` n'est pas appliqué. Le jeton doit pouvoir modifier les utilisateurs.
 
-Résolution : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `username` du serveur (égalité, sensible à la casse), puis, s'il n'y a rien, par `search` ; parmi les résultats, l'égalité exacte l'emporte, sinon l'égalité sans casse. Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`. Un argument commençant par `#` est toujours un pk (un nom d'utilisateur commençant par `#` se vise par son pk) ; un nom commençant par `-` se donne après `--`. Introuvable : message sur stderr, échec.
+Résolution (commune à `disable-user`, `enable-user` et `revoke-user`) : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `username` du serveur (égalité, sensible à la casse), puis, s'il n'y a rien, par `search` ; parmi les résultats, l'égalité exacte l'emporte, sinon l'égalité sans casse. Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk`. Un argument commençant par `#` est toujours un pk (un nom d'utilisateur commençant par `#` se vise par son pk) ; un nom commençant par `-` se donne après `--`. Introuvable : message sur stderr, échec.
 
 `disable-user`, pour chaque compte :
 

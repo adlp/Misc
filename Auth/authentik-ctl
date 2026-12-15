@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -47,8 +47,8 @@ p_rev.add_argument('-f','--full', help='Affiche la session en JSON avant confirm
 
 # revoke-user : l'ancien --revoke-user
 p_revu = sub.add_parser('revoke-user', parents=[common], help='Révoquer toutes les sessions d’utilisateurs',
-                        description="Révoque toutes les sessions des utilisateurs donnés (nom sans casse, ou #pk), après une confirmation [o/N] par utilisateur. hideuser non appliqué.")
-p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur (sans casse) ou #pk")
+                        description="Révoque toutes les sessions des utilisateurs donnés (nom, sans casse si unique, ou #pk ; même résolution que disable-user), après une confirmation [o/N] par utilisateur. Utilisateur introuvable ou ambigu : échec, code 1. hideuser non appliqué.")
+p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
 p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
 

@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## authentik-ctl 1.1.3 — revoke-user : résolution des utilisateurs comme disable-user — 2026-12-15
+
+- `revoke-user` résout chaque argument comme `disable-user` (`#pk`, nom exact sensible à la casse, sinon égalité sans casse si un seul compte correspond) et choisit les sessions par pk, jamais par nom : `Zed` ne révoque plus aussi les sessions de `ZED`.
+- Plusieurs comptes ne différant que par la casse : refus, à préciser par `#pk` (code 1).
+- `revoke-user '#pk'` fonctionne quand les utilisateurs sont lisibles (il répondait « aucune session », code 0, sans rien révoquer). `#pk` n'exige pas la lecture du compte ; `users/<pk>/` en 404 = introuvable.
+- Argument introuvable, ambigu ou recherche d'utilisateurs impossible (jeton sans droit de lecture) : message sur stderr et code 1, au lieu d'un faux « aucune session » en code 0.
+- Un même compte (même pk) n'est traité qu'une fois ; un utilisateur résolu sans session reste « aucune session », pas un échec.
+- Moins de requêtes : les comptes des autres sessions ne sont plus tous lus.
+
 ## authentik-ctl 1.1.2 / last-authentik 3.0.1 — événements robustes aux réponses inattendues — 2026-12-15
 
 - Pages d'événements de forme inattendue (`results` null ou pas une liste d'objets, `pagination` pas un objet, corps liste) : `Réponse inattendue (événements, page N)`, code 5, au lieu d'une trace Python (`authentik-ctl events`, `last-authentik` tous modes).
