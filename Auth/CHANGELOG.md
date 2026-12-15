@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 3.7.0 — nombre sans unité comme last — 2026-12-15
+
+- `--since`/`--until` relatifs : un nombre sans unité compte en secondes, comme `last` : `--since -300` (5 minutes), `-t -5`, `--since '-1h 30'` (1 h 0 min 30 s). Ils étaient refusés (code 2). Un nombre sans signe (`300`) reste refusé, comme dans `last`.
+
 ## last-authentik 3.6.0 — durées enchaînées comme last — 2026-12-15
 
 - `--since`/`--until` relatifs : plusieurs durées additionnées, comme `last` : `--since '-1h 30min'`, `--since -1h30min`, `-t '+2d 3h'` (chaque nombre suivi de son unité, espaces facultatifs, un seul signe en tête pour toute la somme ; guillemets nécessaires si la valeur contient des espaces). Un second signe (`-1h -30min`) ou un nombre sans unité restent refusés (code 2). Durées simples : résultats inchangés.
