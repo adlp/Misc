@@ -164,6 +164,12 @@ Résolution : `#pk` lit `users/<pk>/` ; un nom est cherché par le filtre `usern
 
 `enable-user` : même résolution, pas de garde « compte du jeton », pas de sessions ; déjà actif : `déjà actif`, pas un échec ; sinon confirmation `Réactiver USER ? [o/N]` puis `PATCH`.
 
+Pannes et interruptions :
+
+- erreur réseau (délai dépassé…) sur le `PATCH` : le compte est relu ; s'il est dans l'état voulu, c'est fait (`désactivé (vérifié après l'erreur réseau)`, filet compris) ; s'il est resté dans l'ancien état, échec pour ce compte et on passe au suivant ; s'il est illisible, arrêt en code 3 ;
+- arrêt (Ctrl-C, code 1 ; erreur réseau, code 3) : message sur l'état du compte en cours — `non modifié` (rien n'était parti), `état incertain` (`PATCH` envoyé, sans réponse), ou `désactivé, mais vérification des sessions restantes interrompue` — avec la commande à relancer (`… -y` : relance sans risque, un compte déjà désactivé ne passe que par le filet), puis la liste `Non traités : …` ;
+- réponse du serveur de forme inattendue (`results` absent de type liste, `pagination` pas un objet, corps qui n'est pas un objet) : utilisateurs → `recherche impossible`, échec ; sessions → illisibles (comme un refus) ; pour `sessions` et `revoke-user`, code 5 au lieu d'une trace Python ; pour `last-authentik`, sessions illisibles (avertissement, `gone - no logout`).
+
 Effet exact de la désactivation, tel que vérifié dans le source d'Authentik (`main` et 2024.2) :
 
 - le compte est conservé (rien n'est supprimé) mais ne peut plus se connecter (`is_active` faux) ;

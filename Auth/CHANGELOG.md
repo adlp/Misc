@@ -1,5 +1,12 @@
 # Changelog — Auth
 
+## authentik-ctl 1.1.1 — disable-user / enable-user robustes aux pannes — 2026-12-15
+
+- Erreur réseau sur le `PATCH` d'un compte : le compte est relu au lieu d'arrêter à l'aveugle ; appliqué = fait (filet des sessions compris), non appliqué = échec et compte suivant, illisible = code 3.
+- Ctrl-C ou erreur réseau en cours de traitement : plus de trace Python ; message d'état du compte en cours (`non modifié`, `état incertain`, `désactivé, mais vérification des sessions restantes interrompue`), commande à relancer, liste des comptes non traités.
+- Réponses de liste de forme inattendue (`results` null ou pas une liste d'objets, `pagination` pas un objet, corps liste) : traitées comme illisibles au lieu d'une trace Python (sessions : code 5, ou illisibles en mode souple ; recherche d'utilisateurs : échec du compte).
+- Un pk renvoyé par le serveur qui n'est pas numérique est refusé (jamais de `PATCH users/None/`).
+
 ## authentik-ctl 1.1.0 — disable-user / enable-user (kick-ban / unban) — 2026-12-15
 
 - `disable-user USER…` (alias `kick-ban`) : désactive des comptes (`PATCH users/<pk>/` `{"is_active": false}`) ; le compte est conservé mais ne peut plus se connecter, le serveur supprime ses sessions ; filet : sessions relues, celles qui restent révoquées une à une. Bloque l'utilisateur et coupe toutes ses sessions en une commande.

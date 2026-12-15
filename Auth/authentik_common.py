@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import ipaddress
 import os
 import re
+import shlex
 import sys
 import uuid
 
@@ -148,6 +149,25 @@ def api_request(cfg, method, path, json=None, params=None):
     except requests.RequestException as e:
         _network_error(cfg, e)
 
+def api_try(cfg, method, path, json=None, params=None):
+    """Comme api_request, sans arrêt sur erreur réseau : (réponse, None) ou (None, exception).
+    Pour une requête dont l'effet doit être vérifié après une erreur (PATCH d'un compte)."""
+    try:
+        return requests.request(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout), None
+    except requests.RequestException as e:
+        return None, e
+
+def list_page(data):
+    """(résultats, page suivante) d'une page de liste de l'API, ou None si la forme est inattendue
+    (pas un objet, `results` pas une liste d'objets, `pagination` pas un objet)."""
+    if not isinstance(data, dict):
+        return None
+    results = data.get('results', [])
+    pagination = data.get('pagination') or {}
+    if not isinstance(results, list) or not all(isinstance(x, dict) for x in results) or not isinstance(pagination, dict):
+        return None
+    return results, pagination.get('next') or 0
+
 # 🧰 Filtres (communs aux événements et aux sessions)
 
 class Filters:
@@ -203,7 +223,7 @@ def session_line(sess, username, ip):
 
 def fetch_sessions(cfg, soft=False):
     """Toutes les sessions authentifiées, la plus récemment utilisée d'abord.
-    soft : None si une page est illisible (HTTP ≠ 200, non JSON) au lieu du code 5."""
+    soft : None si une page est illisible (HTTP ≠ 200, non JSON, forme inattendue) au lieu du code 5."""
     sessions = []
     spage = 1
     sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
@@ -211,8 +231,14 @@ def fetch_sessions(cfg, soft=False):
         data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage}, soft=soft)
         if data is None:
             return None
-        sessions += data.get('results', [])
-        spage = (data.get('pagination') or {}).get('next') or 0
+        page = list_page(data)
+        if page is None:
+            if soft:
+                return None
+            print(f"Réponse inattendue (sessions, page {spage}) : {str(data)[:300]}", file=sys.stderr)
+            sys.exit(5)
+        sessions += page[0]
+        spage = page[1]
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
     return sessions
 
@@ -365,10 +391,11 @@ def _users_query(cfg, params):
                 data = r.json()
             except ValueError:
                 pass
-        if not isinstance(data, dict):
+        lp = list_page(data)
+        if lp is None:
             return None, f"HTTP {r.status_code} {r.reason} : {r.text[:300]}"
-        users += [u for u in data.get('results', []) if isinstance(u, dict)]
-        page = (data.get('pagination') or {}).get('next') or 0
+        users += lp[0]
+        page = lp[1]
     return users, None
 
 def find_user(cfg, target):
@@ -464,11 +491,26 @@ def sweep_sessions(cfg, label, pk):
         print(f"{label} : {revoked} session(s) restante(s) révoquée(s)")
     return ok
 
+def _user_state(cfg, pk):
+    """is_active relu (True/False), ou None si illisible (réseau compris)."""
+    r, _ = api_try(cfg, 'GET', f"{cfg.query_users}{pk}/")
+    if r is None or r.status_code != 200:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    state = data.get('is_active') if isinstance(data, dict) else None
+    return state if isinstance(state, bool) else None
+
 def set_users_active(cfg, users, active, full=False, yes=False):
     """Désactive (active=False) ou réactive (active=True) chaque utilisateur (nom, ou #pk ;
-    doublons sans casse ignorés) par PATCH is_active. Désactivation : refus du compte du jeton,
-    sessions comptées avant (nombre affiché dans la confirmation), filet sweep_sessions après.
-    Déjà dans l'état voulu : pas un échec. Rend le nombre d'utilisateurs en échec."""
+    un même compte traité une fois) par PATCH is_active. Désactivation : refus du compte du
+    jeton, sessions comptées avant (nombre affiché dans la confirmation), filet sweep_sessions après.
+    Déjà dans l'état voulu : pas un échec. Rend le nombre d'utilisateurs en échec.
+    Erreur réseau sur le PATCH : compte relu ; état voulu = fait, ancien état = échec, illisible = code 3.
+    Arrêt (Ctrl-C, code 3) une fois le PATCH parti : message d'état incertain + relance à faire."""
+    cmd = 'enable-user' if active else 'disable-user'
     failed = 0
     cache = {}
     def sessions_of(pk):
@@ -478,54 +520,98 @@ def set_users_active(cfg, users, active, full=False, yes=False):
             if cache['all'] is None:
                 print("Avertissement : sessions illisibles (droits du jeton ?), nombre de sessions inconnu", file=sys.stderr)
         return None if cache['all'] is None else len(active_sessions(cache['all'], pk))
+    labels = list(dict.fromkeys(users))
+    phase, label, idx = None, None, 0   # phase : 'avant' (rien envoyé), 'envoi' (PATCH en vol), 'filet' (état appliqué)
+    def stop_notice():
+        """Ce qui est sûr de l'arrêt en cours, pour le compte en cours et ceux non traités."""
+        rerun = f"relancer `authentik-ctl {cmd} {shlex.quote(label)} -y`"
+        if phase == 'envoi':
+            print(f"{label} : état incertain (la modification a pu être appliquée) ; {rerun} pour vérifier", file=sys.stderr)
+        elif phase == 'filet':
+            print(f"{label} : désactivé, mais vérification des sessions restantes interrompue ; {rerun} pour la terminer", file=sys.stderr)
+        elif phase == 'avant':
+            print(f"{label} : non modifié", file=sys.stderr)
+        rest = labels[idx + 1:]
+        if rest:
+            print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
     done_pks = set()   # doublons par compte résolu, pas par nom : Zed et ZED peuvent être deux comptes
-    for label in dict.fromkeys(users):
-        user, err = find_user(cfg, label)
-        if user is None:
-            print(f"{label} : {err}", file=sys.stderr)
-            failed += 1
-            continue
-        pk = user.get('pk')
-        if str(pk) in done_pks:
-            continue
-        done_pks.add(str(pk))
-        n = None
-        if not active:
-            me = current_user_pk(cfg)
-            if me is None:   # compte du jeton inconnu : la cible pourrait l'être, refus (fail-closed)
-                print(f"{label} : refus, compte du jeton inconnu (users/me/ illisible)", file=sys.stderr)
+    try:
+        for idx, label in enumerate(labels):
+            phase = 'avant'
+            user, err = find_user(cfg, label)
+            if user is None:
+                print(f"{label} : {err}", file=sys.stderr)
                 failed += 1
                 continue
-            if str(me) == str(pk):
-                print(f"{label} : refus, c'est le compte du jeton (#{me}) : il se couperait lui-même l'accès", file=sys.stderr)
+            pk = user.get('pk')
+            if not re.fullmatch(r'[0-9]+', str(pk)):   # va dans le chemin du PATCH : jamais users/None/
+                print(f"{label} : réponse inattendue du serveur (pk {pk!r})", file=sys.stderr)
                 failed += 1
                 continue
-            n = sessions_of(pk)
-        print(account_line(user, None if active else '?' if n is None else n))
-        if full:
-            print(json.dumps(user, indent=2))
-        if user.get('is_active') is active:
-            print(f"{label} : {'déjà actif' if active else 'déjà désactivé'}")
-        else:
-            if active:
-                question, declined, refused, done = (f"Réactiver {label} ? [o/N] ", "non réactivé", "réactivation refusée", "réactivé")
+            if str(pk) in done_pks:
+                continue
+            done_pks.add(str(pk))
+            n = None
+            if not active:
+                me = current_user_pk(cfg)
+                if me is None:   # compte du jeton inconnu : la cible pourrait l'être, refus (fail-closed)
+                    print(f"{label} : refus, compte du jeton inconnu (users/me/ illisible)", file=sys.stderr)
+                    failed += 1
+                    continue
+                if str(me) == str(pk):
+                    print(f"{label} : refus, c'est le compte du jeton (#{me}) : il se couperait lui-même l'accès", file=sys.stderr)
+                    failed += 1
+                    continue
+                n = sessions_of(pk)
+            print(account_line(user, None if active else '?' if n is None else n))
+            if full:
+                print(json.dumps(user, indent=2))
+            if user.get('is_active') is active:
+                print(f"{label} : {'déjà actif' if active else 'déjà désactivé'}")
             else:
-                question, declined, refused, done = (f"Désactiver {label} ({'?' if n is None else n} session(s) révoquée(s)) ? [o/N] ", "non désactivé", "désactivation refusée", "désactivé")
-            if not confirm(question, yes, "Interrompu : rien d'autre n'est modifié."):
-                print(f"{label} : {declined}")
-                failed += 1
-                continue
-            r = api_request(cfg, 'PATCH', f"{cfg.query_users}{pk}/", json={'is_active': active})
-            if r.status_code != 200:
-                print(f"{label} : {refused} : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
-                failed += 1
-                continue
-            print(f"{label} : {done}")
-        if not active:
-            if not sweep_sessions(cfg, label, pk):
-                failed += 1
-            if cache.get('all') is not None:   # ses sessions n'existent plus : ne pas les recompter pour un autre argument
-                cache['all'] = [x for x in cache['all'] if str(x.get('user')) != str(pk)]
+                if active:
+                    question, declined, refused, done = (f"Réactiver {label} ? [o/N] ", "non réactivé", "réactivation refusée", "réactivé")
+                else:
+                    question, declined, refused, done = (f"Désactiver {label} ({'?' if n is None else n} session(s) révoquée(s)) ? [o/N] ", "non désactivé", "désactivation refusée", "désactivé")
+                if not confirm(question, yes, "Interrompu : rien d'autre n'est modifié."):
+                    print(f"{label} : {declined}")
+                    failed += 1
+                    continue
+                phase = 'envoi'
+                r, neterr = api_try(cfg, 'PATCH', f"{cfg.query_users}{pk}/", json={'is_active': active})
+                if r is None:
+                    print(f"{label} : erreur réseau pendant l'envoi ({neterr}) : relecture du compte", file=sys.stderr)
+                    state = _user_state(cfg, pk)
+                    if state is None:
+                        _network_error(cfg, neterr)   # code 3 ; stop_notice dit l'état incertain
+                    if state is not active:
+                        print(f"{label} : {declined} (modification non appliquée)", file=sys.stderr)
+                        failed += 1
+                        continue
+                    print(f"{label} : {done} (vérifié après l'erreur réseau)")
+                elif r.status_code != 200:
+                    print(f"{label} : {refused} : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+                    failed += 1
+                    continue
+                else:
+                    print(f"{label} : {done}")
+            if not active:
+                phase = 'filet'
+                if not sweep_sessions(cfg, label, pk):
+                    failed += 1
+                if cache.get('all') is not None:   # ses sessions n'existent plus : ne pas les recompter pour un autre argument
+                    cache['all'] = [x for x in cache['all'] if str(x.get('user')) != str(pk)]
+            phase = None
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        stop_notice()
+        sys.exit(1)
+    except SystemExit as e:
+        if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
+            stop_notice()
+        elif e.code == 1 and phase == 'avant':   # Ctrl-C pendant la confirmation (confirm)
+            stop_notice()
+        raise
     return failed
 
 def disable_users(cfg, users, full=False, yes=False):
