@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+
+import configparser
+import requests
+import argparse
+import json
+from datetime import datetime
+import os
+import sys
+
+__version__ = "2.1.0"
+
+# 🔧 Lecture du fichier INI
+cfgfile=os.path.expanduser("~/.authentikrc")
+if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(cfgfile)
+else:
+    print(f'No config file {cfgfile}')
+    sys.exit(4)
+
+dsn=config.get('authentik', 'dsn',fallback=None)
+if dsn:
+    import sentry_sdk
+    myselfile= os.path.basename(__file__) if "__file__" in globals() else os.path.basename(sys.argv[0])
+    sentry_sdk.init(
+        dsn=dsn,
+        environment="production",
+        release=f"{myselfile}@{__version__}",
+        # Set traces_sample_rate to 1.0 to capture 100%
+        # of transactions for performance monitoring.
+        # We recommend adjusting this value in production.
+        traces_sample_rate=1.0
+        )
+
+def parse_date(date_str):
+    return datetime.strptime(date_str, "%Y-%m-%d")
+
+def newGet(dico: dict, path: str, default=None, split=","):
+    """
+    Récupère une valeur dans un dictionnaire imbriqué en suivant un chemin de clés séparées par des virgules.
+    Exemple : newGet(dico, "a,b,c", None) -> dico['a']['b']['c'] si elles existent, sinon None.
+    """
+    keys = path.split(split)
+    current = dico
+    for key in keys:
+        if isinstance(current, dict) and key in current:
+            current = current[key]
+        else:
+            return default
+    return current
+
+# 🧰 Arguments CLI pour filtrage
+parser = argparse.ArgumentParser(description="Interroge l'API Authentik")
+parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
+parser.add_argument('-a','--action', help='Filtrer par action (pex login_failed)',action="append")
+parser.add_argument('-A','--exclude-action', help='Exclure un type d’action',action="append")
+parser.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
+parser.add_argument('-U','--exclude-username', help='Exclure un nom d’utilisateur',action="append")
+parser.add_argument('-e','--email', help='Filtrer par email',action="append")
+parser.add_argument('-E','--exclude-email', help='Exclure un email',action="append")
+parser.add_argument('-b','--brand', help='Filtrer par brand',action="append")
+parser.add_argument('-B','--exclude-brand', help='Exclure un brand',action="append")
+parser.add_argument('-C','--no-exclude-config',help='Exclusion de l’exclusion nouseractip',action='store_true')
+parser.add_argument('-i','--id',help="Filtrer par id d'event",action="append")
+parser.add_argument('--ip',help="Filtrer par ip client",action="append")
+parser.add_argument('--exclude-ip',help="Exclure par ip client",action="append",dest="noip")
+parser.add_argument('-f','--full', help='Affiche toutes les infos des logs',action='store_true')
+parser.add_argument('-l',"--limit", type=int, help="Nombre maximum de logs à afficher")
+parser.add_argument("--date-min", type=str, help="Date de début (YYYY-MM-DD)")
+parser.add_argument("--date-max", type=str, help="Date de fin (YYYY-MM-DD)")
+parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
+args = parser.parse_args()
+
+
+
+url             = config.get(args.section, 'url',fallback=None)
+token           = config.get(args.section, 'token',fallback=None)
+excluding       = config.get(args.section,'nouseractip',fallback=None)
+query_event     = config.get(args.section,'query_event', fallback="/api/v3/events/events/")
+query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
+hideusertmp     = config.get(args.section,'hideuser',fallback='')
+hideuser        = hideusertmp.split(',')
+
+page=1
+cpt=1
+filtered = []
+actions=None
+noactions=None
+usernames=None
+nousernames=None
+emails=None
+noemails=None
+brands=None
+nobrands=None
+limit = int(config.get(args.section,'event_limit',fallback='20'))
+
+if args.action:
+    actions   = [u.lower() for u in args.action]
+if args.exclude_action:
+    noactions = [u.lower() for u in args.exclude_action]
+if args.username:
+    usernames   = [u.lower() for u in args.username]
+if args.exclude_username:
+    nousernames = [u.lower() for u in args.exclude_username]
+if args.email:
+    emails      = [e.lower() for e in args.email]
+if args.exclude_email:
+    noemails    = [e.lower() for e in args.exclude_email]
+if args.brand:
+    brands      = [b.lower() for b in args.brand]
+if args.exclude_brand:
+    nobrands    = [b.lower() for b in args.exclude_brand]
+if args.limit:
+    limit=args.limit
+
+if args.no_exclude_config:
+    excluding=None
+elif excluding:
+    excludes=excluding.split(',')
+
+# 📡 Requête API
+headers = {
+    'Authorization': f'Bearer {token}',
+    'Accept': 'application/json'
+    }
+
+while cpt:
+    response = requests.get(f"{url}{query_event}?page={page}", headers=headers)
+    
+    if response.status_code == 200:
+        data= response.json()
+        #users = response.json().get('results', [])
+        users = data.get('results', [])
+        
+        # 🔍 Filtrage
+        for user in users:
+            #print(user)
+            client_ip=user.get('client_ip','None')
+            if client_ip == None:
+                client_ip='None'
+            username=user.get('user', {}).get('username', None)
+            if username == None:
+                username= 'None'
+            else:
+                username=username.lower()
+            brand=user.get('brand',{}).get('name','None')
+#     "name": "Brand authentik.santeol.com",
+# Default brand
+            if brand=="Default brand":
+                brand="Default"
+            else:
+                brand=brand.split(' ')[1]
+
+            if excluding and f'{username}:{user.get("action","")}:{client_ip}' in excludes:
+                continue
+    
+            if actions and not user.get('action','').lower() in actions:
+                continue
+            if noactions and user.get('action','').lower() in noactions:
+                continue
+            if brands and not brand in brands:
+                continue
+            if nobrands and brand in nobrands:
+                continue
+            if args.ip and not client_ip in args.ip:
+                continue
+            if args.noip and client_ip in args.ip:
+                continue
+            if args.id and not user.get('pk','') in args.id:
+                continue
+            #if args.username and args.username.lower() not in user['username'].lower():
+            #if args.username and args.username.lower() not in user.get('user', {}).get('username', 'inconnu').lower():
+            if usernames and not username in usernames:
+                continue
+            #if args.exclude_username and args.exclude_username.lower() in user['username'].lower():
+            #if args.exclude_username and args.exclude_username.lower() in user.get('user', {}).get('username', 'inconnu').lower():
+            if nousernames and username in nousernames:
+                continue
+
+            if emails and not user['email'].lower() in emails:
+                continue
+            if noemails and user['email'].lower() in noemails:
+                continue
+
+            if args.date_min or args.date_max:
+                created = user.get("created")
+                if not created:
+                    continue
+                event_date = datetime.strptime(created[:10], "%Y-%m-%d")
+            
+                if args.date_min and event_date < parse_date(args.date_min):
+                    continue
+                if args.date_max and event_date > parse_date(args.date_max):
+                    continue
+    
+            if limit and cpt > limit:
+                cpt=0
+                break
+            elif f'{username}%{brand}' in hideuser:
+                1
+            else:
+                # 🖨️ Affichage des logs
+                outPost=newGet(user,"context,outpost,instance,name","")
+                There=user.get('context',{}).get('authorized_application',{}).get('name','')
+                kwhat=user.get('action','')
+                what=f'{There}\{outPost}\{kwhat}'
+                whatd=f"{what[:20]:20}"
+                affna=f"{username}({user.get('context',{}).get('auth_method_args',{}).get('source',{}).get('name','')})"
+                print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
+                #print(f"📅 Date       : {user.get('created')}")
+                #print(f"👤 utilisateur : {user.get('user', {}).get('username', 'inconnu')}")
+                #print(f"📧 email      : {user.get('user', {}).get('email', 'non fourni')}")
+                #print(f"🆔 id         : {user.get('pk')}")
+                #print("-" * 40)
+                if args.full:
+                    #print(user)
+                    print(json.dumps(user, indent=2))
+                cpt+=1
+
+        pagination=data.get("pagination",{})
+        if pagination.get("next") and cpt:
+            page=pagination["next"]
+        else:
+            break
+    else:
+        print("Mauvaise reponse")
+        print(response)
+        break
+
+    # 📊 Limite d'affichage
+    #if args.limit:
+    #    filtered = filtered[:args.limit]
+
+    # 📤 Affichage
+
+
+#    print(f"❌ Erreur {response.status_code}")
+#    print(json.dumps(json.loads(response.text), indent=2))
+    
+
+

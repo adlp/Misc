@@ -75,6 +75,10 @@ scp adlp-octopussy:/tmp/backup-octopussy.tgz /tmp/backup-octopussy.tgz
 ### uciRuleFromName
 Script shell pour activer ou désactiver une règle de pare-feu en ligne de commande.
 
+## Auth
+### last-authentik
+Script Python listant les événements de l'API Authentik à la manière de `last` : filtres par action, utilisateur, email, brand, IP, id, dates ; exclusions configurables.
+
 ## Borg
 ### borgHelper
 Script Python 3 d'aide à la gestion des sauvegardes BorgBackup.
