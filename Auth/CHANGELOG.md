@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## last-authentik 2.1.5 — -e/-E réparés — 2026-12-15
+
+- **`-e`/`-E`** : lisaient `email` au premier niveau de l'événement (`KeyError` systématique) ; lisent maintenant `user.email`, comparé en minuscules. Événement sans email : jamais trouvé par `-e`, jamais exclu par `-E`.
+
 ## last-authentik 2.1.4 — --exclude-ip réparé — 2026-12-15
 
 - **`--exclude-ip`** : testait la liste de `--ip` au lieu de la sienne — seul, plantage `TypeError` ; avec `--ip`, excluait les IP de `--ip`. Exclut maintenant les IP données (`None` = événements sans IP).

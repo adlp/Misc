@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 import sys
 
-__version__ = "2.1.4"
+__version__ = "2.1.5"
 
 # 🔧 Lecture du fichier INI
 cfgfile=os.path.expanduser("~/.authentikrc")
@@ -179,9 +179,10 @@ while cpt:
             if nousernames and username in nousernames:
                 continue
 
-            if emails and not user['email'].lower() in emails:
+            email=(newGet(user,'user,email') or '').lower()
+            if emails and not email in emails:
                 continue
-            if noemails and user['email'].lower() in noemails:
+            if noemails and email in noemails:
                 continue
 
             if args.date_min or args.date_max:
