@@ -42,7 +42,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 
 ```
 last-authentik [-V] [--failed|--bad] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
-               [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP] [-f] [-l|-n N]
+               [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP] [-f] [-l|-n N|-N]
                [--since T] [-t|--until T] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ]
                [-F] [--time-format notime|short|full|iso] [-R] [-w] [--no-hide] [-s SECTION] [USER…]
 ```
@@ -58,7 +58,7 @@ Trois modes :
 Options communes aux trois modes :
 
 - Filtres (répétables, sans casse) : `-u`/`-U` utilisateur, et les noms donnés en arguments (`last-authentik alice bob` = `-u alice -u bob`), `-e`/`-E` email, `-b`/`-B` brand, `-i` id d'événement, `--ip`/`--exclude-ip` IP cliente ; exclusions `nouseractip` de la configuration (`-C` pour les ignorer). `None` désigne un champ absent (utilisateur, IP, brand).
-- `-l N` ou `-n N` : nombre maximum de lignes affichées (`0` = sans limite, remplace `event_limit`).
+- `-l N` ou `-n N` : nombre maximum de lignes affichées (`0` = sans limite, remplace `event_limit`). `-N` (N chiffres, ex. `-5`) est équivalent à `-n N`, comme `last -5` : conversion de la ligne de commande avant l'analyse des options, seulement pour un `-N` en position d'option (pas la valeur d'une autre option, ex. `-u -5` ou `-n -2`, ni ce qui suit `--`) ; le dernier de `-N`/`-n`/`-l` l'emporte.
 - `--since T` / `-t T`, `--until T` : bornes incluses, à l'instant près, en **heure locale**. `T` : `AAAA-MM-JJ`, `AAAA-MM-JJ hh:mm`, `AAAA-MM-JJ hh:mm:ss`, `today`, `yesterday`, `now`, ou relatif `-N`/`+N` suivi de `min`, `hours`, `days`, `weeks` (ex. `--since -2days`, `-t -3hours`). Forme invalide : code 2. (`-s` reste la section : `--since` n'a pas de forme courte.)
 - `--date-min`/`--date-max` : bornes incluses, comparées à la date **UTC** de l'événement (inchangé).
 - `-f` : l'événement complet en JSON après sa ligne.
@@ -85,17 +85,17 @@ authentik begins Tue Dec  1 09:17:52 2026
 
 ### Appariement login/logout (mode last) — approximatif
 
-Authentik n'a pas d'identifiant de session commun aux événements `login` et `logout` : l'appariement est déduit. Les événements arrivent du plus récent au plus ancien ; clé = (utilisateur sans casse, IP cliente). Un `logout` est mis en attente sur sa clé ; un `login` prend le plus ancien des `logout` en attente de sa clé (le plus proche après lui), qui devient sa fin. Un `logout` ne sert qu'une fois ; un `logout` sans `login` est ignoré.
+Authentik n'a pas d'identifiant de session commun aux événements `login` et `logout` : l'appariement est déduit. Les événements arrivent du plus récent au plus ancien ; clé = (utilisateur sans casse, IP cliente, brand) : le brand joue le rôle du tty de `last`, un `logout` sur un brand ne ferme pas un `login` d'un autre brand (`None` = brand absent, une clé comme une autre). Un `logout` est mis en attente sur sa clé ; un `login` prend le plus ancien des `logout` en attente de sa clé (le plus proche après lui), qui devient sa fin. Un `logout` ne sert qu'une fois ; un `logout` sans `login` est ignoré.
 
 Un `login` sans `logout` est `still logged in` si son utilisateur a des sessions authentifiées actives (non expirées), sinon `gone - no logout` :
 
 - k = nombre de sessions actives de l'utilisateur ; seuls ses k `login` non appariés les plus récents sont candidats, et chacun doit trouver une session pas encore attribuée dont la dernière utilisation (`last_used`) est postérieure ou égale à l'heure du `login` ;
-- sessions lues une seule fois, seulement si une ligne en a besoin ; l'utilisateur est reconnu par son pk (événements récents), sinon par son nom lu sur `query_users` ;
+- sessions lues une seule fois, seulement si une ligne en a besoin ; l'utilisateur est reconnu par son pk (événements récents), sinon par son nom lu sur `query_users` ; pour le décompte (k et attribution des sessions), un utilisateur est **une seule identité**, son nom sans casse, qu'un `login` porte un pk ou non : un `login` récent avec pk et un `login` ancien sans pk du même nom se partagent les mêmes sessions (une session n'est attribuée qu'une fois ; un événement sans nom est compté par son pk) ;
 - sessions illisibles (droits du jeton, HTTP ≠ 200) : avertissement unique sur stderr, toutes ces lignes en `gone - no logout`.
 
 L'appariement porte sur **tous** les `login`/`logout` lus, avant les filtres d'affichage : une sortie filtrée (`-u`, `-b`, `--ip`, `--until`, `hideuser`…) est un sous-ensemble de la sortie complète, et la limite `-n` ne change aucune ligne affichée (elle ne coupe que des connexions plus anciennes).
 
-Limites : plusieurs sessions simultanées d'un même utilisateur depuis la même IP peuvent être appariées « en escalier » plutôt qu'à leur vraie fin ; une session expirée ou terminée sans `logout` (fermeture du navigateur, expiration) reste `gone - no logout` ; le compte `still logged in` ne distingue pas les IP (les sessions ne sont rapprochées des `login` que par utilisateur et par date) ; les `login` plus anciens que `--since`/`--date-min` ne sont pas lus.
+Limites : plusieurs sessions simultanées d'un même utilisateur depuis la même IP et le même brand peuvent être appariées « en escalier » plutôt qu'à leur vraie fin ; une session expirée ou terminée sans `logout` (fermeture du navigateur, expiration) reste `gone - no logout` ; le compte `still logged in` ne distingue pas les IP (les sessions ne sont rapprochées des `login` que par utilisateur et par date) ; les `login` plus anciens que `--since`/`--date-min` ne sont pas lus.
 
 ### Préfiltrage côté serveur
 

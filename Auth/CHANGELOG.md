@@ -1,5 +1,12 @@
 # Changelog — Auth
 
+## last-authentik 3.1.0 — appariement par brand, identité unique, -NOMBRE — 2026-12-15
+
+- Appariement login/logout : la clé devient (utilisateur, IP, brand) ; le brand joue le rôle du tty de `last`. Un `logout` sur un brand ne ferme plus un `login` plus récent d'un autre brand (qui affichait une fin fausse tandis que le vrai `login` restait « still logged in »).
+- `still logged in` : un utilisateur est une seule identité (son nom sans casse), qu'un `login` porte un pk ou non : une session n'est plus attribuée deux fois. Un événement sans nom d'utilisateur est compté par son pk.
+- `-NOMBRE` (ex. `-5`) = `-n NOMBRE`, comme `last -5` (il était pris pour un nom d'utilisateur : sortie vide, code 0). Seulement en position d'option : la valeur d'une option (`-n -2`, `-u -5`, `--limit -3`, `-Fn -2`) et ce qui suit `--` ne sont pas touchés.
+- Données sans brand différent ni pk mélangé : sortie inchangée (comparée à la version précédente sur les jeux de test).
+
 ## authentik-ctl 1.1.3 — revoke-user : résolution des utilisateurs comme disable-user — 2026-12-15
 
 - `revoke-user` résout chaque argument comme `disable-user` (`#pk`, nom exact sensible à la casse, sinon égalité sans casse si un seul compte correspond) et choisit les sessions par pk, jamais par nom : `Zed` ne révoque plus aussi les sessions de `ZED`.

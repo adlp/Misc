@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.0.1"
+__version__ = "3.1.0"
 
 # 🕰️ Instants --since/--until (heure locale)
 
@@ -61,8 +61,45 @@ def fix_relative_argv(argv):
         i += 1
     return out
 
+def fix_number_argv(argv):
+    """`-5` (comme `last -5`) = `-n 5` : argparse le prendrait pour un nom d'utilisateur. Seul un
+    `-NOMBRE` en position d'option est converti : pas la valeur d'une option (`-n -2`, `-u -5`,
+    `-Fn -2`…), pas ce qui suit `--`. Une option est reconnue par son nom exact ou son abréviation
+    sans ambiguïté, comme argparse."""
+    def takes_value(a):
+        """Vrai si le jeton a (option) attend sa valeur dans le jeton suivant."""
+        acts = parser._option_string_actions
+        if a.startswith('--'):
+            if '=' in a:
+                return False
+            found = {id(acts[o]): acts[o] for o in acts if o == a} or {id(acts[o]): acts[o] for o in acts if o.startswith(a) and o.startswith('--')}
+            return len(found) == 1 and next(iter(found.values())).nargs != 0
+        for i, ch in enumerate(a[1:], 1):
+            act = acts.get('-' + ch)
+            if act is None:
+                return False
+            if act.nargs != 0:
+                return i == len(a) - 1   # valeur collée (-uAlice) sinon
+        return False
+    out = []
+    pending_value = False
+    for i, a in enumerate(argv):
+        if a == '--':
+            out += argv[i:]
+            break
+        if pending_value:
+            out.append(a)
+            pending_value = False
+        elif re.fullmatch(r'-\d+', a):
+            out += ['-n', a[1:]]
+        else:
+            out.append(a)
+            pending_value = a.startswith('-') and len(a) > 1 and takes_value(a)
+    return out
+
 # 🧰 Arguments CLI
-parser = argparse.ArgumentParser(description="Connexions à Authentik, à la manière de last (--failed : lastb ; -a/-A : événements bruts)")
+parser = argparse.ArgumentParser(description="Connexions à Authentik, à la manière de last (--failed : lastb ; -a/-A : événements bruts)",
+                                 epilog="-NOMBRE = -n NOMBRE (comme last -5).")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
 parser.add_argument('-a','--action', help='Mode brut : filtrer par action (pex login_failed)',action="append")
 parser.add_argument('-A','--exclude-action', help='Mode brut : exclure un type d’action',action="append")
@@ -94,7 +131,7 @@ parser.add_argument('users', nargs='*', metavar='USER', help="Nom d'utilisateur 
 parser.add_argument('-S','--sessions', action='store_true', help=argparse.SUPPRESS)
 parser.add_argument('--revoke','--revoke-user', action='store_true', dest='revoke', help=argparse.SUPPRESS)
 parser.add_argument('-y','--yes', action='store_true', help=argparse.SUPPRESS)
-args = parser.parse_intermixed_args(fix_relative_argv(sys.argv[1:]))
+args = parser.parse_intermixed_args(fix_number_argv(fix_relative_argv(sys.argv[1:])))
 
 if args.sessions:
     parser.error("-S/--sessions : remplacé par « authentik-ctl sessions »")
@@ -214,7 +251,7 @@ if args.failed:
 # 🔑 Mode last : connexions réussies (login), appariées avec les déconnexions (logout)
 #
 # Flux reçu en ordre -created (du plus récent au plus ancien). Clé = (utilisateur en
-# minuscules, client_ip). Un logout est empilé dans pending[clé] ; un login prend le
+# minuscules, client_ip, brand) : le brand joue le rôle du tty de last. Un logout est empilé dans pending[clé] ; un login prend le
 # DERNIER logout empilé de sa clé (le plus ancien des logouts plus récents) : c'est sa fin.
 # Un logout ne sert qu'une fois. L'appariement porte sur TOUS les login/logout lus, avant
 # les filtres d'affichage (-u, -b, --until, --date-max, hideuser…) : une sortie filtrée
@@ -301,7 +338,7 @@ class Unpaired:
 params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
 if cfg.page_size > 0:
     params['page_size'] = cfg.page_size
-pending = {}    # (utilisateur, ip) → fins disponibles (datetime), la plus récente d'abord
+pending = {}    # (utilisateur, ip, brand) → fins disponibles (datetime), la plus récente d'abord
 unpaired = {}   # identité de l'utilisateur → Unpaired
 page = 1
 shown = 0
@@ -323,7 +360,7 @@ while not done:
             done = True
             break
         username, brand, client_ip, _ = ak.event_fields(event)
-        key = (username, client_ip)
+        key = (username, client_ip, brand)
         if action == 'logout':
             pending.setdefault(key, []).append(created)
             continue
@@ -331,7 +368,12 @@ while not done:
         idx = None
         if end is None and isinstance(event.get('user'), dict):
             user = event['user']
-            ident = ('pk', user['pk']) if user.get('pk') is not None else ('name', username)
+            # un utilisateur = une identité, avec ou sans pk dans ses événements (un seul compteur
+            # de sessions attribuées) : son nom ; sans nom, son pk
+            if ak.as_text(user.get('username')):
+                ident = ('name', username)
+            else:
+                ident = ('pk', user.get('pk'))
             unp = unpaired.setdefault(ident, Unpaired())
             unp.times.append(created)
             idx = len(unp.times) - 1
