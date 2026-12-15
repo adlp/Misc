@@ -13,7 +13,7 @@ import ipaddress
 import os
 import sys
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 def parse_date(date_str):
     try:
@@ -85,14 +85,10 @@ if dsn:
         traces_sample_rate=1.0
         )
 
-
-
-
 url             = config.get(args.section, 'url',fallback=None)
 token           = config.get(args.section, 'token',fallback=None)
 excluding       = config.get(args.section,'nouseractip',fallback=None)
 query_event     = config.get(args.section,'query_event', fallback="/api/v3/events/events/")
-query_authsess  = config.get(args.section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
 timeout         = config.getfloat(args.section,'timeout',fallback=30)
 page_size       = config.getint(args.section,'page_size',fallback=100)
 hideusertmp     = config.get(args.section,'hideuser',fallback='')
@@ -105,8 +101,8 @@ for key, val in (('url', url), ('token', token)):
 url = url.rstrip('/')
 
 page=1
-cpt=1
-filtered = []
+shown=0       # lignes affichées
+done=False    # limite atteinte ou --date-min dépassée
 actions=None
 noactions=None
 usernames=None
@@ -169,7 +165,7 @@ headers = {
     'Accept': 'application/json'
     }
 
-while cpt:
+while not done:
     try:
         response = requests.get(f"{url}{query_event}", params={**params, 'page': page}, headers=headers, timeout=timeout)
     except requests.RequestException as e:
@@ -184,12 +180,10 @@ while cpt:
         except ValueError:
             print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
             sys.exit(5)
-        #users = response.json().get('results', [])
         users = data.get('results', [])
         
         # 🔍 Filtrage
         for user in users:
-            #print(user)
             client_ip=user.get('client_ip','None')
             if client_ip == None:
                 client_ip='None'
@@ -200,7 +194,7 @@ while cpt:
                 event_date = datetime.strptime(created[:10], "%Y-%m-%d")
                 # tri -created : tous les suivants sont plus anciens → fin
                 if args.date_min and event_date < args.date_min:
-                    cpt=0
+                    done=True
                     break
                 if args.date_max and event_date > args.date_max:
                     continue
@@ -211,8 +205,7 @@ while cpt:
             else:
                 username=username.lower()
             brand=(user.get('brand') or {}).get('name') or 'None'
-#     "name": "Brand authentik.santeol.com",
-# Default brand
+            # "Brand authentik.santeol.com" → "authentik.santeol.com", "Default brand" → "Default"
             if brand=="Default brand":
                 brand="Default"
             elif ' ' in brand:
@@ -236,12 +229,8 @@ while cpt:
                 continue
             if args.id and not user.get('pk','') in args.id:
                 continue
-            #if args.username and args.username.lower() not in user['username'].lower():
-            #if args.username and args.username.lower() not in user.get('user', {}).get('username', 'inconnu').lower():
             if usernames and not username.lower() in usernames:
                 continue
-            #if args.exclude_username and args.exclude_username.lower() in user['username'].lower():
-            #if args.exclude_username and args.exclude_username.lower() in user.get('user', {}).get('username', 'inconnu').lower():
             if nousernames and username.lower() in nousernames:
                 continue
 
@@ -251,49 +240,27 @@ while cpt:
             if noemails and email in noemails:
                 continue
 
-    
-            if limit and cpt > limit:
-                cpt=0
+            if limit and shown >= limit:
+                done=True
                 break
-            elif f'{username}%{brand}'.lower() in hideuser:
-                1
-            else:
-                # 🖨️ Affichage des logs
-                outPost=newGet(user,"context,outpost,instance,name") or ''
-                There=newGet(user,'context,authorized_application,name') or ''
-                kwhat=action
-                what=f'{There}\\{outPost}\\{kwhat}'
-                whatd=f"{what[:20]:20}"
-                affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
-                print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
-                #print(f"📅 Date       : {user.get('created')}")
-                #print(f"👤 utilisateur : {user.get('user', {}).get('username', 'inconnu')}")
-                #print(f"📧 email      : {user.get('user', {}).get('email', 'non fourni')}")
-                #print(f"🆔 id         : {user.get('pk')}")
-                #print("-" * 40)
-                if args.full:
-                    #print(user)
-                    print(json.dumps(user, indent=2))
-                cpt+=1
+            if f'{username}%{brand}'.lower() in hideuser:
+                continue
+            # 🖨️ Affichage des logs
+            outPost=newGet(user,"context,outpost,instance,name") or ''
+            There=newGet(user,'context,authorized_application,name') or ''
+            what=f'{There}\\{outPost}\\{action}'
+            whatd=f"{what[:20]:20}"
+            affna=f"{username}({newGet(user,'context,auth_method_args,source,name') or ''})"
+            print(f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{user.get('created')}\t({user.get('pk','')})")
+            if args.full:
+                print(json.dumps(user, indent=2))
+            shown+=1
 
         pagination=data.get("pagination",{})
-        if pagination.get("next") and cpt:
+        if pagination.get("next") and not done:
             page=pagination["next"]
         else:
             break
     else:
         print(f"Mauvaise réponse : HTTP {response.status_code} {response.reason} : {response.text[:300]}", file=sys.stderr)
         sys.exit(5)
-
-    # 📊 Limite d'affichage
-    #if args.limit:
-    #    filtered = filtered[:args.limit]
-
-    # 📤 Affichage
-
-
-#    print(f"❌ Erreur {response.status_code}")
-#    print(json.dumps(json.loads(response.text), indent=2))
-    
-
-

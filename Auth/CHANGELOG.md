@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## last-authentik 2.2.1 — code mort retiré — 2026-12-15
+
+- Retirés : clé lue mais inutilisée `query_authsess`, liste `filtered`, code en commentaire (anciens filtres, anciens affichages, bloc final), branche `elif …: 1`, alias `kwhat`, lignes vides finales.
+- `cpt` (compteur et drapeau d'arrêt à la fois) scindé en `shown` (lignes affichées) et `done` (limite atteinte ou `--date-min` dépassée).
+- Aucun changement de comportement : sortie et code de sortie identiques à 2.2.0 sur 26 combinaisons d'options.
+
 ## last-authentik 2.2.0 — préfiltrage côté serveur — 2026-12-15
 
 - **Pagination** : `page_size` (nouvelle clé, défaut 100, plafonné par le serveur) au lieu de la taille par défaut d'Authentik ; tri `ordering=-created` demandé explicitement.
