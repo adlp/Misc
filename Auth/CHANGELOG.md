@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## last-authentik 3.12.0 — -e/-E sur les échecs de connexion — 2026-12-16
+
+- `-e`/`-E` s'appliquent aux échecs (`login_failed`) avec `--failed` (refusé jusqu'ici, code 2), `-W` et `-G` : le nom saisi est rattaché au compte Authentik (username exact, puis sans casse, puis email sans casse si le nom contient `@` ; plusieurs comptes = ambigu, aucun email ; nom inconnu = sans email, comme avant) et l'échec est filtré comme une connexion de ce compte. Avant, `-W -e X` masquait tous les échecs et `-W -E X` les gardait tous. `-G` : `ko` toujours comptés sous le nom saisi.
+- Comptes lus à la demande, par lots, seulement avec `-e`/`-E` (sans eux : aucune requête de plus, sortie identique) : la liste des utilisateurs en entier si elle est petite (≤ max(200, 4 × noms)), sinon par nom (`?username=`, `?search=`, `?email=`), 8 à la fois. Jeton refusé (401/403) : avertissement unique, noms sans email. Erreur réseau : code 3 (`résolution des noms saisis`).
+- Mode brut (`-a`/`-A`) inchangé ; authentik-ctl inchangé (1.5.1).
+
 ## authentik-ctl 1.5.1 — sync-source sans confirmation — 2026-12-16
 
 - `sync-source` ne demande plus de confirmation (une synchro est sans danger) : le plan (sources, planifications, mention « en pause ») est affiché puis envoyé, au terminal comme hors terminal ; fin du refus code 2 « hors terminal : confirmer par -y/--yes » pour cette commande seule. `-y/--yes` est accepté, sans effet (compatibilité). Pour voir avant d'envoyer : `authentik-ctl sources`.

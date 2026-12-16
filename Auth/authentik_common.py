@@ -5,6 +5,7 @@ import atexit
 import collections
 import configparser
 import contextlib
+import copy
 import http.cookiejar
 import math
 import signal
@@ -2022,6 +2023,11 @@ def parse_created(value):
     except ValueError:
         return None
 
+def attempted_name(event):
+    """Nom d'un login_failed tel que le montre `--failed` : le nom saisi (context.username), sinon
+    le nom de l'utilisateur de l'événement ; texte tel quel (casse comprise), None si aucun des deux."""
+    return as_text(newGet(event,'context,username') or newGet(event,'user,username'))
+
 def event_fields(event, attempted=False):
     """(username en minuscules ou 'None', brand affiché, client_ip ou 'None', action) d'un événement.
     attempted : nom saisi (context.username) d'abord — un login_failed sur un nom inconnu,
@@ -2029,7 +2035,7 @@ def event_fields(event, attempted=False):
     client_ip=as_text(event.get('client_ip','None'))
     if client_ip == None:
         client_ip='None'
-    username=as_text((attempted and newGet(event,'context,username')) or newGet(event,'user,username'))
+    username=attempted_name(event) if attempted else as_text(newGet(event,'user,username'))
     if username == None:
         username= 'None'
     else:
@@ -2069,6 +2075,221 @@ def event_hidden(cfg, username, brand):
     """Vrai si la clé hideuser masque cet utilisateur sur ce brand (`utilisateur%brand`, sans casse)."""
     return f'{username}%{brand}'.lower() in cfg.hideuser
 
+# 🪪 Compte d'un échec de connexion (-e/-E sur les login_failed)
+#
+# Un login_failed porte le nom SAISI (context.username), pas le compte ni son email. Quand -e ou -E est
+# donné, ce nom est rattaché à un compte Authentik et l'échec est filtré comme une réussie de ce compte :
+# event_selected reçoit un `user` synthétique {username, email, pk} (un seul prédicat pour les deux).
+# Règle de rattachement (celle de l'étape d'identification d'Authentik, qui cherche l'utilisateur sans
+# casse par nom, et par email si l'étape l'autorise ; code non disponible ici, voir README) :
+#  1. un compte dont le username est EXACTEMENT le nom saisi (casse comprise) ;
+#  2. sinon un compte dont le username est le nom saisi sans casse ;
+#  3. sinon, si le nom saisi contient `@`, un compte dont l'email est le nom saisi, sans casse.
+# Le premier niveau qui a des correspondances décide : une seule = ce compte ; plusieurs = ambigu, aucun
+# compte (prudence : pas d'email deviné). Aucun compte = nom inconnu : l'échec est vu sans email (-e
+# l'écarte, -E le garde).
+
+def _account_match(name, users):
+    """(trouvé, compte) : les comptes de `users` qui correspondent au nom saisi, au premier niveau (voir
+    plus haut) qui en a ; compte = None si plusieurs comptes différents correspondent à ce niveau."""
+    low = name.lower()
+    levels = [lambda u: as_text(u.get('username')) == name,
+              lambda u: (as_text(u.get('username')) or '').lower() == low]
+    if '@' in name:
+        levels.append(lambda u: (as_text(u.get('email')) or '').lower() == low)
+    for level in levels:
+        found = {}
+        for u in users:
+            if level(u):
+                found[repr((u.get('pk'), u.get('username')))] = u
+        if found:
+            return True, (next(iter(found.values())) if len(found) == 1 else None)
+    return False, None
+
+class AttemptedAccounts:
+    """Rattache le nom saisi d'un login_failed à un compte, pour -e/-E (voir plus haut). Rien n'est lu
+    avant le premier échec qui en a besoin (qui passe tous les autres filtres) : sans -e/-E, aucune
+    instance, aucune requête. Les noms sont résolus par lots, à mesure que les pages d'événements arrivent
+    (le flux est filtré en ligne et -n compte les lignes retenues : on ne sait pas d'avance quels noms
+    serviront) : le lot est le nom demandé et ceux des échecs suivants de la même page, au plus
+    max(8, lignes restantes à afficher) noms nouveaux. Annuaire : si la liste des utilisateurs est petite
+    (count ≤ max(200, 4 × noms demandés)), elle est lue en entier une fois et tout se résout sans autre
+    requête ; sinon, par nom, `users/?username=` (égalité), puis `?search=` (sans casse, toutes pages), puis
+    `?email=` pour un nom avec `@`, 8 noms à la fois."""
+    def __init__(self, cfg, flt, hide=True):
+        self.cfg = cfg
+        self.hide = hide
+        self.pre = copy.copy(flt)   # tous les filtres SAUF l'email : écarte d'avance les échecs sans intérêt
+        self.pre.emails = self.pre.noemails = None
+        self.known = {}       # nom saisi (casse comprise) → utilisateur synthétique, ou None
+        self.names = set()    # noms saisis demandés jusqu'ici
+        self.listing = True   # False : liste inutilisable, lectures par nom
+        self.probe = None     # (count, (résultats, page suivante)) de la 1re page de la liste
+        self.index = None     # annuaire lu en entier : {texte en minuscules: [comptes]} (usernames et emails)
+        self.denied = False   # le serveur refuse le jeton (401/403) : plus aucune requête
+        self.warned = False
+
+    def _candidate(self, event):
+        """Nom saisi de l'événement s'il s'agit d'un login_failed qui passe tous les filtres sauf l'email
+        (et hideuser) ; sinon None (l'événement sera écarté de toute façon, ou n'a pas de nom)."""
+        if (as_text(event.get('action')) or '').lower() != 'login_failed':
+            return None
+        name = attempted_name(event)
+        if name is None:
+            return None
+        username, brand, client_ip, action = event_fields(event, attempted=True)
+        if not event_selected(self.pre, {**event, 'user': None}, username, brand, client_ip, action):
+            return None
+        if self.hide and event_hidden(self.cfg, username, brand):
+            return None
+        return name
+
+    def user_of(self, events, i, remaining=None):
+        """`user` synthétique de l'échec events[i] pour event_selected : {username, email, pk} du compte
+        du nom saisi, None si inconnu (sans email). remaining : lignes qu'il reste à afficher (None = sans
+        limite) : borne le lot de noms lus d'avance parmi les échecs suivants de la page."""
+        name = self._candidate(events[i])
+        if name is None:
+            return None
+        if name not in self.known:
+            ahead = None if remaining is None else max(PREFETCH_WORKERS, remaining)
+            batch, seen = [name], {name}
+            for event in events[i + 1:]:
+                if ahead is not None and len(batch) >= ahead:
+                    break
+                other = self._candidate(event)
+                if other is not None and other not in self.known and other not in seen:
+                    batch.append(other)
+                    seen.add(other)
+            self._resolve(batch)
+        return self.known[name]
+
+    def _refused(self, status):
+        """Avertissement unique : comptes illisibles (401/403 : droits du jeton ; plus aucune requête)."""
+        if status in (401, 403):
+            self.denied = True
+        if not self.warned:
+            self.warned = True
+            why = "droits du jeton ?" if status in (401, 403) else f"HTTP {status}, réponse inattendue"
+            print(f"Avertissement : comptes illisibles via {self.cfg.query_users} ({why}), noms saisis des échecs de connexion vus sans email (-e/-E)", file=sys.stderr)
+
+    @staticmethod
+    def _synthetic(user):
+        if user is None:
+            return None
+        return {'username': user.get('username'), 'email': user.get('email'), 'pk': user.get('pk')}
+
+    def _page(self, params, page):
+        """(résultats, page suivante, None, count) d'une page de la liste des utilisateurs, ou (None, 0,
+        statut, None) si HTTP ≠ 200 ou réponse inattendue. Erreur réseau : levée telle quelle (aussi dans un fil)."""
+        sparams = {'page_size': self.cfg.page_size} if self.cfg.page_size > 0 else {}
+        r = _http(self.cfg, 'GET', f"{self.cfg.url}{self.cfg.query_users}", params={**params, **sparams, 'include_groups': 'false', 'page': page},
+                  headers=self.cfg.headers, timeout=self.cfg.timeout)
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        lp = list_page(data)
+        if lp is None:
+            return None, 0, r.status_code, None
+        count = data['pagination'].get('count') if isinstance(data.get('pagination'), dict) else None
+        return lp[0], lp[1], None, count
+
+    def _pages(self, params):
+        """(comptes, None) de toutes les pages d'une requête, ou (None, statut)."""
+        users, page, tried = [], 1, set()
+        while page and page not in tried:
+            tried.add(page)
+            results, page, bad, _ = self._page(params, page)
+            if results is None:
+                return None, bad
+            users += results
+        return users, None
+
+    def _lookup(self, name):
+        """(compte ou None, statut ou None) du nom saisi, par requêtes ciblées (voir la classe). Appelé
+        dans un fil : aucun sys.exit, aucune sortie."""
+        steps = [{'username': name}, {'search': name}] + ([{'email': name}] if '@' in name else [])
+        for params in steps:
+            users, bad = self._pages(params)
+            if users is None:
+                return None, bad
+            found, user = _account_match(name, users)
+            if found:
+                return user, None
+        return None, None
+
+    def _read_directory(self):
+        """Lit l'annuaire en entier si sa liste est petite (voir la classe) : self.index. Liste refusée
+        (401/403 : avertissement, plus de requête), illisible ou trop grande : self.index reste None (lectures
+        par nom) ; trop grande « pour l'instant » seulement : la décision est refaite quand les noms augmentent."""
+        cfg = self.cfg
+        if self.probe is None:
+            try:
+                results, nxt, bad, count = self._page({}, 1)
+            except requests.RequestException as e:
+                _network_error(cfg, e, "résolution des noms saisis")
+            if results is None:
+                self.listing = False
+                if bad in (401, 403):
+                    self._refused(bad)   # même point d'accès que les lectures par nom : refusées aussi
+                return
+            if not isinstance(count, int) or isinstance(count, bool):
+                self.listing = False
+                return
+            self.probe = (count, (results, nxt))
+        count, (users, page) = self.probe
+        if count > max(PREFETCH_DIRECTORY_FLOOR, 4 * len(self.names)):
+            return
+        users, tried = list(users), {1}
+        while page and page not in tried:
+            tried.add(page)
+            try:
+                results, page, bad, _ = self._page({}, page)
+            except requests.RequestException as e:
+                _network_error(cfg, e, "résolution des noms saisis")
+            if results is None:   # annuaire incomplet : inutilisable, lectures par nom
+                self.listing = False
+                return
+            users += results
+        index = {}
+        for u in users:
+            for key in {(as_text(u.get('username')) or '').lower(), (as_text(u.get('email')) or '').lower()} - {''}:
+                index.setdefault(key, []).append(u)
+        self.index = index
+
+    def _resolve(self, names):
+        """Remplit self.known pour ces noms (un lot)."""
+        self.names.update(names)
+        with _sigpipe_ignored():   # processus entier : les fils n'y touchent pas (voir _http)
+            if self.index is None and self.listing and not self.denied:
+                self._read_directory()
+            if self.denied:
+                for name in names:
+                    self.known[name] = None
+                return
+            if self.index is not None:
+                for name in names:
+                    self.known[name] = self._synthetic(_account_match(name, self.index.get(name.lower(), []))[1])
+                return
+            for name, (res, err) in zip(names, _parallel_results(self._lookup, names, PREFETCH_WORKERS)):
+                if isinstance(err, requests.RequestException):
+                    _network_error(self.cfg, err, "résolution des noms saisis")
+                if err is not None:
+                    raise err
+                user, bad = res
+                if bad is not None:
+                    self._refused(bad)
+                self.known[name] = self._synthetic(user)
+
+def failed_view(accounts, events, i, remaining=None):
+    """L'événement login_failed events[i] tel que event_selected doit le voir : sans utilisateur (donc
+    sans email : -e l'écarte, -E le garde), ou, quand -e/-E sont donnés (accounts : AttemptedAccounts),
+    avec le compte du nom saisi (voir plus haut)."""
+    return {**events[i], 'user': accounts.user_of(events, i, remaining) if accounts else None}
+
 def fetch_event_page(cfg, params, page):
     """(événements, page suivante ou 0) d'une page d'événements ; forme inattendue : code 5."""
     data = api_get(cfg, cfg.query_event, params={**params, 'page': page}, step="lecture des événements")
@@ -2102,12 +2323,14 @@ def created_day(event):
         return None
 
 def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=True, render=raw_line,
-                since=None, until=None, params=None, attempted=False):
+                since=None, until=None, params=None, attempted=False, accounts=None):
     """Parcourt les événements (pages, tri -created), filtre localement, affiche
     `render(event, username, brand, client_ip, action)` pour chacun (limite 0 = aucune ;
     hide : applique la clé hideuser ; date_min/date_max : datetime UTC, bornes incluses, sur
     la date ; since/until : datetime avec fuseau, bornes incluses, sur l'instant ;
-    params : préfiltrage serveur, par défaut event_params(cfg, flt))."""
+    params : préfiltrage serveur, par défaut event_params(cfg, flt) ; accounts : AttemptedAccounts,
+    pour que -e/-E voient l'email du compte du nom saisi d'un login_failed (sinon l'événement est
+    filtré tel qu'il est : mode brut)."""
     if params is None:
         params = event_params(cfg, flt)
     # bornes comparées à la seconde (created tronqué), comme last
@@ -2121,7 +2344,7 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
         events, next_page = fetch_event_page(cfg, params, page)
 
         # 🔍 Filtrage
-        for event in events:
+        for i, event in enumerate(events):
             if already_seen(seen, event):
                 continue
             if date_min or date_max:
@@ -2146,7 +2369,8 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
                     continue
 
             username, brand, client_ip, action = event_fields(event, attempted)
-            if not event_selected(flt, event, username, brand, client_ip, action):
+            view = failed_view(accounts, events, i, limit - shown if limit else None) if accounts and action.lower() == 'login_failed' else event
+            if not event_selected(flt, view, username, brand, client_ip, action):
                 continue
 
             if hide and event_hidden(cfg, username, brand):
