@@ -5,14 +5,14 @@ import os
 import re
 import signal
 import sys
+import time
 import json
-import uuid
 from datetime import datetime, timedelta, timezone
 # module commun, à côté du script (installation par lien symbolique : realpath)
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.8.0"
+__version__ = "3.8.1"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -36,6 +36,27 @@ UNITS = {'us': 1, 'usec': 1,
          'month': 2629800 * SEC, 'months': 2629800 * SEC,
          'y': 31557600 * SEC, 'year': 31557600 * SEC, 'years': 31557600 * SEC}
 
+def local_instant(fields, value):
+    """Instant (datetime avec fuseau) d'une date-heure LOCALE (année, mois, jour, h, min, s), comme
+    last : mktime avec tm_isdst = -1. Heure inexistante (saut de printemps) ou ambiguë (retour
+    d'automne) : même résultat que last, quelle que soit la version de Python (astimezone() d'un
+    datetime naïf ne donne pas toujours le même instant). Secondes 60 et 61 normalisées par mktime.
+    Instant à moins d'un jour des bornes de datetime (an 1, an 9999), ou qui les dépasserait une fois
+    converti en heure locale : « instant hors bornes »."""
+    try:
+        naive = datetime(*fields[:5])   # valide année, mois, jour, heure, minute
+        t = list(naive.timetuple()[:8]) + [-1]
+        t[5] = fields[5]
+        ts = time.mktime(tuple(t))
+        utc = datetime.fromtimestamp(ts, timezone.utc)
+        # à moins d'un jour des bornes de datetime : hors bornes quel que soit le fuseau (la
+        # conversion en heure locale ou un calcul sur l'instant déborderait)
+        if not datetime.min.replace(tzinfo=timezone.utc) + timedelta(days=1) <= utc <= datetime.max.replace(tzinfo=timezone.utc) - timedelta(days=1):
+            raise OverflowError(value)
+        return utc.astimezone()
+    except (OverflowError, OSError, ValueError):
+        raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
+
 def parse_when(value):
     """Instant en heure locale, comme last : AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss]
     (aujourd'hui), today, yesterday, tomorrow, now, -N<unité> / +N<unité> (s, m, min, h, hours, days,
@@ -46,17 +67,17 @@ def parse_when(value):
     if v == 'now':
         return now
     if v == 'today':
-        return midnight.astimezone()
+        return local_instant(midnight.timetuple()[:6], value)
     if v == 'yesterday':
-        return (midnight - timedelta(days=1)).astimezone()
+        return local_instant((midnight - timedelta(days=1)).timetuple()[:6], value)
     if v == 'tomorrow':
-        return (midnight + timedelta(days=1)).astimezone()
-    m = re.fullmatch(r'(\d{2}):(\d{2})(?::(\d{2}))?', v)
-    if m:   # heure du jour, aujourd'hui (secondes à 00 sans elles)
-        try:
-            return midnight.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0)).astimezone()
-        except ValueError:
+        return local_instant((midnight + timedelta(days=1)).timetuple()[:6], value)
+    m = re.fullmatch(r'(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?', v)
+    if m:   # heure du jour, aujourd'hui (secondes à 00 sans elles) ; 1 ou 2 chiffres par champ, comme last
+        h, mi, sec = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if h > 23 or mi > 59 or sec > 61:   # 60 et 61 : secondes intercalaires, acceptées par last
             raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (heure hh:mm[:ss] hors limites)")
+        return local_instant(midnight.timetuple()[:3] + (h, mi, sec), value)
     # relatif, durées enchaînées comme last : -1h 30min, -1h30min, +2d 3h (chaque nombre suivi
     # de son unité, espaces facultatifs ; même signe pour toute la somme). Nombre sans unité
     # refusé, comme last (util-linux 2.37 : `last -s -300` = invalid time value)
@@ -70,12 +91,10 @@ def parse_when(value):
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
     for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S') + (('%Y%m%d%H%M%S',) if re.fullmatch(r'\d{14}', v) else ()):
         try:
-            # datetime naïf = heure locale (astimezone() le situe dans le fuseau local)
-            return datetime.strptime(v, fmt).astimezone()
+            naive = datetime.strptime(v, fmt)
         except ValueError:
-            pass
-        except (OverflowError, OSError):   # an 1 ou 9999 : hors des bornes une fois converti en heure locale
-            raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
+            continue
+        return local_instant(naive.timetuple()[:6], value)   # heure locale, comme last (mktime)
     raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, ±N<us|ms|s|m|h|d|w|months|y…>[ N<unité>…] ou +N…)")
 
 def fix_relative_argv(argv):
@@ -119,7 +138,20 @@ def fix_number_argv(argv):
     """`-5` (comme `last -5`) = `-n 5` : argparse le prendrait pour un nom d'utilisateur. Seul un
     `-NOMBRE` en position d'option est converti : pas la valeur d'une option (`-n -2`, `-u -5`,
     `-Fn -2`…), pas ce qui suit `--`. Une option est reconnue par son nom exact ou son abréviation
-    sans ambiguïté, comme argparse."""
+    sans ambiguïté, comme argparse. Comme last (`-R5`, `-F5`, `-5R`, `-12R`, `-1R2` = 12), une
+    grappe d'options SANS valeur qui contient des chiffres (`-R5`) = ces options + `-n NOMBRE`."""
+    def flags_only(a):
+        """Vrai si le jeton a est une grappe de lettres d'options sans valeur (ni -h ni -V) et de chiffres."""
+        if not re.fullmatch(r'-[A-Za-z0-9]+', a) or not re.search(r'[A-Za-z]', a) or not re.search(r'\d', a):
+            return False
+        acts = parser._option_string_actions
+        for ch in a[1:]:
+            if ch.isdigit():
+                continue
+            act = acts.get('-' + ch)
+            if act is None or act.nargs != 0 or isinstance(act, (argparse._HelpAction, argparse._VersionAction)):
+                return False
+        return True
     def takes_value(a):
         """Vrai si le jeton a (option) attend sa valeur dans le jeton suivant."""
         acts = parser._option_string_actions
@@ -146,6 +178,8 @@ def fix_number_argv(argv):
             pending_value = False
         elif re.fullmatch(r'-\d+', a):
             out += ['-n', a[1:]]
+        elif flags_only(a):
+            out += [re.sub(r'\d', '', a), '-n', re.sub(r'\D', '', a[1:])]
         else:
             out.append(a)
             pending_value = a.startswith('-') and len(a) > 1 and takes_value(a)
@@ -194,10 +228,10 @@ if args.revoke:
 if args.yes:
     parser.error("-y/--yes : sans objet (révocation : « authentik-ctl revoke … -y »)")
 for u in args.users:
-    # ancien `-R UUID` : -R est désormais --nohostname, l'uuid deviendrait un nom d'utilisateur
-    try:
-        uuid.UUID(u)
-    except ValueError:
+    # ancien `-R UUID` : -R est désormais --nohostname, l'uuid deviendrait un nom d'utilisateur ;
+    # seule la forme affichée par authentik-ctl (8-4-4-4-12 chiffres hexadécimaux, tirets) est un
+    # uuid : toute autre chaîne (32 chiffres sans tirets, {…}, urn:uuid:…) est un nom d'utilisateur
+    if not re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', u):
         continue
     parser.error(f"{u} : uuid de session, pas un nom d'utilisateur (révocation : « authentik-ctl revoke {u} »)")
 

@@ -1,5 +1,23 @@
 # Changelog — Auth
 
+## authentik-ctl 1.2.2 / last-authentik 3.8.1 — corrections diverses (2e revue) — 2026-12-16
+
+authentik-ctl 1.2.2 (et module commun) :
+- `revoke-user` : un DELETE qui répond 404 est un succès (« déjà supprimée »), comme dans le filet ; `revoke UUID` garde le 404 comme échec.
+- `revoke-user` : liste des sessions dédoublonnée par uuid (une session lue deux fois pendant le parcours des pages n'est plus un faux échec) ; filet final par utilisateur (relecture, révocation des restantes) comme `disable-user`, avec sa notice d'arrêt (erreur réseau ou Ctrl-C pendant le filet).
+- `--ip` portant une zone (`fe80::1%eth0`) : plus transmise au serveur comme `client_ip` (HTTP 500), filtrage local seul.
+- `page_size` négatif : code 4 (entier ≥ 0).
+- `dsn` configuré sans `sentry_sdk` installé : message clair, code 4 (au lieu d'une trace).
+- Message de `dsn` invalide : « dans [authentik] » sans « (ou [authentik]) » pour la section authentik.
+- `--no-hide` : aide précisée (listes `sessions` et `events` seulement).
+
+last-authentik 3.8.1 :
+- Conversion d'un instant local comme `last` (mktime) : heure inexistante ou ambiguë à un changement d'heure (Paris 2026-03-29 02:30, Santiago 2026-09-06), quelle que soit la version de Python.
+- Date hors de l'intervalle représentable (`9999-12-31 23:59:59`, `0001-01-01`) : « instant hors bornes », code 2.
+- `hh:mm[:ss]` : un ou deux chiffres par champ (`9:30`), secondes jusqu'à 61, comme `last`.
+- `-R5`, `-5R`, `-F5`, `-1R2`… : chiffres dans une grappe d'options sans valeur = `-n N`, comme `last`.
+- Refus d'un uuid positionnel limité à la forme canonique 8-4-4-4-12 ; les autres formes sont des noms d'utilisateur.
+
 ## last-authentik 3.8.0 — appariement : limite des k logins supprimée, identité par pk, casse respectée — 2026-12-15
 
 - « still logged in » : un login qui ne trouve aucune session (révoquée, supprimée sans logout) n'occupe plus la place d'un login plus ancien dont la session est active ; seul le nombre de sessions borne les « still ».

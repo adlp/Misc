@@ -111,8 +111,13 @@ def load_config(section, script, version):
     # dsn de la section, sinon celui de [authentik]
     cfg.dsn = config.get(section, 'dsn', fallback=config.get('authentik', 'dsn', fallback=None))
     if cfg.dsn:
-        import sentry_sdk
-        from sentry_sdk.utils import BadDsn
+        try:
+            import sentry_sdk
+            from sentry_sdk.utils import BadDsn
+        except ImportError as e:   # dsn configuré sans le module : pas de trace Python
+            src = section if config.has_option(section, 'dsn') else 'authentik'
+            print(f"dsn configuré dans [{src}] de {cfgfile} mais le module sentry_sdk n'est pas installé ({e}) : installer sentry-sdk ou retirer la clé dsn", file=sys.stderr)
+            sys.exit(4)
         cfg.sentry = sentry_sdk
         try:
             sentry_sdk.init(
@@ -126,7 +131,8 @@ def load_config(section, script, version):
                 )
         except BadDsn as e:
             shown = re.sub(r'//[^@/]*@', '//***@', cfg.dsn)   # la clé publique du dsn n'est pas répétée
-            print(f'Valeur invalide pour dsn dans [{section}] (ou [authentik]) de {cfgfile} : {shown!r} ({e})', file=sys.stderr)
+            where = '[authentik]' if section == 'authentik' else f'[{section}] (ou [authentik])'
+            print(f'Valeur invalide pour dsn dans {where} de {cfgfile} : {shown!r} ({e})', file=sys.stderr)
             sys.exit(4)
 
     cfg.url             = config.get(section, 'url',fallback=None)
@@ -137,7 +143,8 @@ def load_config(section, script, version):
     cfg.query_users     = config.get(section,'query_users', fallback="/api/v3/core/users/")
     cfg.timeout         = _config_number(config, cfgfile, section, 'timeout', float, 30, "nombre de secondes fini > 0",
                                          lambda v: math.isfinite(v) and v > 0)
-    cfg.page_size       = _config_number(config, cfgfile, section, 'page_size', int, 100, "entier")
+    cfg.page_size       = _config_number(config, cfgfile, section, 'page_size', int, 100, "entier ≥ 0",
+                                         lambda v: v >= 0)
     hideusertmp         = config.get(section,'hideuser',fallback='')
     cfg.hideuser        = [h.strip().lower() for h in hideusertmp.split(',') if h.strip()]
 
@@ -357,7 +364,7 @@ def session_line(sess, username, ip):
     return f"{username[:20]:20} {ip[:15]:15} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
 def fetch_sessions(cfg, soft=False):
-    """Toutes les sessions authentifiées, la plus récemment utilisée d'abord.
+    """Toutes les sessions authentifiées (une par uuid), la plus récemment utilisée d'abord.
     soft : None si une page est illisible (HTTP ≠ 200, non JSON, forme inattendue) au lieu du code 5."""
     sessions = []
     spage = 1
@@ -374,6 +381,17 @@ def fetch_sessions(cfg, soft=False):
             sys.exit(5)
         sessions += page[0]
         spage = page[1]
+    # une session créée ou supprimée pendant le parcours décale les pages : elle peut être lue deux
+    # fois ; une seule occurrence par uuid (sans uuid : gardée telle quelle)
+    seen, unique = set(), []
+    for sess in sessions:
+        sid = sess.get('uuid')
+        if isinstance(sid, str):
+            if sid in seen:
+                continue
+            seen.add(sid)
+        unique.append(sess)
+    sessions = unique
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
     return sessions
 
@@ -529,15 +547,19 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     révoquées comprises).
     Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de l'utilisateur en
     cours (DELETE parti = session incertaine, sessions pas encore supprimées), arguments non
-    traités, code 1. Erreur réseau (code 3) : mêmes indications ; sur un DELETE, la session est
+    traités, code 1. Un DELETE en 404 (session déjà supprimée) est un succès (`déjà supprimée`).
+    Chaque utilisateur traité se termine par le filet de disable-user (sweep_sessions) : sessions
+    relues, celles qui restent sont révoquées. Erreur réseau (code 3) : mêmes indications ; sur un DELETE, la session est
     relue d'abord (voir delete_session) et l'arrêt n'a lieu que si elle est illisible."""
     failed = 0
     labels = list(dict.fromkeys(users))
-    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours)
+    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours), 'filet' (vérification finale)
     mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
     def stop_notice():
         if label is not None:
-            if phase == 'envoi':
+            if phase == 'filet':
+                print(f"{label} : sessions révoquées, mais vérification des sessions restantes interrompue ; relancer `authentik-ctl revoke-user {shlex.quote(label)} -y` pour la terminer", file=sys.stderr)
+            elif phase == 'envoi':
                 nxt = k
                 if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
                     print(f"{label} : état incertain pour la session {mine[inflight].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
@@ -598,11 +620,14 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                     k += 1
                     continue
                 inflight = k
-                done = delete_session(cfg, sid)
+                done = delete_session(cfg, sid, gone_ok=True)   # None : déjà supprimée, succès
                 inflight = None
                 k += 1
-                if not done:
+                if done is not None and not done:
                     failed += 1
+            phase = 'filet'
+            if not sweep_sessions(cfg, target, pk):
+                failed += 1
             phase, mine, k = 'avant', [], 0
     except KeyboardInterrupt:
         print("\nInterrompu.", file=sys.stderr)
@@ -883,7 +908,7 @@ def event_params(cfg, flt):
     toujours celui du filtrage local (qui reste appliqué). Paramètre inconnu d'une
     version d'Authentik = ignoré par le serveur, donc sans risque.
      - action    : icontains (≥ 2024.2) ⊇ égalité locale ; une seule valeur -a
-     - client_ip : égalité ; une seule --ip, IP valide (sinon erreur SQL inet)
+     - client_ip : égalité ; une seule --ip, IP valide et sans zone `%` (sinon erreur SQL inet)
      - ordering  : -created (déjà le défaut) → arrêt anticipé sur --date-min
     Non envoyés : username (sensible à la casse côté serveur), brand_name (nom
     complet, local = suffixe), id (search = langage de requête selon version)."""
@@ -892,7 +917,9 @@ def event_params(cfg, flt):
         params['page_size'] = cfg.page_size
     if flt.actions and len(flt.actions) == 1:
         params['action'] = flt.actions[0]
-    if flt.ip_raw and len(flt.ip_raw) == 1:
+    if flt.ip_raw and len(flt.ip_raw) == 1 and '%' not in flt.ip_raw[0]:
+        # adresse à zone (fe80::1%eth0) : acceptée par ipaddress (Python ≥ 3.9) mais refusée par la
+        # colonne inet du serveur (erreur HTTP) : filtrage local seul
         try:
             ipaddress.ip_address(flt.ip_raw[0])
             params['client_ip'] = flt.ip_raw[0]

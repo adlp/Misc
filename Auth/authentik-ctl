@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -24,7 +24,7 @@ __version__ = "1.2.1"
 common = argparse.ArgumentParser(add_help=False)
 common.add_argument('-V','--version', action='version', version=f'authentik-ctl {__version__}')
 common.add_argument('-s','--section', type=str, default=argparse.SUPPRESS, help="Nom de la section de cfg (defaut:authentik)")
-common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (sessions et événements)")
+common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (listes sessions et events seulement ; sans effet sur les autres commandes)")
 
 parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, révoquer ; désactiver, réactiver des comptes")
 sub = parser.add_subparsers(dest='cmd', metavar='COMMANDE')
