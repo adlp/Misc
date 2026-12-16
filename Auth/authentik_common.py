@@ -9,6 +9,7 @@ import http.cookiejar
 import math
 import signal
 import threading
+import time
 import warnings
 # requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
 # RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
@@ -26,7 +27,7 @@ import socket
 import ssl
 import sys
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 def parse_date(date_str):
     try:
@@ -43,6 +44,16 @@ def parse_limit(value):
         raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
     if n < 0:
         raise argparse.ArgumentTypeError(f"limite négative refusée : {value!r} (0 = sans limite)")
+    return n
+
+def parse_timeout(value):
+    """Délai en secondes (option --timeout) : nombre fini > 0."""
+    try:
+        n = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}")
+    if not math.isfinite(n) or n <= 0:
+        raise argparse.ArgumentTypeError(f"délai refusé : {value!r} (nombre de secondes fini > 0 attendu)")
     return n
 
 def parse_uuid(value):
@@ -152,6 +163,8 @@ def load_config(section, script, version):
     cfg.query_event     = config.get(section,'query_event', fallback="/api/v3/events/events/")
     cfg.query_authsess  = config.get(section,'query_authsess', fallback="/api/v3/core/authenticated_sessions/")
     cfg.query_users     = config.get(section,'query_users', fallback="/api/v3/core/users/")
+    cfg.query_sources   = config.get(section,'query_sources', fallback="/api/v3/sources/")
+    cfg.query_schedules = config.get(section,'query_schedules', fallback="/api/v3/tasks/schedules/")
     cfg.timeout         = _config_number(config, cfgfile, section, 'timeout', float, 30, "nombre de secondes fini > 0",
                                          lambda v: math.isfinite(v) and v > 0)
     cfg.page_size       = _config_number(config, cfgfile, section, 'page_size', int, 100, "entier ≥ 0",
@@ -862,6 +875,120 @@ def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=
         groups = session_groups(rows, group)
         print_session_groups(groups[:limit] if limit else groups, group)
 
+# 🔎 Détail d'une session
+
+def human_duration(seconds):
+    """Durée lisible d'un nombre de secondes ≥ 0 : `45 s`, `12 min`, `3 h 05 min`, `2 j 4 h`."""
+    s = int(seconds)
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    return f"{s // 86400} j {s % 86400 // 3600} h"
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+def _words(*parts):
+    """Parties non vides (converties en texte) jointes par une espace ; '' si aucune."""
+    return ' '.join(str(p) for p in parts if p not in (None, ''))
+
+def _dotted(*parts):
+    """Numéro de version `a.b.c` : parties non vides (converties en texte) jointes par un point."""
+    return '.'.join(str(p) for p in parts if p not in (None, ''))
+
+def session_details(sess, info, now):
+    """Lignes (clé, valeur) du détail d'une session, dans un ordre et avec des clés constantes ; une
+    valeur absente (null, champ manquant, forme inattendue) est `-`. info : dict de l'utilisateur
+    (user_info), {} s'il est illisible. Champs que le serveur renvoie en plus : non affichés (voir -f)."""
+    def val(text):
+        text = as_text(text)
+        return text if text not in (None, '') else '-'
+    pk = sess.get('user')
+    unreadable = not info
+    ua, geo, asn = _dict(sess.get('user_agent')), _dict(sess.get('geo_ip')), _dict(sess.get('asn'))
+    brw, osd, dev = _dict(ua.get('user_agent')), _dict(ua.get('os')), _dict(ua.get('device'))
+    username = as_text(info.get('username')) or (f'#{pk}' if pk is not None else 'None')
+    if unreadable:
+        username += '  (compte introuvable ou illisible)'
+    active = info.get('is_active')
+    lat, lon = geo.get('lat'), geo.get('long')
+    coords = f"{lat}, {lon}" if lat is not None and lon is not None else ''
+    device = _words(dev.get('family'), f"({_words(dev.get('brand'), dev.get('model'))})" if dev.get('brand') or dev.get('model') else '')
+    raw_ua = as_text(ua.get('string')) or as_text(sess.get('last_user_agent'))
+    used_text, exp_text = as_text(sess.get('last_used')), as_text(sess.get('expires'))
+    used, exp = parse_created(used_text), parse_created(exp_text)
+    used_line = used_text or ''
+    if used is not None and used <= now:
+        used_line += f"  (il y a {human_duration((now - used).total_seconds())})"
+    exp_line = exp_text or ''
+    if exp is not None:
+        exp_line += f"  (reste {human_duration((exp - now).total_seconds())})" if exp >= now \
+            else f"  (expirée depuis {human_duration((now - exp).total_seconds())})"
+    current = sess.get('current')
+    return [
+        ('uuid', val(sess.get('uuid'))),
+        ('courante', 'oui' if current is True else 'non' if current is False else '-'),
+        ('utilisateur', username),
+        ('nom', val(info.get('name'))),
+        ('email', val(info.get('email'))),
+        ('pk', val(pk)),
+        ('compte', 'actif' if active is True else 'inactif' if active is False else '-'),
+        ('IP', val(sess.get('last_ip'))),
+        ('ASN', val(asn.get('asn'))),
+        ('organisation', val(asn.get('as_org'))),
+        ('réseau', val(asn.get('network'))),
+        ('localisation', val(geo_text(geo))),
+        ('continent', val(geo.get('continent'))),
+        ('coordonnées', val(coords)),
+        ('navigateur', val(_words(brw.get('family'), _dotted(brw.get('major'), brw.get('minor'), brw.get('patch'))))),
+        ('système', val(_words(osd.get('family'), _dotted(osd.get('major'), osd.get('minor'), osd.get('patch'))))),
+        ('appareil', val(device)),
+        ('user-agent', val(raw_ua)),
+        ('dernière utilisation', val(used_line)),
+        ('expiration', val(exp_line)),
+        ('état', 'expirée' if session_expired(sess, now) else 'active'),
+    ]
+
+def show_sessions(cfg, sids, full=False):
+    """Détail de chaque session d'uuid donné (lecture seule : GET de la session, puis de son
+    utilisateur, mis en cache). Une section `clé : valeur` par session, séparées par une ligne vide ;
+    full : le JSON complet de la session suit sa section. Session introuvable (404), illisible
+    (HTTP ≠ 200, non JSON, pas un objet) : message sur stderr, les suivantes sont traitées.
+    Rend le nombre de sessions non affichées. hideuser n'est pas appliqué (cible explicite)."""
+    failed = 0
+    shown = 0
+    for sid in dict.fromkeys(sids):
+        r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/", step="lecture de la session")
+        if r.status_code == 404:
+            print(f"session {sid} introuvable (expirée ou révoquée)", file=sys.stderr)
+            # un jeton non superutilisateur ne voit que ses propres sessions : l'« introuvable » peut en venir
+            warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que ses propres sessions ; une session d'un autre compte peut être « introuvable »")
+            failed += 1
+            continue
+        try:
+            sess = r.json() if r.status_code == 200 else None
+        except ValueError:
+            sess = None
+        if not isinstance(sess, dict):
+            print(f"session {sid} : lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+            failed += 1
+            continue
+        pk = sess.get('user')
+        # le pk va dans le chemin de la requête : entier ou chiffres seulement (sinon compte illisible, affiché #pk)
+        readable = (isinstance(pk, int) and not isinstance(pk, bool)) or (isinstance(pk, str) and re.fullmatch(r'[0-9]+', pk))
+        info = user_info(cfg, pk) if readable else {}
+        if shown:
+            print()
+        for key, value in session_details(sess, info, datetime.now(timezone.utc)):
+            print(f"{key:20} : {value}")
+        if full:
+            print(json.dumps(sess, indent=2))
+        shown += 1
+    return failed
+
 # 🗑️ Révocation
 
 def rerun_command(cfg, cmd, args):
@@ -1210,14 +1337,15 @@ def _read_me(cfg, soft=False):
         if isinstance(me.get('is_superuser'), bool):
             cfg.me_superuser = me['is_superuser']
 
-def warn_not_superuser(cfg, soft=True):
+def warn_not_superuser(cfg, soft=True, consequence="Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète"):
     """Avertissement unique si le compte du jeton n'est pas superutilisateur (champ lu et faux) :
-    Authentik ne renvoie alors que ses propres sessions. Champ absent ou illisible : rien."""
+    Authentik ne renvoie alors que ses propres sessions (consequence : le texte qui suit, à adapter
+    à la commande). Champ absent ou illisible : rien."""
     _read_me(cfg, soft)
     if cfg.me_superuser is False and not cfg.su_warned:
         cfg.su_warned = True
         who = cfg.me_name or (f'#{cfg.me_pk}' if cfg.me_pk is not None else 'ce compte')
-        print(f"Avertissement : jeton de {who} non superutilisateur : Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète", file=sys.stderr)
+        print(f"Avertissement : jeton de {who} non superutilisateur : {consequence}", file=sys.stderr)
 
 def current_user_pk(cfg):
     """pk du compte du jeton (users/me/, lu une seule fois ; voir _read_me), pour disable-user, qui
@@ -1407,6 +1535,430 @@ def disable_users(cfg, users, full=False, yes=False):
 
 def enable_users(cfg, users, full=False, yes=False):
     return set_users_active(cfg, users, True, full, yes)
+
+# 🔄 Sources (Fédération & Connexion sociale) : liste, statut de synchro, synchro forcée
+
+# type de source (meta_model_name `authentik_sources_<clé>.<clé>source`) → nom lisible
+SOURCE_KINDS = {'ldap': 'LDAP', 'kerberos': 'Kerberos', 'oauth': 'OAuth', 'saml': 'SAML', 'plex': 'Plex',
+                'scim': 'SCIM', 'telegram': 'Telegram'}
+SYNC_KINDS = ('ldap', 'kerberos')   # les seules sources qui se synchronisent (sync/status existe pour elles)
+NO_SYNC_WHY = {'scim': "source alimentée par les requêtes SCIM entrantes"}
+SYNC_RUNNING = ('waiting_for_dependencies', 'queued', 'consumed', 'preprocess', 'running', 'postprocess')
+SYNC_FAILED = ('error', 'rejected')   # fin en échec (code 1 avec --wait)
+PAUSED_NOTE = "  [planification en pause : lancée quand même, la pause n'est pas modifiée]"
+SYNC_ACTOR_SUFFIX = '_sync'         # fin de l'actor_name de la planification de synchro (et d'elle seule)
+WAIT_INTERVAL = 2.0                  # secondes entre deux lectures du statut (--wait)
+SLUG_RE = re.compile(r'[A-Za-z0-9_-]+')   # slug d'Authentik : lettres, chiffres, tiret, souligné (il va dans un chemin)
+
+def source_kind(src):
+    """(clé, nom lisible) du type d'une source d'après son meta_model_name EXACT (`authentik_sources_ldap.
+    ldapsource`…) ; (None, texte) si le type est inconnu (verbose_name, sinon meta_model_name, sinon `?`).
+    Seul un type reconnu exactement est déclarée synchronisable : jamais d'après un nom approximatif."""
+    meta = (as_text(src.get('meta_model_name')) or '').lower()
+    for key, label in SOURCE_KINDS.items():
+        if meta == f"authentik_sources_{key}.{key}source":
+            return key, label
+    return None, as_text(src.get('verbose_name')) or meta or '?'
+
+def fetch_sources(cfg):
+    """Toutes les sources (`sources/all/`), dans l'ordre du serveur. HTTP ≠ 200, non JSON ou forme
+    inattendue : code 5 (comme fetch_sessions)."""
+    sources = []
+    page = 1
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    seen_pages = set()
+    while page and page not in seen_pages:
+        seen_pages.add(page)
+        data = api_get(cfg, f"{cfg.query_sources}all/", params={**sparams, 'page': page}, step="lecture des sources")
+        lp = list_page(data)
+        if lp is None:
+            print(f"Réponse inattendue (sources, page {page}) : {str(data)[:300]}", file=sys.stderr)
+            sys.exit(5)
+        sources += lp[0]
+        page = lp[1]
+    # une source créée ou supprimée pendant le parcours décale les pages : elle peut être lue deux
+    # fois ; une seule occurrence par pk (sinon par slug ; ni l'un ni l'autre : gardée telle quelle)
+    seen, unique = set(), []
+    for src in sources:
+        key = _source_key(src)
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(src)
+    return unique
+
+def _source_key(src):
+    """Identité d'une source dans une liste : pk (texte), sinon slug ; None si aucun des deux."""
+    if not isinstance(src, dict):
+        return None
+    for field in ('pk', 'slug'):
+        value = as_text(src.get(field))
+        if value:
+            return (field, value)
+    return None
+
+def _normalize_sync_status(data):
+    """SyncStatus d'une source LDAP ou Kerberos → dict(running, status, last_ok, raw) ; None si ce n'est
+    pas un objet. Authentik ≥ 2025.8 : is_running, last_successful_sync, last_sync_status ; avant :
+    une liste `tasks` (la plus récente donne le statut, la plus récente réussie la dernière synchro)."""
+    if not isinstance(data, dict):
+        return None
+    running = data.get('is_running') if isinstance(data.get('is_running'), bool) else None
+    status, last_ok = as_text(data.get('last_sync_status')), as_text(data.get('last_successful_sync'))
+    tasks = [t for t in data.get('tasks') or [] if isinstance(t, dict)] if isinstance(data.get('tasks'), list) else []
+    if status is None and tasks:
+        last = max(tasks, key=lambda t: _latest([t.get('finish_timestamp')]) or '')
+        status = (as_text(last.get('status')) or '').lower().replace('successful', 'done') or None
+        if last_ok is None:
+            last_ok = _latest([t.get('finish_timestamp') for t in tasks if str(t.get('status', '')).lower().endswith('successful')]) or None
+    return {'running': running, 'status': status, 'last_ok': last_ok, 'raw': data}
+
+def source_sync_status(cfg, kind, slug):
+    """Statut de synchro d'une source LDAP ou Kerberos : (statut normalisé, None) ou (None, motif) si la
+    réponse est illisible (HTTP ≠ 200, non JSON, pas un objet). Erreur réseau : code 3."""
+    r = api_request(cfg, 'GET', f"{cfg.query_sources}{kind}/{quote(slug, safe='')}/sync/status/", step="lecture du statut de synchro")
+    data = None
+    if r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            pass
+    status = _normalize_sync_status(data)
+    if status is None:
+        return None, f"HTTP {r.status_code} {r.reason}" + ("" if r.status_code != 200 else " : réponse inattendue")
+    return status, None
+
+def _status_text(st):
+    """Statut de synchro court : `en cours`, sinon le dernier statut, `-` si inconnu."""
+    return 'en cours' if st['running'] else (st['status'] or '-')
+
+def print_table(head, rows):
+    """Tableau aligné : en-tête puis lignes, colonnes de largeur dynamique, rien de tronqué."""
+    if not rows:
+        return
+    table = [head] + rows
+    widths = [max(len(r[i]) for r in table) for i in range(len(head))]
+    for r in table:
+        print('  '.join(f"{c:{widths[i]}}" for i, c in enumerate(r)).rstrip())
+
+def list_sources(cfg, full=False):
+    """Liste des sources : nom, slug, type, activée, synchronisable et, pour LDAP et Kerberos, statut de
+    synchro (une requête sync/status par source synchronisable). Statut illisible : `?` et avertissement,
+    la liste continue (erreur réseau : code 3, comme partout). full : le JSON des sources (avec leur
+    statut) suit le tableau. Lecture seule."""
+    sources = fetch_sources(cfg)
+    rows, dump = [], []
+    for src in sources:
+        kind, label = source_kind(src)
+        slug, enabled = as_text(src.get('slug')), src.get('enabled')
+        status = None
+        state, last = '-', '-'
+        if kind in SYNC_KINDS:
+            if slug is None or not SLUG_RE.fullmatch(slug):
+                print(f"Avertissement : statut de synchro de {as_text(src.get('name')) or '?'} illisible (slug inattendu : {slug!r})", file=sys.stderr)
+                state, last = '?', '?'
+            else:
+                status, why = source_sync_status(cfg, kind, slug)
+                if status is None:
+                    print(f"Avertissement : statut de synchro de {slug} illisible ({why})", file=sys.stderr)
+                    state, last = '?', '?'
+                else:
+                    state, last = _status_text(status), (status['last_ok'] or '-')[:19]
+        rows.append((as_text(src.get('name')) or '-', slug or '-', label, 'oui' if enabled is True else 'non' if enabled is False else '?',
+                     'oui' if kind in SYNC_KINDS else 'non', state, last))
+        dump.append({'source': src, 'sync_status': status['raw'] if status else None})
+    print_table(('NOM', 'SLUG', 'TYPE', 'ACTIVÉE', 'SYNCHRONISABLE', 'STATUT', 'DERNIÈRE SYNCHRO RÉUSSIE'), rows)
+    if full:
+        print(json.dumps(dump, indent=2))
+
+def _schedule_matches(sched, kind, pk):
+    """Vrai si la planification est celle de la source (kind, pk) : app, modèle et identifiant de l'objet
+    lié lus DANS la planification elle-même. Un serveur qui ignore un filtre renvoie des planifications
+    d'autres objets : seule cette vérification décide de ce qui peut être envoyé."""
+    return (isinstance(sched, dict)
+            and as_text(sched.get('rel_obj_app_label')) == f"authentik_sources_{kind}"
+            and as_text(sched.get('rel_obj_model')) == f"{kind}source"
+            and sched.get('rel_obj_id') is not None and pk is not None
+            and str(sched.get('rel_obj_id')).lower() == str(pk).lower())
+
+def source_schedules(cfg, kind, pk):
+    """Planifications (`tasks/schedules/`) de la source (kind, pk) : (liste, None), ou (None, 'old') si
+    le point d'accès n'existe pas (Authentik < 2025.8), ou (None, motif) si illisible. Filtre envoyé au
+    serveur (rel_obj_*) PUIS vérifié ici sur chaque planification (voir _schedule_matches) ; un filtre
+    refusé (HTTP 400) : relecture sans filtre, toujours vérifiée. Toutes les pages sont lues."""
+    filters = {'rel_obj_content_type__app_label': f"authentik_sources_{kind}",
+               'rel_obj_content_type__model': f"{kind}source", 'rel_obj_id': pk}
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    for params in (filters, {}):
+        found, page, tried = [], 1, set()
+        retry = False
+        while page and page not in tried:
+            tried.add(page)
+            r = api_request(cfg, 'GET', cfg.query_schedules, params={**params, **sparams, 'page': page}, step="lecture des planifications")
+            if r.status_code == 404:
+                if page > 1:   # « page invalide » : les planifications ont changé pendant la lecture, ce n'est pas l'ancienne version
+                    return None, f"HTTP 404 {r.reason} (page {page})"
+                return None, 'old'
+            if r.status_code == 400 and params and page == 1:
+                retry = True
+                break
+            data = None
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except ValueError:
+                    pass
+            if isinstance(data, list):
+                data = {'results': data}
+            lp = list_page(data)
+            if lp is None:
+                return None, f"HTTP {r.status_code} {r.reason}" + ("" if r.status_code != 200 else " : réponse inattendue")
+            found += lp[0]
+            page = lp[1]
+        if not retry:
+            return [s for s in found if _schedule_matches(s, kind, pk)], None
+    return None, 'HTTP 400'
+
+def _schedule_label(sched):
+    """`actor_name` (sinon identifiant) de la planification, avec sa description."""
+    name = as_text(sched.get('actor_name')) or as_text(sched.get('identifier')) or as_text(sched.get('id')) or '?'
+    desc = as_text(sched.get('description'))
+    return f"{name} ({desc})" if desc else name
+
+def _is_sync_schedule(sched):
+    """Vrai si l'acteur de la planification est une synchro : `actor_name` se terminant par `_sync`
+    (Authentik ≥ 2025.8 : `authentik.sources.ldap.tasks.ldap_sync`, `…kerberos.tasks.kerberos_sync`).
+    Les autres planifications de la source (`…_connectivity_check`…) ne sont pas la synchro : jamais envoyées."""
+    name = as_text(sched.get('actor_name'))
+    return name is not None and name.endswith(SYNC_ACTOR_SUFFIX)
+
+def sync_sources(cfg, slugs, all_sources=False, yes=False, wait=False, timeout=600):
+    """Déclenche la synchro des sources LDAP / Kerberos données (slug) et, avec all_sources, de toutes
+    celles qui sont activées. Il n'existe pas de point d'accès « sync » : une synchro est la planification
+    de la source (`tasks/schedules/<id>/send/`, Authentik ≥ 2025.8), envoyée par POST. Déroulement :
+    1. lectures seules : sources, statut actuel et planifications de chacune (vérifiées, voir
+       _schedule_matches ; seules celles dont l'actor_name se termine par `_sync` sont retenues, une
+       planification en pause est retenue et signalée) ; le plan est affiché. Une source donnée par slug
+       mais désactivée est refusée (rien envoyé), comme --all l'ignore ;
+    2. UNE confirmation [o/N] (yes : aucune) pour tout le plan ; sans confirmation aucun POST ;
+    3. pour chaque source : statut de référence relu juste avant le POST (voir _wait_sources), puis POST
+       de chaque planification (jamais rejoué) ; sans wait : statut courant de chaque source ; avec
+       wait : statut relu toutes les WAIT_INTERVAL s jusqu'à la fin de la synchro, `timeout` secondes au plus.
+    Rend le nombre de sources en échec (inconnue, sans synchro, sans planification, envoi refusé, fin en
+    erreur, délai dépassé, non confirmée). Ctrl-C (code 1) et erreur réseau (code 3) : état de ce qui est
+    parti et de ce qui ne l'est pas."""
+    failed = 0
+    phase = 'plan'        # 'plan' (rien envoyé), 'envoi' (POST en cours), 'attente' (envoyé, suivi en cours)
+    plan, sent, handled, inflight = [], [], [], None   # sent : synchro demandée sans échec ; handled : sources dont l'envoi est fini
+    def stop_notice():
+        names = [p['slug'] for p in plan]
+        if phase == 'plan':
+            print("Rien n'a été envoyé.", file=sys.stderr)
+            return
+        if phase == 'envoi':
+            if inflight:
+                print(f"{inflight[0]} : état incertain pour {inflight[1]} (l'envoi a pu être appliqué) ; vérifier par `authentik-ctl sources` ou relancer `{rerun_command(cfg, 'sync-source', [inflight[0]])}`", file=sys.stderr)
+            if sent:
+                print(f"Synchro demandée : {' '.join(sent)}", file=sys.stderr)
+            left = [n for n in names if n not in handled and not (inflight and n == inflight[0])]
+            if left:
+                print(f"Non traitées : {' '.join(left)}", file=sys.stderr)
+        else:
+            print(f"Synchro demandée : {' '.join(sent)} ; suivi interrompu, voir `authentik-ctl sources`", file=sys.stderr)
+    try:
+        warn_not_superuser(cfg, consequence="le déclenchement d'une synchro peut être refusé (HTTP 403)")
+        sources = fetch_sources(cfg)
+        by_slug = {}
+        for src in sources:
+            by_slug.setdefault(as_text(src.get('slug')), src)
+        targets = []
+        def add(src):
+            key = _source_key(src)   # par pk (sinon slug), pas par identité d'objet : une même source lue deux fois n'est traitée qu'une fois
+            if not any(t is src or (key is not None and _source_key(t) == key) for t in targets):
+                targets.append(src)
+        for slug in dict.fromkeys(slugs):
+            src = by_slug.get(slug)
+            if src is None:
+                print(f"{slug} : source inconnue (voir `authentik-ctl sources`)", file=sys.stderr)
+                failed += 1
+                continue
+            kind, label = source_kind(src)
+            if kind not in SYNC_KINDS:
+                why = NO_SYNC_WHY.get(kind) or ('les comptes sont mis à jour à la connexion' if kind else 'type de source sans synchronisation connue')
+                print(f"{slug} : type {label}, pas de synchronisation ({why})", file=sys.stderr)
+                failed += 1
+                continue
+            if src.get('enabled') is not True:   # même règle que --all : une source désactivée n'est pas synchronisée par Authentik
+                print(f"{slug} : source {'désactivée' if src.get('enabled') is False else 'à activation inconnue'} : Authentik ne synchronise pas une source désactivée, rien n'est envoyé", file=sys.stderr)
+                failed += 1
+                continue
+            add(src)
+        if all_sources:
+            for src in sources:
+                kind, _ = source_kind(src)
+                if kind not in SYNC_KINDS:
+                    continue
+                if src.get('enabled') is not True:
+                    print(f"{as_text(src.get('slug')) or '?'} : désactivée (ou activation inconnue), ignorée (--all)")
+                    continue
+                add(src)
+        for src in targets:
+            kind, label = source_kind(src)
+            slug, pk = as_text(src.get('slug')), as_text(src.get('pk'))
+            if slug is None or not SLUG_RE.fullmatch(slug) or not pk:
+                print(f"{slug or as_text(src.get('name')) or '?'} : source illisible (slug ou pk inattendu), ignorée", file=sys.stderr)
+                failed += 1
+                continue
+            scheds, why = source_schedules(cfg, kind, pk)
+            if why == 'old':
+                print("sync-source : déclenchement non pris en charge par cette version d'Authentik (< 2025.8)", file=sys.stderr)
+                return failed + 1
+            if scheds is None:
+                print(f"{slug} : planifications illisibles ({why})", file=sys.stderr)
+                failed += 1
+                continue
+            scheds = [s for s in scheds if _schedule_matches(s, kind, pk)]   # même contrôle que ci-dessus : seul ce qui est à la source part
+            syncs = [s for s in scheds if _is_sync_schedule(s)]   # la synchro seule : pas le contrôle de connectivité ni une autre planification
+            ok = []
+            for s in syncs:
+                sid = as_text(s.get('id'))
+                if sid is None or not SLUG_RE.fullmatch(sid):
+                    print(f"{slug} : planification {_schedule_label(s)} sans identifiant lisible, ignorée", file=sys.stderr)
+                else:
+                    ok.append(s)
+            if not ok:
+                if scheds and not syncs:
+                    print(f"{slug} : aucune planification de synchro (actor_name se terminant par {SYNC_ACTOR_SUFFIX}) ; planifications trouvées : "
+                          + ' ; '.join(_schedule_label(s) for s in scheds) + " ; rien n'est envoyé", file=sys.stderr)
+                elif not scheds:
+                    print(f"{slug} : aucune planification trouvée (rien à déclencher)", file=sys.stderr)
+                else:
+                    print(f"{slug} : aucune planification de synchro exploitable (rien à déclencher)", file=sys.stderr)
+                failed += 1
+                continue
+            base, whyb = source_sync_status(cfg, kind, slug)
+            if base is None:
+                print(f"Avertissement : statut de synchro de {slug} illisible ({whyb})", file=sys.stderr)
+            plan.append({'slug': slug, 'kind': kind, 'label': label, 'scheds': ok, 'base': base})
+        if not plan:
+            if not failed and not targets:
+                print("Aucune source synchronisable à traiter : rien à faire.")
+            return failed
+        for p in plan:
+            st = p['base']
+            now = 'statut illisible' if st is None else f"statut : {_status_text(st)} ; dernière synchro réussie : {st['last_ok'] or '-'}"
+            print(f"{p['slug']} ({p['label']}) : {now}")
+            if st is not None and st['running']:
+                print("  synchro déjà en cours : la demande peut être ignorée par Authentik (une seule synchro à la fois)")
+            for s in p['scheds']:
+                print(f"  planification {_schedule_label(s)}{PAUSED_NOTE if s.get('paused') is True else ''}")
+        nsched = sum(len(p['scheds']) for p in plan)
+        npaused = sum(1 for p in plan for s in p['scheds'] if s.get('paused') is True)
+        pausednote = f", dont {npaused} en pause : lancée(s) quand même, la pause n'est pas modifiée" if npaused else ''
+        if not confirm(f"Déclencher la synchro de {len(plan)} source(s) ({nsched} planification(s){pausednote}) ? [o/N] ", yes, "Interrompu : rien n'est envoyé."):
+            for p in plan:
+                print(f"{p['slug']} : synchro non demandée")
+            return failed + len(plan)
+        phase = 'envoi'
+        results = []   # sources dont l'envoi est complet
+        for p in plan:
+            bad = False
+            # statut de référence relu ICI, juste avant le POST (le plan peut dater de plusieurs minutes si on
+            # attendait la réponse) : seul ce qui change APRÈS cette lecture peut être le résultat de la demande
+            base, whyb = source_sync_status(cfg, p['kind'], p['slug'])
+            p['base'] = base
+            p['busy'] = base is not None and bool(base['running'])
+            if base is None:
+                print(f"Avertissement : statut de synchro de {p['slug']} illisible avant l'envoi ({whyb}) : avec --wait, la fin ne sera reconnue que si la synchro est vue en cours", file=sys.stderr)
+            elif p['busy']:
+                print(f"{p['slug']} : une synchro est déjà en cours : la demande peut être ignorée par Authentik (une seule synchro à la fois) ; le résultat qui sera suivi est celui de la synchro en cours, pas forcément celui de la demande")
+            for s in p['scheds']:
+                inflight = (p['slug'], _schedule_label(s))
+                r, neterr = api_try(cfg, 'POST', f"{cfg.query_schedules}{as_text(s.get('id'))}/send/")
+                if r is None:
+                    _network_error(cfg, neterr, f"envoi de la synchro de {p['slug']}")   # code 3 ; stop_notice dit l'état incertain
+                inflight = None
+                if r.status_code in (200, 202, 204):
+                    print(f"{p['slug']} : {_schedule_label(s)} envoyée{' (planification en pause, lancée quand même)' if s.get('paused') is True else ''}")
+                elif r.status_code == 404:
+                    print(f"{p['slug']} : planification {_schedule_label(s)} introuvable (supprimée entre-temps) : non envoyée", file=sys.stderr)
+                    bad = True
+                else:
+                    print(f"{p['slug']} : envoi refusé pour {_schedule_label(s)} : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
+                    bad = True
+            if bad:
+                failed += 1
+            handled.append(p['slug'])
+            if not bad:
+                results.append(p)
+                sent.append(p['slug'])
+        phase = 'attente'
+        if not wait:
+            for p in results:
+                st, whyb = source_sync_status(cfg, p['kind'], p['slug'])
+                tail = f"statut : {_status_text(st)} ; dernière synchro réussie : {st['last_ok'] or '-'}" if st else f"statut illisible ({whyb})"
+                busy = " ; une synchro était déjà en cours à l'envoi : la demande a pu être ignorée" if p.get('busy') else ''
+                print(f"{p['slug']} : synchro demandée ({tail}){busy}")
+            return failed
+        failed += _wait_sources(cfg, results, timeout)
+        return failed
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        stop_notice()
+        sys.exit(1)
+    except SystemExit as e:
+        if e.code in (3, 5):   # erreur réseau (_network_error) ou réponse en erreur (api_get), le message est déjà affiché
+            stop_notice()
+        raise
+
+def _wait_sources(cfg, plan, timeout):
+    """Attend la fin de la synchro de chaque source du plan (statut relu toutes les WAIT_INTERVAL s) :
+    terminée quand elle n'est plus en cours ET que le statut ou la dernière synchro réussie ont changé
+    par rapport au statut de référence (ou qu'on l'a vue en cours : une nouvelle erreur identique à la
+    précédente ne change rien). Le statut de référence (p['base']) est lu juste AVANT le POST : une fin
+    de synchro antérieure à l'envoi (cron, autre administrateur) ne peut donc pas passer pour le résultat
+    de la demande. Si une synchro tournait déjà à ce moment (p['busy']), la demande a pu être ignorée
+    (verrou pris) : la fin de la synchro en cours est rapportée comme telle, pas comme le résultat de la
+    demande. Rend le nombre de sources en échec (fin en erreur, statut illisible, délai dépassé)."""
+    pending = {p['slug']: {'p': p, 'seen': False, 'bad': 0} for p in plan}
+    failed = 0
+    deadline = time.monotonic() + timeout
+    while pending:
+        for slug in list(pending):
+            w = pending[slug]
+            st, why = source_sync_status(cfg, w['p']['kind'], slug)
+            if st is None:
+                w['bad'] += 1
+                if w['bad'] >= 3:
+                    print(f"{slug} : statut de synchro illisible ({why}), suivi abandonné", file=sys.stderr)
+                    failed += 1
+                    del pending[slug]
+                continue
+            w['bad'] = 0
+            if st['running'] or st['status'] in SYNC_RUNNING:
+                w['seen'] = True
+                continue
+            base = w['p']['base']
+            changed = base is not None and (st['last_ok'] != base['last_ok'] or st['status'] != base['status'])
+            if changed or w['seen']:
+                if w['p'].get('busy'):   # une synchro tournait déjà à l'envoi : sa fin n'est pas forcément le résultat de la demande
+                    print(f"{slug} : la synchro déjà en cours à l'envoi est terminée : {st['status'] or '-'} (dernière synchro réussie : {st['last_ok'] or '-'}) ; la demande envoyée a pu être ignorée, relancer si une nouvelle synchro est nécessaire")
+                else:
+                    print(f"{slug} : synchro terminée : {st['status'] or '-'} (dernière synchro réussie : {st['last_ok'] or '-'})")
+                if st['status'] in SYNC_FAILED:
+                    failed += 1
+                del pending[slug]
+        if not pending:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            for slug in pending:
+                print(f"{slug} : délai dépassé ({timeout:g} s) : synchro non terminée ou sans changement de statut ; suivre par `authentik-ctl sources`", file=sys.stderr)
+                failed += 1
+            break
+        time.sleep(min(WAIT_INTERVAL, left))
+    return failed
 
 # 📜 Événements
 

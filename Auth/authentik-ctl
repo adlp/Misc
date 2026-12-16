@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -26,7 +26,7 @@ common.add_argument('-V','--version', action='version', version=f'authentik-ctl 
 common.add_argument('-s','--section', type=str, default=argparse.SUPPRESS, help="Nom de la section de cfg (defaut:authentik)")
 common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (listes sessions et events seulement ; sans effet sur les autres commandes)")
 
-parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, révoquer ; désactiver, réactiver des comptes")
+parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, détailler, révoquer ; désactiver, réactiver des comptes ; sources de fédération : lister, forcer la synchronisation")
 sub = parser.add_subparsers(dest='cmd', metavar='COMMANDE')
 
 def add_filters(p):
@@ -45,6 +45,25 @@ add_filters(p_sess)
 p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de lignes à afficher (sessions, ou groupes avec --group ; entier ≥ 0, 0 ou absent = sans limite)")
 p_sess.add_argument('--expired', help="Inclure aussi les sessions expirées (par défaut : actives seulement ; expiration absente ou illisible = active)", action='store_true')
 p_sess.add_argument('-G','--group', choices=('user','ip'), metavar='{user,ip}', help="Une ligne par utilisateur ou par IP : nombre de sessions, dernière utilisation, expiration la plus lointaine, nombre d'IP (user) ou d'utilisateurs (ip) ; incompatible avec -f")
+
+# session : toutes les informations d'une session précise
+p_show = sub.add_parser('session', aliases=['show'], parents=[common], help='Détail d’une ou plusieurs sessions par uuid',
+                        description="Affiche toutes les informations des sessions d'uuid donnés (utilisateur, IP, ASN, localisation, navigateur, dernière utilisation, expiration, état) : une section par session. Lecture seule. Session introuvable (expirée ou révoquée) : message, code 1, les suivantes sont traitées. hideuser non appliqué.")
+p_show.add_argument('uuid', nargs='+', type=ak.parse_uuid, metavar='UUID', help="uuid de session (tel qu'affiché par sessions)")
+p_show.add_argument('-f','--full', help='Ajoute le JSON complet de la session après sa section',action='store_true')
+
+# sources / sync-source : Fédération & Connexion sociale
+p_src = sub.add_parser('sources', parents=[common], help='Lister les sources (fédération, connexion sociale) et leur synchro',
+                       description="Liste les sources : nom, slug, type, activée, synchronisable (seules les sources LDAP et Kerberos se synchronisent) et, pour celles-ci, statut de la synchro (en cours ou dernier statut) et dernière synchro réussie (une requête par source synchronisable ; statut illisible : « ? » et avertissement). Lecture seule.")
+p_src.add_argument('-f','--full', help='Ajoute le JSON des sources (avec leur statut de synchro) après le tableau',action='store_true')
+
+p_sync = sub.add_parser('sync-source', parents=[common], help='Forcer la synchronisation de sources LDAP / Kerberos',
+                        description="Déclenche la synchro des sources (slug) données, ou de toutes les sources synchronisables activées (--all) : envoie la ou les planifications de la source (Authentik ≥ 2025.8), après affichage du plan et une confirmation [o/N] pour l'ensemble. Une source d'un autre type (OAuth, SAML…) n'a pas de synchro : échec, code 1. Sans --wait : « synchro demandée » et le statut courant ; avec --wait : attend la fin (code 1 si la synchro finit en erreur). Jeton non superutilisateur : avertissement. hideuser non appliqué.")
+p_sync.add_argument('slug', nargs='*', metavar='SLUG', help="slug de la source (tel qu'affiché par sources)")
+p_sync.add_argument('--all', dest='all_sources', help='Toutes les sources synchronisables ET activées (une désactivée est ignorée, avec mention)', action='store_true')
+p_sync.add_argument('--wait', help="Attendre la fin de la synchro (statut relu toutes les 2 s) et afficher son résultat ; erreur : code 1", action='store_true')
+p_sync.add_argument('--timeout', type=ak.parse_timeout, default=None, metavar='SECONDES', help="Avec --wait (obligatoire) : délai maximum d'attente (défaut 600 ; dépassé : échec, code 1)")
+p_sync.add_argument('-y','--yes', help='Déclencher sans confirmation (obligatoire hors terminal)',action='store_true')
 
 # revoke : l'ancien -R
 p_rev = sub.add_parser('revoke', parents=[common], help='Révoquer des sessions par uuid',
@@ -95,12 +114,16 @@ if args.cmd is None:
 shown_cmd = args.cmd
 if args.cmd == 'sessions' and args.group and args.full:
     p_sess.error("-f sans objet avec --group (une ligne par groupe, pas de JSON)")
-args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user'}.get(args.cmd, args.cmd)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
+if args.cmd == 'sync-source' and not args.slug and not args.all_sources:
+    p_sync.error("indiquer au moins un SLUG de source, ou --all")
+if args.cmd == 'sync-source' and args.timeout is not None and not args.wait:
+    p_sync.error("--timeout sans objet sans --wait")
+args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user', 'show': 'session'}.get(args.cmd, args.cmd)
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user', 'sync-source') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
 # commandes de modification : sortie coupée = sortie muette, le travail continue (code = celui du travail)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user'):
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user', 'sync-source'):
     ak.mute_broken_stdout()
 
 # 🔧 Lecture du fichier INI
@@ -122,9 +145,19 @@ if args.cmd == 'enable-user':
     failed = ak.enable_users(cfg, args.user, args.full, args.yes)
     sys.exit(1 if failed else 0)
 
-limit = args.limit if args.limit is not None else cfg.event_limit
+if args.cmd == 'sync-source':
+    failed = ak.sync_sources(cfg, args.slug, args.all_sources, args.yes, args.wait, 600 if args.timeout is None else args.timeout)
+    sys.exit(1 if failed else 0)
 
 ak.exit_on_interrupt()   # listes : Ctrl-C = « Interrompu. », code 130 (les révocations ont leur propre arrêt)
+
+if args.cmd == 'session':
+    failed = ak.show_sessions(cfg, args.uuid, args.full)
+    sys.exit(1 if failed else 0)
+
+if args.cmd == 'sources':
+    ak.list_sources(cfg, args.full)
+    sys.exit(0)
 
 if args.cmd == 'sessions':
     flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,
@@ -136,6 +169,7 @@ if args.cmd == 'sessions':
     sys.exit(0)
 
 # events
+limit = args.limit if args.limit is not None else cfg.event_limit
 flt = ak.Filters(action=args.action, exclude_action=args.exclude_action,
                  username=args.username, exclude_username=args.exclude_username,
                  email=args.email, exclude_email=args.exclude_email,

@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## authentik-ctl 1.5.0 — session, sources, sync-source — 2026-12-16
+
+- Nouveau `session UUID…` (alias `show`) : toutes les informations d'une session (utilisateur, IP, ASN, localisation, navigateur, système, appareil, dernière utilisation, expiration, état) ; `-f` ajoute le JSON.
+- Nouveau `sources` : liste des sources de fédération avec type, état, synchronisabilité, statut et dernière synchro réussie ; `-f` ; une source lue deux fois (page décalée) n'apparaît qu'une fois.
+- Nouveau `sync-source [SLUG…] [--all] [--wait] [--timeout SECONDES] [-y]` : force la synchro des sources LDAP/Kerberos activées en envoyant leur planification de synchro (`actor_name` se terminant par `_sync` ; jamais le contrôle de connectivité), revérifiée côté client ; une planification en pause est lancée quand même (signalé, pause non modifiée) ; une source désactivée donnée par slug est refusée ; une confirmation pour tout le plan, aucun POST sans elle, jamais rejoué ; statut de référence relu juste avant l'envoi ; `--wait` suit l'état jusqu'à la fin et signale une synchro déjà en cours à l'envoi ; `--timeout` exige `--wait` (code 2 sinon).
+- Nouvelles clés de config `query_sources` et `query_schedules` ; README et authentikrc.example à jour (avertissement « non superutilisateur » de `session` et `sync-source`).
+- authentik_common : `parse_timeout`, `warn_not_superuser(consequence=)` (message par défaut inchangé). last-authentik inchangé.
+- Non vérifié sur une instance réelle (API d'après le schéma 2027.2.0-rc1).
+
 ## last-authentik 3.11.0 / authentik-ctl 1.4.2 — localisation de l'IP — 2026-12-16
 
 last-authentik 3.11.0 :

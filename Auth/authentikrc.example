@@ -44,12 +44,20 @@
 #                                     le compte est désactivé mais la commande échoue, code 1)
 #                                     + delete_authenticatedsession (si des sessions restent)
 #       enable-user                 : authentik_core.view_user, authentik_core.change_user
+#       session (détail)            : authentik_core.view_authenticatedsession, authentik_core.view_user
+#       sources, sync-source        : voir les sources (authentik_core.view_source), leur statut de synchro
+#                                     et les planifications de tâches ; envoyer une planification : droit
+#                                     d'exécution des tâches (NON vérifié : compte superutilisateur
+#                                     recommandé ; sans droit : HTTP 403, code 5 à la lecture des sources, code 1 par source ensuite)
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
-#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user et disable-user le détectent
-#   (champ is_superuser de users/me/, lu une fois) et écrivent sur stderr, une seule fois :
-#   « Avertissement : jeton de USER non superutilisateur : Authentik peut ne renvoyer que ses
-#   propres sessions ; liste possiblement incomplète » (code de sortie inchangé ; champ absent ou
-#   illisible : rien). last-authentik n'avertit pas : ses « still logged in » reposent sur les mêmes
+#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user, disable-user, session (sur une
+#   session introuvable seulement) et sync-source le détectent (champ is_superuser de users/me/, lu
+#   une fois) et écrivent sur stderr, une seule fois : « Avertissement : jeton de USER non
+#   superutilisateur : <conséquence> » — « Authentik peut ne renvoyer que ses propres sessions ;
+#   liste possiblement incomplète » (listes), « … une session d'un autre compte peut être
+#   « introuvable » » (session), « le déclenchement d'une synchro peut être refusé (HTTP 403) »
+#   (sync-source). Code de sortie inchangé ; champ absent ou illisible : rien.
+#   last-authentik n'avertit pas : ses « still logged in » reposent sur les mêmes
 #   sessions, donc sur ce que le jeton voit (un superutilisateur est le plus sûr).
 #
 # Vérification : curl -H "Authorization: Bearer <jeton>" https://auth.example.com/api/v3/core/users/me/
@@ -84,6 +92,9 @@ token = REMPLACER_PAR_LE_JETON
 #query_event = /api/v3/events/events/
 #query_authsess = /api/v3/core/authenticated_sessions/
 #query_users = /api/v3/core/users/
+# authentik-ctl sources / sync-source : base des sources (liste : <base>all/, statut : <base>ldap/<slug>/sync/status/) et planifications
+#query_sources = /api/v3/sources/
+#query_schedules = /api/v3/tasks/schedules/
 
 # Sentry, optionnel (nécessite le module Python sentry_sdk : sans lui, un dsn configuré = code 4) ;
 # celui de la section -s, sinon celui de [authentik]
