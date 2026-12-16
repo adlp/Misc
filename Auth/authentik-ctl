@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -40,9 +40,11 @@ def add_filters(p):
 
 # sessions : l'ancien last-authentik -S
 p_sess = sub.add_parser('sessions', parents=[common], help='Lister les sessions authentifiées',
-                        description="Liste les sessions authentifiées, la plus récemment utilisée d'abord. hideuser (partie avant %) appliqué sauf --no-hide. Jeton non superutilisateur : avertissement (liste possiblement incomplète).")
+                        description="Liste les sessions authentifiées actives (non expirées), la plus récemment utilisée d'abord, sans limite par défaut (event_limit ne s'applique pas aux sessions). hideuser (partie avant %) appliqué sauf --no-hide. Jeton non superutilisateur : avertissement (liste possiblement incomplète).")
 add_filters(p_sess)
-p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de sessions à afficher (entier ≥ 0, 0 = sans limite)")
+p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de lignes à afficher (sessions, ou groupes avec --group ; entier ≥ 0, 0 ou absent = sans limite)")
+p_sess.add_argument('--expired', help="Inclure aussi les sessions expirées (par défaut : actives seulement ; expiration absente ou illisible = active)", action='store_true')
+p_sess.add_argument('-G','--group', choices=('user','ip'), metavar='{user,ip}', help="Une ligne par utilisateur ou par IP : nombre de sessions, dernière utilisation, expiration la plus lointaine, nombre d'IP (user) ou d'utilisateurs (ip) ; incompatible avec -f")
 
 # revoke : l'ancien -R
 p_rev = sub.add_parser('revoke', parents=[common], help='Révoquer des sessions par uuid',
@@ -91,6 +93,8 @@ if args.cmd is None:
     sys.exit(2)
 # alias : le nom saisi reste dans les messages argparse (sub.choices[alias]), le traitement suit le nom canonique
 shown_cmd = args.cmd
+if args.cmd == 'sessions' and args.group and args.full:
+    p_sess.error("-f sans objet avec --group (une ligne par groupe, pas de JSON)")
 args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user'}.get(args.cmd, args.cmd)
 if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
@@ -127,7 +131,8 @@ if args.cmd == 'sessions':
                      email=args.email, exclude_email=args.exclude_email,
                      ip=args.ip, exclude_ip=args.noip)
     ak.warn_not_superuser(cfg)   # jeton non superutilisateur : liste possiblement incomplète
-    ak.list_sessions(cfg, flt, limit, args.full, hide=not args.no_hide)
+    # sessions : aucune limite par défaut (event_limit ne concerne que les événements) ; -l N la fixe
+    ak.list_sessions(cfg, flt, args.limit or 0, args.full, hide=not args.no_hide, expired=args.expired, group=args.group)
     sys.exit(0)
 
 # events

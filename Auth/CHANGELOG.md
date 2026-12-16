@@ -1,5 +1,17 @@
 # Changelog — Auth
 
+## authentik-ctl 1.4.0 — `sessions` : toutes les sessions actives, regroupement ; docs de la 3e revue — 2026-12-16
+
+authentik-ctl 1.4.0 :
+- `sessions` : liste toutes les sessions, sans limite par défaut ; `event_limit` ne s'applique plus qu'aux listes d'événements ; `-l N` fixe une limite.
+- `sessions` : seules les sessions actives (non expirées, même critère que le décompte de `disable-user` ; expiration absente ou illisible = active) sont listées ; `--expired` inclut les expirées.
+- `sessions -G user|ip` (`--group`) : une ligne par utilisateur ou par IP (forme canonique) : nombre de sessions, dernière utilisation, expiration la plus lointaine, nombre d'IP (user) ou d'utilisateurs, noms jusqu'à 3 (ip) ; tri par dernière utilisation ; `-l N` = N groupes ; incompatible avec `-f` (code 2).
+
+Docs :
+- README : `-N` : les chiffres d'une grappe se concatènent (`-1R2` = 12) ; écart avec `last` (qui accumule `-3 -5` = 35 ; last-authentik garde le dernier).
+- README et `authentikrc.example` : droits du jeton alignés (superutilisateur recommandé, nécessaire pour voir toutes les sessions ; RBAC à confirmer sur l'instance ; avertissement « non superutilisateur » documenté) ; `timeout` : nombre fini > 0 ; `event_limit` sans effet sur `sessions`.
+- README : exemple `--group` réaligné sur la sortie réelle ; étapes des messages d'erreur réseau complétées ; arrêt de `disable-user` : la commande à relancer n'accompagne pas `non modifié`.
+
 ## last-authentik 3.10.0 — `--with-failed` (échecs mêlés) et `--group` (regroupement par utilisateur) — 2026-12-16
 
 - `-W`/`--with-failed` : mode last avec les échecs de connexion (`login_failed`) dans le même flux chronologique, une seule pagination. Ligne d'échec = ligne de `--failed` (mêmes colonnes, -F/--time-format/-R/-w) précédée de `! ` ; ligne de connexion précédée de deux espaces. `-n N` = N lignes au total (lecture arrêtée après la N-ième) ; filtres, bornes à la seconde, `--ip` canonique et pied comme le mode last. Les échecs ne participent ni à l'appariement ni aux sessions. `-e/-E` acceptés (les échecs n'ont pas d'email : `-e` ne garde que des connexions, `-E` laisse passer les échecs). Incompatible avec `--failed` et `-a`/`-A` (code 2). Sans l'option, sortie, code et requêtes inchangés.

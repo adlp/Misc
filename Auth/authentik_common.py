@@ -532,15 +532,82 @@ def hidden_users(cfg):
     """Utilisateurs masqués par la clé hideuser : partie avant `%` de chaque entrée, en minuscules."""
     return {h.split('%', 1)[0].strip() for h in cfg.hideuser}
 
-def list_sessions(cfg, flt, limit, full=False, hide=False):
+def session_expired(sess, now):
+    """Vrai si l'expiration de la session est lisible et passée (absente ou illisible : active).
+    Même prédicat que active_sessions (décompte de disable-user)."""
+    expires = parse_created(sess.get('expires'))
+    return expires is not None and expires < now
+
+def _latest(values):
+    """Plus récent des horodatages lisibles (texte tel que le serveur le donne) ; '' si aucun."""
+    best, best_text = None, ''
+    for text in values:
+        when = parse_created(text)
+        if when is not None and (best is None or when > best):
+            best, best_text = when, text
+    return best_text
+
+def session_groups(rows, by):
+    """Regroupe des sessions (déjà filtrées, la plus récente d'abord : (sess, nom, ip)) par utilisateur
+    (clé = pk de la session, sinon le nom) ou par IP (clé = forme canonique ip_key, affichage : forme du
+    serveur de la session la plus récente). Chaque groupe : dict(label, count, last, expires, users, ips).
+    Tri : dernière utilisation la plus récente d'abord (illisible en dernier), à égalité l'ordre de lecture."""
+    groups = {}
+    for sess, username, ip in rows:
+        key = ('pk', str(sess.get('user'))) if by == 'user' else ip_key(ip)
+        g = groups.setdefault(key, {'label': username if by == 'user' else ip, 'count': 0, 'used': [], 'exp': [],
+                                    'users': {}, 'ips': set()})
+        g['count'] += 1
+        g['used'].append(sess.get('last_used'))
+        g['exp'].append(sess.get('expires'))
+        g['users'].setdefault(str(sess.get('user')), username)
+        g['ips'].add(ip_key(ip))
+    out = []
+    for g in groups.values():
+        out.append({'label': g['label'], 'count': g['count'], 'last': _latest(g['used']), 'expires': _latest(g['exp']),
+                    'users': list(g['users'].values()), 'ips': len(g['ips'])})
+    out.sort(key=lambda g: parse_created(g['last']) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return out
+
+def _fmt_when(text):
+    return (as_text(text) or '')[:19]
+
+def print_session_groups(groups, by):
+    """Tableau aligné : une ligne par groupe (en-tête, puis colonnes de largeur dynamique, rien de tronqué)."""
+    if by == 'user':
+        head = ('UTILISATEUR', 'SESSIONS', 'IP', 'DERNIÈRE UTILISATION', 'EXPIRATION LA PLUS LOINTAINE')
+        rows = [(g['label'], str(g['count']), str(g['ips']), _fmt_when(g['last']), _fmt_when(g['expires'])) for g in groups]
+    else:
+        head = ('IP', 'SESSIONS', 'DERNIÈRE UTILISATION', 'EXPIRATION LA PLUS LOINTAINE', 'UTILISATEURS')
+        rows = []
+        for g in groups:
+            n = len(g['users'])
+            who = f"{n} : {', '.join(g['users'])}" if n <= 3 else f"{n} utilisateurs"
+            rows.append((g['label'], str(g['count']), _fmt_when(g['last']), _fmt_when(g['expires']), who))
+    if not rows:
+        return
+    table = [head] + rows
+    widths = [max(len(r[i]) for r in table) for i in range(len(head))]
+    numeric = {1} if by == 'ip' else {1, 2}   # colonnes de nombres : alignées à droite
+    for r in table:
+        cells = [f"{c:>{widths[i]}}" if i in numeric else f"{c:{widths[i]}}" for i, c in enumerate(r)]
+        print('  '.join(cells).rstrip())
+
+def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=None):
     """Sessions authentifiées, la plus récemment utilisée d'abord (filtres flt, limite 0 = aucune ;
     hide : masque les utilisateurs de la clé hideuser, partie avant `%`, sans casse).
+    Seules les sessions actives (non expirées) sont listées, sauf expired. group 'user' ou 'ip' :
+    une ligne par groupe (limite = nombre de groupes), sans le JSON complet.
     Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
     last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
     sessions = fetch_sessions(cfg)
     shown = 0
     hidden = hidden_users(cfg) if hide else ()
+    now = datetime.now(timezone.utc)
+    rows = []
     for sess in sessions:
+        if not expired and session_expired(sess, now):
+            continue
         username, email, ip = session_names(cfg, sess)
         if username.lower() in hidden:
             continue
@@ -556,12 +623,18 @@ def list_sessions(cfg, flt, limit, full=False, hide=False):
             continue
         if flt.noips and ip_key(ip) in flt.noips:
             continue
+        if group:
+            rows.append((sess, username, ip))
+            continue
         if limit and shown >= limit:
             break
         print(session_line(sess, username, ip))
         if full:
             print(json.dumps(sess, indent=2))
         shown += 1
+    if group:
+        groups = session_groups(rows, group)
+        print_session_groups(groups[:limit] if limit else groups, group)
 
 # 🗑️ Révocation
 
@@ -819,8 +892,7 @@ def active_sessions(sessions, pk):
     for sess in sessions:
         if str(sess.get('user')) != str(pk):
             continue
-        expires = parse_created(sess.get('expires'))
-        if expires is not None and expires < now:
+        if session_expired(sess, now):
             continue
         mine.append(sess)
     return mine

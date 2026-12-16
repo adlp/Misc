@@ -27,8 +27,13 @@
 #      son propre compte.)
 #
 # Droits du compte du jeton : le jeton a les droits de son compte.
-#   - le plus simple : compte superutilisateur (groupe avec « Superuser » coché) ;
-#   - sinon, permissions (rôle RBAC) selon l'usage :
+#   - superutilisateur (groupe avec « Superuser » coché) : RECOMMANDÉ, et nécessaire pour voir
+#     toutes les sessions (sessions, revoke-user, disable-user, « still logged in » de last-authentik) :
+#     Authentik ne renvoie, à un compte non superutilisateur, que ses propres sessions
+#     (comportement rapporté, jamais vérifié sur l'instance : les permissions ci-dessous
+#     peuvent ne pas suffire pour les sessions des autres comptes, à confirmer chez vous) ;
+#   - sinon, permissions (rôle RBAC) selon l'usage ; elles suffisent pour les événements et la
+#     gestion des comptes, mais la liste des sessions peut rester incomplète :
 #       last-authentik, events      : authentik_events.view_event
 #       sessions, last (sessions)   : authentik_core.view_authenticatedsession
 #       noms/emails des sessions    : authentik_core.view_user
@@ -40,6 +45,12 @@
 #                                     + delete_authenticatedsession (si des sessions restent)
 #       enable-user                 : authentik_core.view_user, authentik_core.change_user
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
+#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user et disable-user le détectent
+#   (champ is_superuser de users/me/, lu une fois) et écrivent sur stderr, une seule fois :
+#   « Avertissement : jeton de USER non superutilisateur : Authentik peut ne renvoyer que ses
+#   propres sessions ; liste possiblement incomplète » (code de sortie inchangé ; champ absent ou
+#   illisible : rien). last-authentik n'avertit pas : ses « still logged in » reposent sur les mêmes
+#   sessions, donc sur ce que le jeton voit (un superutilisateur est le plus sûr).
 #
 # Vérification : curl -H "Authorization: Bearer <jeton>" https://auth.example.com/api/v3/core/users/me/
 # (HTTP 200 avec le compte du jeton = jeton valide).
@@ -50,7 +61,8 @@ url = https://auth.example.com
 # Jeton API, voir plus haut (obligatoire)
 token = REMPLACER_PAR_LE_JETON
 
-# Nombre maximum de lignes affichées (entier ≥ 0, défaut 20, 0 = sans limite)
+# Nombre maximum de lignes affichées par les listes d'événements (entier ≥ 0, défaut 20, 0 = sans limite).
+# Ne s'applique pas à « authentik-ctl sessions » (toutes les sessions actives, sans limite ; -l N pour en fixer une).
 #event_limit = 20
 
 # Exclusions utilisateur:action:ip, séparées par des virgules, sans casse
@@ -63,7 +75,7 @@ token = REMPLACER_PAR_LE_JETON
 # None pour un champ absent ; --no-hide pour les afficher)
 #hideuser = monitoring%Default, akadmin%auth.example.com
 
-# Délai maximum d'une requête HTTP, en secondes (nombre > 0, défaut 30)
+# Délai maximum d'une requête HTTP, en secondes (nombre fini > 0, défaut 30 ; 0, négatif, nan, inf ou valeur illisible : code 4)
 #timeout = 30
 # Événements demandés par page (entier ≥ 0, défaut 100, 0 = taille par défaut du serveur)
 #page_size = 100
