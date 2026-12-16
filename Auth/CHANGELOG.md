@@ -1,5 +1,17 @@
 # Changelog — Auth
 
+## authentik-ctl 1.3.0 — corrections de la 3e revue, messages réseau lisibles — 2026-12-16
+
+authentik-ctl 1.3.0 et module commun (`last-authentik` en bénéficie déjà ; son numéro change au lot suivant) :
+- Commandes « à relancer » : section `-s` reprise (sinon elles visaient une autre instance), forme `-y -- ARG…`, arguments protégés pour le shell.
+- La question de confirmation `[o/N]` va sur stderr quand stdout n'est pas un terminal (`revoke … > fichier`, `| tee`).
+- Jeton non superutilisateur : avertissement unique pour `sessions`, `revoke-user`, `disable-user` (liste possiblement incomplète) ; `sessions` et `revoke-user` lisent `users/me/` (+1 requête).
+- Ctrl-C pendant la confirmation de `revoke` et `revoke-user` : élément en cours et éléments non traités affichés, comme `disable-user`.
+- `revoke-user` : le filet ne retente pas une session déjà refusée (un seul message, un seul échec) ; son arrêt dit « sessions révoquées » seulement sans échec, sinon « N échec(s) », et nomme la session dont le DELETE était en vol. En interactif, la liste des sessions est relue avant l'utilisateur suivant après une confirmation.
+- Configuration (les deux outils) : jeton avec espace, retour à la ligne ou caractère hors latin-1 et `url` sans `http(s)://` refusés (code 4, jeton jamais répété) ; `~/.authentikrc` présent mais illisible (droits, répertoire) : « Fichier de configuration illisible … », code 4 ; `dsn` invalide : le message nomme la section d'où il vient.
+- stdin fermé sans `-y` : refus code 2 (au lieu d'une trace).
+- Messages d'erreur réseau lisibles, une ligne : `Erreur réseau : hôte:port cause (étape)` (nom introuvable, connexion refusée, pas de route vers l'hôte, réseau injoignable, délais, coupure, TLS, proxy), sans l'URL ni ses paramètres ; code 3 et capture Sentry (exception brute) inchangés.
+
 ## authentik-ctl 1.2.3 — sortie d'erreur coupée ou pleine (3e revue) — 2026-12-16
 
 - `revoke`, `revoke-user`, `disable-user`, `enable-user` : une sortie d'erreur coupée ou pleine (`2>&1 | head -1`, `2>/dev/full`) n'interrompt plus le travail (code 120 avant, arrêt au milieu de la boucle). Même protection que la sortie standard : écritures avalées, descripteur 2 redirigé vers /dev/null à la première erreur ; code de sortie = celui du travail. Les listes (`sessions`, `events`) sont inchangées.

@@ -309,12 +309,12 @@ def footer():
     if tfmt == 'notime':
         return
     base = {'ordering': '-created', 'page_size': 1}
-    data = ak.api_get(cfg, cfg.query_event, params=base, soft=True)
+    data = ak.api_get(cfg, cfg.query_event, params=base, soft=True, step="lecture des événements")
     pagination = data.get('pagination') if isinstance(data, dict) else None
     count = pagination.get('count') if isinstance(pagination, dict) else None
     if not isinstance(count, int) or count < 1:
         return
-    data = ak.api_get(cfg, cfg.query_event, params={**base, 'page': count}, soft=True)
+    data = ak.api_get(cfg, cfg.query_event, params={**base, 'page': count}, soft=True, step="lecture des événements")
     lp = ak.list_page(data)
     results = lp[0] if lp else None
     oldest = ak.parse_created(results[0].get('created')) if results else None

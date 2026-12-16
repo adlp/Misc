@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.2.3"
+__version__ = "1.3.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -40,7 +40,7 @@ def add_filters(p):
 
 # sessions : l'ancien last-authentik -S
 p_sess = sub.add_parser('sessions', parents=[common], help='Lister les sessions authentifiées',
-                        description="Liste les sessions authentifiées, la plus récemment utilisée d'abord. hideuser (partie avant %) appliqué sauf --no-hide.")
+                        description="Liste les sessions authentifiées, la plus récemment utilisée d'abord. hideuser (partie avant %) appliqué sauf --no-hide. Jeton non superutilisateur : avertissement (liste possiblement incomplète).")
 add_filters(p_sess)
 p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de sessions à afficher (entier ≥ 0, 0 = sans limite)")
 
@@ -53,14 +53,14 @@ p_rev.add_argument('-f','--full', help='Affiche la session en JSON avant confirm
 
 # revoke-user : l'ancien --revoke-user
 p_revu = sub.add_parser('revoke-user', parents=[common], help='Révoquer toutes les sessions d’utilisateurs',
-                        description="Révoque toutes les sessions des utilisateurs donnés (nom, sans casse si unique, ou #pk ; même résolution que disable-user), après une confirmation [o/N] par utilisateur. Utilisateur introuvable ou ambigu : échec, code 1. hideuser non appliqué.")
+                        description="Révoque toutes les sessions des utilisateurs donnés (nom, sans casse si unique, ou #pk ; même résolution que disable-user), après une confirmation [o/N] par utilisateur (en interactif, liste relue avant l'utilisateur suivant). Utilisateur introuvable ou ambigu : échec, code 1. Jeton non superutilisateur : avertissement. hideuser non appliqué.")
 p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
 p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
 
 # disable-user / enable-user : PATCH is_active
 p_dis = sub.add_parser('disable-user', aliases=['kick-ban'], parents=[common], help='Désactiver des comptes et couper toutes leurs sessions',
-                       description="Désactive les comptes donnés (nom, sans casse si unique, ou #pk) : connexion impossible, sessions supprimées par le serveur puis vérifiées (celles qui restent sont révoquées). Refuse le compte du jeton (et tout compte si users/me/ est illisible). Confirmation [o/N] par utilisateur ; compte déjà désactivé : ses sessions restantes sont révoquées sans question. hideuser non appliqué.")
+                       description="Désactive les comptes donnés (nom, sans casse si unique, ou #pk) : connexion impossible, sessions supprimées par le serveur puis vérifiées (celles qui restent sont révoquées). Refuse le compte du jeton (et tout compte si users/me/ est illisible). Confirmation [o/N] par utilisateur ; jeton non superutilisateur : avertissement ; compte déjà désactivé : ses sessions restantes sont révoquées sans question. hideuser non appliqué.")
 p_dis.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
 p_dis.add_argument('-y','--yes', help='Désactiver sans confirmation (obligatoire hors terminal)',action='store_true')
 p_dis.add_argument('-f','--full', help='Affiche l’utilisateur en JSON avant confirmation',action='store_true')
@@ -92,7 +92,7 @@ if args.cmd is None:
 # alias : le nom saisi reste dans les messages argparse (sub.choices[alias]), le traitement suit le nom canonique
 shown_cmd = args.cmd
 args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user'}.get(args.cmd, args.cmd)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and not sys.stdin.isatty():
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
 # commandes de modification : sortie coupée = sortie muette, le travail continue (code = celui du travail)
@@ -126,6 +126,7 @@ if args.cmd == 'sessions':
     flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,
                      email=args.email, exclude_email=args.exclude_email,
                      ip=args.ip, exclude_ip=args.noip)
+    ak.warn_not_superuser(cfg)   # jeton non superutilisateur : liste possiblement incomplète
     ak.list_sessions(cfg, flt, limit, args.full, hide=not args.no_hide)
     sys.exit(0)
 

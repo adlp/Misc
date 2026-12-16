@@ -18,8 +18,11 @@ import ipaddress
 import os
 import re
 import shlex
+import socket
+import ssl
 import sys
 import uuid
+from urllib.parse import urlsplit
 
 def parse_date(date_str):
     try:
@@ -90,15 +93,19 @@ def load_config(section, script, version):
     message sur stderr, code 4. Initialise Sentry (release `script@version`) si un dsn
     est configuré (celui de la section, sinon celui de [authentik])."""
     cfgfile = os.path.expanduser("~/.authentikrc")
-    if os.path.exists(cfgfile) and os.path.isfile(cfgfile):
-        config = configparser.ConfigParser(interpolation=None)
-        try:
-            config.read(cfgfile)
-        except (configparser.Error, UnicodeDecodeError) as e:   # syntaxe INI invalide, encodage
-            print(f'Fichier de configuration invalide {cfgfile} : {e}', file=sys.stderr)
-            sys.exit(4)
-    else:
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        # ouvert ici (et non par config.read, qui ignore en silence un fichier qu'il ne peut ouvrir)
+        with open(cfgfile) as f:
+            config.read_file(f, cfgfile)
+    except (FileNotFoundError, NotADirectoryError):
         print(f'No config file {cfgfile}', file=sys.stderr)
+        sys.exit(4)
+    except OSError as e:   # présent mais illisible : droits, répertoire…
+        print(f'Fichier de configuration illisible {cfgfile} : {e.strerror or e}', file=sys.stderr)
+        sys.exit(4)
+    except (configparser.Error, UnicodeDecodeError) as e:   # syntaxe INI invalide, encodage
+        print(f'Fichier de configuration invalide {cfgfile} : {e}', file=sys.stderr)
         sys.exit(4)
 
     if not config.has_section(section):
@@ -131,8 +138,8 @@ def load_config(section, script, version):
                 )
         except BadDsn as e:
             shown = re.sub(r'//[^@/]*@', '//***@', cfg.dsn)   # la clé publique du dsn n'est pas répétée
-            where = '[authentik]' if section == 'authentik' else f'[{section}] (ou [authentik])'
-            print(f'Valeur invalide pour dsn dans {where} de {cfgfile} : {shown!r} ({e})', file=sys.stderr)
+            src = section if config.has_option(section, 'dsn') else 'authentik'   # d'où vient réellement le dsn
+            print(f'Valeur invalide pour dsn dans [{src}] de {cfgfile} : {shown!r} ({e})', file=sys.stderr)
             sys.exit(4)
 
     cfg.url             = config.get(section, 'url',fallback=None)
@@ -153,6 +160,18 @@ def load_config(section, script, version):
             print(f'Clé {key} absente ou vide dans [{section}] de {cfgfile}', file=sys.stderr)
             sys.exit(4)
     cfg.url = cfg.url.rstrip('/')
+    if not re.match(r'https?://', cfg.url, re.IGNORECASE):
+        shown = re.sub(r'//[^@/]*@', '//***@', cfg.url)   # un éventuel mot de passe de l'url n'est pas répété
+        print(f'Valeur invalide pour url dans [{section}] de {cfgfile} : {shown!r} (http:// ou https:// attendu)', file=sys.stderr)
+        sys.exit(4)
+    try:
+        cfg.token.encode('latin-1')   # en-tête HTTP : latin-1 seulement
+        encodable = True
+    except UnicodeEncodeError:
+        encodable = False
+    if not encodable or re.search(r'[\x00-\x20\x7f]', cfg.token):   # le jeton lui-même n'est jamais répété
+        print(f'Valeur invalide pour token dans [{section}] de {cfgfile} : caractère hors latin-1, espace ou retour à la ligne (jeton non répété)', file=sys.stderr)
+        sys.exit(4)
 
     cfg.event_limit = _config_number(config, cfgfile, section, 'event_limit', int, 20, "entier ≥ 0",
                                      lambda v: v >= 0)
@@ -164,6 +183,11 @@ def load_config(section, script, version):
     cfg.users_warned = False
     cfg.me_read = False     # users/me/ lu (une fois)
     cfg.me_pk = None        # pk du compte du jeton, None si illisible
+    cfg.me_status = None    # statut HTTP de users/me/
+    cfg.me_name = None      # nom du compte du jeton, None si absent
+    cfg.me_superuser = None # is_superuser du compte du jeton : True/False, None si absent ou illisible
+    cfg.me_warned = False   # avertissement « compte du jeton illisible » déjà donné
+    cfg.su_warned = False   # avertissement « non superutilisateur » déjà donné
     return cfg
 
 # 📡 Requêtes API
@@ -250,19 +274,116 @@ def _http(method, url, **kwargs):
     with _sigpipe_ignored():
         return requests.request(method, url, **kwargs)
 
-def _network_error(cfg, e):
+def _exception_chain(e):
+    """Exceptions de la chaîne d'une erreur de requests, de la plus externe à la plus profonde :
+    requests → urllib3 (args[0] ou reason) → OSError/socket (__cause__, __context__)."""
+    chain, seen = [], set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        chain.append(e)
+        nxt = None
+        inner = [a for a in e.args if isinstance(a, BaseException)]
+        if inner:
+            nxt = inner[0]
+        elif isinstance(getattr(e, 'reason', None), BaseException):
+            nxt = e.reason
+        else:
+            nxt = e.__cause__ or e.__context__
+        e = nxt
+    return chain
+
+def _tls_reason(text):
+    t = text.lower()
+    if 'hostname' in t or "doesn't match" in t or 'does not match' in t:
+        return "erreur TLS : le nom du certificat ne correspond pas à l'hôte"
+    if 'self-signed' in t or 'self signed' in t:
+        return "erreur TLS : certificat auto-signé non reconnu"
+    if 'expired' in t:
+        return "erreur TLS : certificat expiré"
+    if 'certificate verify failed' in t or 'local issuer' in t:
+        return "erreur TLS : certificat non vérifié (autorité inconnue)"
+    if 'wrong_version_number' in t or 'unknown protocol' in t or 'record layer' in t:
+        return "erreur TLS : le serveur ne répond pas en TLS (URL en https:// vers un port http ?)"
+    return "erreur TLS : " + _short(text)
+
+def _short(text, n=120):
+    """Texte d'une exception sans l'URL ni l'adresse mémoire d'un objet, tronqué."""
+    text = re.sub(r'<[^<>]*object at 0x[0-9a-f]+>:?\s*', '', str(text))
+    text = re.sub(r'(with )?url: \S+', '', text)
+    text = re.sub(r'\s+', ' ', text).strip(' :')
+    return text if len(text) <= n else text[:n - 1] + '…'
+
+_ERRNO_TEXT = {111: "connexion refusée", 113: "pas de route vers l'hôte", 101: "réseau injoignable",
+               110: "délai de connexion dépassé", 104: "connexion coupée par le serveur",
+               32: "connexion coupée par le serveur"}
+_DNS_RE = re.compile(r'name or service not known|temporary failure in name resolution|nodename nor servname|getaddrinfo failed|no address associated|name resolution', re.IGNORECASE)
+
+def describe_network_error(e, cfg=None, step=None):
+    """Erreur réseau lisible, une ligne : `<hôte>:<port> <cause> (<étape>)`. La cause est tirée de la
+    chaîne d'exceptions (DNS, refus, pas de route, délai, coupure, TLS, proxy…), jamais l'URL avec ses
+    paramètres. step : étape courte (« lecture des sessions »…) ; None = méthode + chemin de la
+    requête (sans paramètres) ; '' = aucune (le message qui entoure la dit déjà)."""
+    req = getattr(e, 'request', None)
+    url = getattr(req, 'url', None) or (cfg.url if cfg is not None else '')
+    parts = urlsplit(url or '')
+    host = parts.hostname or '?'
+    try:
+        port = parts.port or {'https': 443, 'http': 80}.get(parts.scheme)
+    except ValueError:
+        port = None
+    where = f"[{host}]" if ':' in host else host
+    if port:
+        where += f":{port}"
+    chain = _exception_chain(e)
+    timeout = f"{cfg.timeout:g} s" if cfg is not None and getattr(cfg, 'timeout', None) else None
+    texts = [str(x) for x in chain]
+    errno_ = next((x.errno for x in chain if isinstance(x, OSError) and isinstance(x.errno, int)), None)
+    if errno_ is None:
+        for t in texts:
+            m = re.search(r'\[Errno (-?\d+)\]', t)
+            if m:
+                errno_ = int(m.group(1))
+                break
+    def has(*names):
+        return any(type(x).__name__ in names for x in chain)
+    if isinstance(e, requests.exceptions.ProxyError) or has('ProxyError'):
+        inner = _ERRNO_TEXT.get(errno_) or ("nom introuvable (DNS)" if any(isinstance(x, socket.gaierror) for x in chain) or any(_DNS_RE.search(t) for t in texts) else _short(texts[-1]))
+        cause = "erreur du proxy" + (f" : {inner}" if inner else '')
+    elif isinstance(e, requests.exceptions.SSLError) or any(isinstance(x, ssl.SSLError) for x in chain) or has('SSLError'):
+        tls = next((str(x) for x in chain if isinstance(x, ssl.SSLError)), None)
+        cause = _tls_reason(tls or ' '.join(texts))
+    elif isinstance(e, requests.exceptions.ConnectTimeout) or has('ConnectTimeoutError'):
+        cause = "délai de connexion dépassé" + (f" (timeout {timeout})" if timeout else '')
+    elif isinstance(e, requests.exceptions.ReadTimeout) or has('ReadTimeoutError'):
+        cause = "pas de réponse dans le délai" + (f" ({timeout})" if timeout else '')
+    elif isinstance(e, requests.exceptions.Timeout) or any(isinstance(x, (TimeoutError, socket.timeout)) for x in chain):
+        cause = ("délai de connexion dépassé" if errno_ == 110 else "délai dépassé") + (f" ({timeout})" if timeout else '')
+    elif any(isinstance(x, socket.gaierror) for x in chain) or has('NameResolutionError') or any(_DNS_RE.search(t) for t in texts):
+        cause = "nom introuvable (DNS)"
+    elif errno_ in _ERRNO_TEXT:
+        cause = _ERRNO_TEXT[errno_]
+    elif has('RemoteDisconnected', 'ProtocolError', 'ConnectionResetError', 'BrokenPipeError', 'IncompleteRead', 'ChunkedEncodingError') \
+            or any(isinstance(x, (ConnectionResetError, BrokenPipeError)) for x in chain):
+        cause = "connexion coupée par le serveur"
+    else:
+        cause = _short(texts[-1]) or type(e).__name__
+    if step is None:
+        step = f"{getattr(req, 'method', None) or ''} {parts.path}".strip()
+    return f"{where} {cause}" + (f" ({step})" if step else '')
+
+def _network_error(cfg, e, step=None):
     if cfg.dsn:
-        cfg.sentry.capture_exception(e)
-    print(f"Erreur réseau : {e}", file=sys.stderr)
+        cfg.sentry.capture_exception(e)   # l'exception brute
+    print(f"Erreur réseau : {describe_network_error(e, cfg, step)}", file=sys.stderr)
     sys.exit(3)
 
-def api_get(cfg, path, params=None, soft=False):
-    """GET JSON sur l'API. Erreur réseau : code 3. HTTP ≠ 200 ou réponse non JSON :
-    code 5, ou None si soft (l'appelant se débrouille)."""
+def api_get(cfg, path, params=None, soft=False, step=None):
+    """GET JSON sur l'API. Erreur réseau : code 3 (step : étape nommée dans le message, voir
+    describe_network_error). HTTP ≠ 200 ou réponse non JSON : code 5, ou None si soft (l'appelant se débrouille)."""
     try:
         response = _http('GET', f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
-        _network_error(cfg, e)
+        _network_error(cfg, e, step)
     if response.status_code != 200:
         if soft:
             return None
@@ -276,13 +397,13 @@ def api_get(cfg, path, params=None, soft=False):
         print(f"Réponse non JSON (HTTP 200) : {response.text[:300]}", file=sys.stderr)
         sys.exit(5)
 
-def api_request(cfg, method, path, json=None, params=None):
+def api_request(cfg, method, path, json=None, params=None, step=None):
     """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3.
     json : corps JSON (Content-Type posé par requests) ; params : paramètres d'URL."""
     try:
         return _http(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
-        _network_error(cfg, e)
+        _network_error(cfg, e, step)
 
 def api_try(cfg, method, path, json=None, params=None):
     """Comme api_request, sans arrêt sur erreur réseau : (réponse, None) ou (None, exception).
@@ -333,7 +454,7 @@ def user_info(cfg, pk):
     if pk not in cfg.users_cache:
         d = None
         if pk is not None:
-            r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/")
+            r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/", step="lecture d'un utilisateur")
             if r.status_code == 200:
                 try:
                     d = r.json()
@@ -373,7 +494,7 @@ def fetch_sessions(cfg, soft=False):
     spage = 1
     sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
     while spage:
-        data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage}, soft=soft)
+        data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage}, soft=soft, step="lecture des sessions")
         if data is None:
             return None
         page = list_page(data)
@@ -435,12 +556,29 @@ def list_sessions(cfg, flt, limit, full=False, hide=False):
 
 # 🗑️ Révocation
 
+def rerun_command(cfg, cmd, args):
+    """Commande à relancer, copiable telle quelle : section `-s` si ce n'est pas `authentik` (sinon elle
+    viserait une autre instance), `-y`, puis `--` et les arguments (un nom commençant par `-`
+    resterait pris pour une option), chacun protégé pour le shell."""
+    section = cfg.section
+    opt = '' if section == 'authentik' else (f" --section={shlex.quote(section)}" if section.startswith('-') else f" -s {shlex.quote(section)}")
+    return f"authentik-ctl{opt} {cmd} -y -- {' '.join(shlex.quote(a) for a in args)}"
+
 def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est révoqué."):
     """Vrai si yes ou réponse o/oui/y/yes ; Ctrl-C : message `interrupted`, arrêt, code 1."""
     if yes:
         return True
     try:
-        answer = input(question)
+        if sys.stdout is not None and sys.stdout.isatty():
+            answer = input(question)
+        else:
+            # sortie standard redirigée (fichier, tube) ou muette : la question serait invisible
+            # (ou perdue dans le fichier) ; sur stderr, la réponse est lue sur stdin
+            if sys.stdout is not None:
+                sys.stdout.flush()   # ce qui précède (lignes en tampon) doit s'afficher avant la question
+            sys.stderr.write(question)
+            sys.stderr.flush()
+            answer = input()
     except EOFError:
         answer = ''
     except KeyboardInterrupt:
@@ -466,10 +604,10 @@ def delete_session(cfg, sid, gone_ok=False):
     session est alors incertain : l'appelant le dit)."""
     r, neterr = api_try(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
     if r is None:
-        print(f"{sid} : erreur réseau pendant l'envoi ({neterr}) : relecture de la session", file=sys.stderr)
+        print(f"{sid} : erreur réseau pendant l'envoi ({describe_network_error(neterr, cfg, '')}) : relecture de la session", file=sys.stderr)
         gone = _session_gone(cfg, sid)
         if gone is None:
-            _network_error(cfg, neterr)   # code 3
+            _network_error(cfg, neterr, "suppression de session")   # code 3
         if not gone:
             print(f"{sid} : non révoquée (suppression non appliquée)", file=sys.stderr)
             return False
@@ -497,7 +635,7 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
     def stop_notice():
         sid = todo[idx]
         if phase == 'envoi':
-            print(f"{sid} : état incertain (la suppression a pu être appliquée) ; relancer `authentik-ctl revoke {sid} -y` pour vérifier", file=sys.stderr)
+            print(f"{sid} : état incertain (la suppression a pu être appliquée) ; relancer `{rerun_command(cfg, 'revoke', [sid])}` pour vérifier", file=sys.stderr)
         elif phase == 'avant':
             print(f"{sid} : non révoquée", file=sys.stderr)
         rest = todo[idx + 1:]
@@ -506,7 +644,7 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
     try:
         for idx, sid in enumerate(todo):
             phase = 'avant'
-            r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/")
+            r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/", step="lecture de la session")
             if r.status_code == 404:
                 print(f"{sid} : session introuvable", file=sys.stderr)
                 failed += 1
@@ -538,6 +676,8 @@ def revoke_sessions(cfg, sids, full=False, yes=False):
     except SystemExit as e:
         if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
             stop_notice()
+        elif e.code == 1 and phase == 'avant':   # Ctrl-C pendant la confirmation (confirm)
+            stop_notice()
         raise
     return failed
 
@@ -558,10 +698,17 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     labels = list(dict.fromkeys(users))
     idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours), 'filet' (vérification finale)
     mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
+    failed0 = 0       # échecs avant l'utilisateur en cours
+    sweep_state = {}  # état du filet de l'utilisateur en cours : DELETE en vol, échecs
+    asked = False     # une confirmation interactive a eu lieu depuis la dernière lecture des sessions
     def stop_notice():
         if label is not None:
             if phase == 'filet':
-                print(f"{label} : sessions révoquées, mais vérification des sessions restantes interrompue ; relancer `authentik-ctl revoke-user {shlex.quote(label)} -y` pour la terminer", file=sys.stderr)
+                nfail = (failed - failed0) + sweep_state.get('failed', 0)
+                if sweep_state.get('inflight'):   # DELETE du filet en vol : état incertain
+                    print(f"{label} : état incertain pour la session {sweep_state['inflight']} (la suppression a pu être appliquée)", file=sys.stderr)
+                done_txt = "sessions révoquées" if not nfail else f"{nfail} échec(s)"
+                print(f"{label} : {done_txt}, mais vérification des sessions restantes interrompue ; relancer `{rerun_command(cfg, 'revoke-user', [label])}` pour la terminer", file=sys.stderr)
             elif phase == 'envoi':
                 nxt = k
                 if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
@@ -578,11 +725,13 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
         if rest:
             print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
     try:
+        warn_not_superuser(cfg)
         sessions = fetch_sessions(cfg)
         done_pks = set()
         for idx, label in enumerate(labels):
             phase = 'avant'
             mine, k, inflight = [], 0, None
+            failed0, sweep_state = failed, {}
             target = label
             user, err = find_user(cfg, target, unreadable_ok=True)
             if user is None:
@@ -599,6 +748,9 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
             done_pks.add(str(pk))
             if isinstance(pk, int) and user.get('username') is not None:
                 cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
+            if asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
+                sessions = fetch_sessions(cfg)
+                asked = False
             mine = [x for x in sessions if str(x.get('user')) == str(pk)]
             if not mine:
                 print(f"{target} : aucune session")
@@ -608,13 +760,16 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 print(session_line(sess, username, ip))
                 if full:
                     print(json.dumps(sess, indent=2))
+            asked = asked or not yes
             if not confirm(f"Révoquer ces {len(mine)} session(s) de {target} ? [o/N] ", yes):
                 print(f"{target} : {len(mine)} session(s) non révoquée(s)")
                 failed += len(mine)
                 continue
             phase = 'envoi'
+            refused = set()   # uuid refusés ici : le filet ne les retente pas (ni ne les recompte)
             while k < len(mine):
                 sid = mine[k].get('uuid')
+                refused.add(str(sid))
                 try:
                     sid = str(uuid.UUID(str(sid)))
                 except ValueError:
@@ -628,8 +783,10 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 k += 1
                 if done is not None and not done:
                     failed += 1
+                else:
+                    refused.discard(str(mine[k - 1].get('uuid')))
             phase = 'filet'
-            if not sweep_sessions(cfg, target, pk):
+            if not sweep_sessions(cfg, target, pk, skip=refused, state=sweep_state):
                 failed += 1
             phase, mine, k = 'avant', [], 0
     except KeyboardInterrupt:
@@ -638,6 +795,8 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
         sys.exit(1)
     except SystemExit as e:
         if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
+            stop_notice()
+        elif e.code == 1 and phase == 'avant':   # Ctrl-C pendant la confirmation (confirm)
             stop_notice()
         raise
     return failed
@@ -663,7 +822,7 @@ def _users_query(cfg, params):
     page = 1
     sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
     while page:
-        r = api_request(cfg, 'GET', cfg.query_users, params={**params, **sparams, 'page': page})
+        r = api_request(cfg, 'GET', cfg.query_users, params={**params, **sparams, 'page': page}, step="recherche d'utilisateur")
         data = None
         if r.status_code == 200:
             try:
@@ -689,7 +848,7 @@ def find_user(cfg, target, unreadable_ok=False):
         pk = target[1:]
         if not re.fullmatch(r'[0-9]+', pk):
             return None, "utilisateur introuvable"
-        r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/")
+        r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/", step="lecture de l'utilisateur")
         if r.status_code == 404:
             return None, "utilisateur introuvable"
         try:
@@ -716,24 +875,52 @@ def find_user(cfg, target, unreadable_ok=False):
             return None, f"plusieurs utilisateurs correspondent : {names} ; préciser par #pk"
     return None, "utilisateur introuvable"
 
-def current_user_pk(cfg):
-    """pk du compte du jeton (users/me/, lu une seule fois). Réponse `{"user": {...}}` (source
-    d'Authentik, main et 2024.2) ; un objet utilisateur direct est accepté aussi.
-    Illisible : avertissement unique, None (l'appelant refuse alors toute désactivation)."""
-    if not cfg.me_read:
-        cfg.me_read = True
-        r = api_request(cfg, 'GET', f"{cfg.query_users}me/")
-        data = None
-        if r.status_code == 200:
-            try:
-                data = r.json()
-            except ValueError:
-                pass
-        me = data.get('user') if isinstance(data, dict) and isinstance(data.get('user'), dict) else data
-        if isinstance(me, dict) and me.get('pk') is not None:
+def _read_me(cfg, soft=False):
+    """Lit users/me/ une seule fois (cfg.me_*). Réponse `{"user": {...}}` (source d'Authentik, main
+    et 2024.2) ; un objet utilisateur direct est accepté aussi. soft : une erreur réseau n'arrête
+    pas (rien n'est mémorisé, la requête suivante la rapportera) ; sinon code 3."""
+    if cfg.me_read:
+        return
+    if soft:
+        r, _ = api_try(cfg, 'GET', f"{cfg.query_users}me/")
+        if r is None:
+            return
+    else:
+        r = api_request(cfg, 'GET', f"{cfg.query_users}me/", step="lecture du compte du jeton")
+    cfg.me_read = True
+    cfg.me_status = r.status_code
+    data = None
+    if r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            pass
+    me = data.get('user') if isinstance(data, dict) and isinstance(data.get('user'), dict) else data
+    if isinstance(me, dict):
+        if me.get('pk') is not None:
             cfg.me_pk = me['pk']
-        else:
-            print(f"Avertissement : compte du jeton illisible via {cfg.query_users}me/ (HTTP {r.status_code}) : impossible d'exclure l'auto-désactivation, désactivations refusées", file=sys.stderr)
+        cfg.me_name = as_text(me.get('username')) or None
+        if isinstance(me.get('is_superuser'), bool):
+            cfg.me_superuser = me['is_superuser']
+
+def warn_not_superuser(cfg, soft=True):
+    """Avertissement unique si le compte du jeton n'est pas superutilisateur (champ lu et faux) :
+    Authentik ne renvoie alors que ses propres sessions. Champ absent ou illisible : rien."""
+    _read_me(cfg, soft)
+    if cfg.me_superuser is False and not cfg.su_warned:
+        cfg.su_warned = True
+        who = cfg.me_name or (f'#{cfg.me_pk}' if cfg.me_pk is not None else 'ce compte')
+        print(f"Avertissement : jeton de {who} non superutilisateur : Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète", file=sys.stderr)
+
+def current_user_pk(cfg):
+    """pk du compte du jeton (users/me/, lu une seule fois ; voir _read_me), pour disable-user, qui
+    avertit aussi si le jeton n'est pas superutilisateur.
+    Illisible : avertissement unique, None (l'appelant refuse alors toute désactivation)."""
+    _read_me(cfg)
+    warn_not_superuser(cfg, soft=False)
+    if cfg.me_pk is None and not cfg.me_warned:
+        cfg.me_warned = True
+        print(f"Avertissement : compte du jeton illisible via {cfg.query_users}me/ (HTTP {cfg.me_status}) : impossible d'exclure l'auto-désactivation, désactivations refusées", file=sys.stderr)
     return cfg.me_pk
 
 def account_line(user, sessions=None):
@@ -748,10 +935,14 @@ def account_line(user, sessions=None):
     parts.append(f"({user.get('pk')})")
     return '  '.join(parts)
 
-def sweep_sessions(cfg, label, pk):
+def sweep_sessions(cfg, label, pk, skip=(), state=None):
     """Filet après désactivation : relit les sessions et révoque (DELETE) celles qui restent
     pour ce pk (le serveur doit les avoir supprimées ; vérifié, pas supposé). Vrai si tout va bien
-    (sessions illisibles = faux : l'absence de session n'est pas prouvée)."""
+    (sessions illisibles = faux : l'absence de session n'est pas prouvée).
+    skip : uuid déjà refusés par l'appelant (ni retentés ni recomptés). state (dict, facultatif) :
+    `inflight` = uuid dont le DELETE est en vol, `failed` = échecs du filet, pour la notice d'arrêt."""
+    if state is None:
+        state = {}
     sessions = fetch_sessions(cfg, soft=True)
     if sessions is None:
         print(f"{label} : sessions illisibles, impossible de vérifier qu'il n'en reste pas", file=sys.stderr)
@@ -760,17 +951,23 @@ def sweep_sessions(cfg, label, pk):
     revoked = 0
     for sess in active_sessions(sessions, pk):
         sid = sess.get('uuid')
+        if str(sid) in skip:
+            continue
         try:
             sid = str(uuid.UUID(str(sid)))
         except ValueError:
             print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
             ok = False
+            state['failed'] = state.get('failed', 0) + 1
             continue
+        state['inflight'] = sid
         done = delete_session(cfg, sid, gone_ok=True)   # None : déjà partie, succès non compté
+        state['inflight'] = None
         if done:
             revoked += 1
         elif done is not None:
             ok = False
+            state['failed'] = state.get('failed', 0) + 1
     if revoked:
         print(f"{label} : {revoked} session(s) restante(s) révoquée(s)")
     return ok
@@ -808,7 +1005,7 @@ def set_users_active(cfg, users, active, full=False, yes=False):
     phase, label, idx = None, None, 0   # phase : 'avant' (rien envoyé), 'envoi' (PATCH en vol), 'filet' (état appliqué)
     def stop_notice():
         """Ce qui est sûr de l'arrêt en cours, pour le compte en cours et ceux non traités."""
-        rerun = f"relancer `authentik-ctl {cmd} {shlex.quote(label)} -y`"
+        rerun = f"relancer `{rerun_command(cfg, cmd, [label])}`"
         if phase == 'envoi':
             print(f"{label} : état incertain (la modification a pu être appliquée) ; {rerun} pour vérifier", file=sys.stderr)
         elif phase == 'filet':
@@ -864,10 +1061,10 @@ def set_users_active(cfg, users, active, full=False, yes=False):
                 phase = 'envoi'
                 r, neterr = api_try(cfg, 'PATCH', f"{cfg.query_users}{pk}/", json={'is_active': active})
                 if r is None:
-                    print(f"{label} : erreur réseau pendant l'envoi ({neterr}) : relecture du compte", file=sys.stderr)
+                    print(f"{label} : erreur réseau pendant l'envoi ({describe_network_error(neterr, cfg, '')}) : relecture du compte", file=sys.stderr)
                     state = _user_state(cfg, pk)
                     if state is None:
-                        _network_error(cfg, neterr)   # code 3 ; stop_notice dit l'état incertain
+                        _network_error(cfg, neterr, "modification du compte")   # code 3 ; stop_notice dit l'état incertain
                     if state is not active:
                         print(f"{label} : {declined} (modification non appliquée)", file=sys.stderr)
                         failed += 1
@@ -1017,7 +1214,7 @@ def event_hidden(cfg, username, brand):
 
 def fetch_event_page(cfg, params, page):
     """(événements, page suivante ou 0) d'une page d'événements ; forme inattendue : code 5."""
-    data = api_get(cfg, cfg.query_event, params={**params, 'page': page})
+    data = api_get(cfg, cfg.query_event, params={**params, 'page': page}, step="lecture des événements")
     lp = list_page(data)
     if lp is None:
         print(f"Réponse inattendue (événements, page {page}) : {str(data)[:300]}", file=sys.stderr)
