@@ -1,12 +1,16 @@
 # Configuration de cronMutt : copier dans ~/.cronMuttrc (chmod 600 : nextcloud_auth contient un mot de passe)
-# puis lancer :  cronMutt -C ~/.cronMuttrc:modeleA -e "commande"
-#                cronMutt -C ~/.cronMuttrc -e "commande"          (seule [default] s'applique)
+# ~/.cronMuttrc est lu SANS -C quand il existe :
+#                cronMutt -e "commande"                           (sans section : [default], sinon la 1re section)
+#                cronMutt -C ~/.cronMuttrc:modeleA -e "commande"  ([default] puis [modeleA])
+#                cronMutt -C ~/.cronMuttrc -e "commande"          (comme sans section ; avec -C, le fichier implicite n'est pas lu)
+# Fichier implicite invalide (clef inconnue, syntaxe...) : avertissement sur stderr, fichier ignoré en entier, la commande est lancée.
+# Avec -C, la même erreur est fatale (code 123, rien n'est lancé).
 #
 # Priorité, de la plus faible à la plus forte :
 #   valeurs par défaut < [default] < [section demandée] < ligne de commande
 # [default] est héritée par toutes les sections.
 #
-# Clefs reconnues (une autre clef, dans [default] ou dans la section demandée, est une erreur) :
+# Clefs reconnues (une autre clef, dans [default] ou dans la section appliquée, est une erreur) :
 #   subject        (-s)  sujet du mail
 #   to             (-d)  destinataire(s), séparés par des virgules
 #   ok_to          (-o)  destinataire quand tout va bien ; "no" = aucun mail quand tout va bien

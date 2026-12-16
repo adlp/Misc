@@ -5,7 +5,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | Outil | Langage | Version | Description |
 |---|---|---|---|
 | `checkssl` | bash | 1.5 | État d'un certificat TLS (serveur ou fichier) et jours restants avant expiration |
-| `cronMutt` | Python 3 | 0.25.2 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
+| `cronMutt` | Python 3 | 0.26 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
@@ -71,20 +71,27 @@ fil. cronMutt rend le code retour de la commande (128+signal si elle est tuée p
 | `-n url` | URL WebDAV Nextcloud, nom de fichier compris, où déposer la sortie | — |
 | `-N login:motdepasse` | Identifiants Nextcloud (le mot de passe peut contenir `:`) | — |
 | `-D` | Debug | — |
-| `-C fichier[:section]` | Lit les options dans un fichier INI, voir « Fichier de configuration » | — |
+| `-C fichier[:section]` | Lit les options dans un fichier INI, voir « Fichier de configuration » | `~/.cronMuttrc` s'il existe |
 | `-V` / `-h`, `--help` | Version / aide | — |
 
 `-n` et `-N` vont ensemble : un seul des deux ⇒ avertissement sur stderr, traité comme un dépôt en échec.
 
-### Fichier de configuration (`-C fichier[:section]`)
+### Fichier de configuration (`-C fichier[:section]`, ou `~/.cronMuttrc`)
 
 ```bash
+cronMutt -e "backup.sh"                              # ~/.cronMuttrc s'il existe (règle « sans section »)
 cronMutt -C ~/.cronMuttrc:modeleA -e "backup.sh"     # [default] puis [modeleA]
-cronMutt -C ~/.cronMuttrc -e "backup.sh"             # [default] seule
+cronMutt -C /etc/cronMutt.ini -e "backup.sh"         # sans section : [default], sinon la 1re section
 ```
 
-Le découpage se fait sur le **dernier** `:` ; `~` est développé. Sans `:section` (ou avec `:default`), seule `[default]`
-s'applique. Format INI (`configparser`, sans interpolation : `%` est un caractère comme un autre dans un mot de passe) ;
+**Fichier implicite** : sans `-C`, cronMutt lit `~/.cronMuttrc` (`~` = `$HOME`) quand il existe ; absent, rien ne
+change et rien n'est affiché. Avec `-C`, ce fichier n'est **pas lu du tout**.
+
+**Section** : le découpage de `-C` se fait sur le **dernier** `:` ; `~` est développé. Avec `:section`, `[default]` puis
+la section s'appliquent. **Sans section** (fichier implicite, `-C fichier` ou `-C fichier:`) : si le fichier a une
+section `[default]` (même vide), seule `[default]` s'applique ; sinon c'est la **première section du fichier** (dans
+l'ordre du fichier) ; un fichier sans aucune section n'apporte rien. `:default` demande explicitement `[default]`
+seule. Format INI (`configparser`, sans interpolation : `%` est un caractère comme un autre dans un mot de passe) ;
 la section `[default]` est héritée par toutes les autres. Un modèle commenté est fourni : `cronMuttrc.example`.
 
 **Priorité**, de la plus faible à la plus forte : valeurs par défaut < `[default]` < `[section]` < ligne de commande.
@@ -115,13 +122,21 @@ Un drapeau de la ligne de commande (`-E`, `-c`, `-X`, `-T`, `-D`) force `true` ;
 
 Booléens : `true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`. `-h`, `-V` et `-C` n'ont pas de clef.
 
-**Erreurs** : fichier absent ou illisible, erreur de syntaxe INI, section demandée absente (sauf `default`), clef
-inconnue dans `[default]` ou dans la section demandée (le message donne la clef et la section ; cela attrape les fautes
-de frappe), booléen invalide. cronMutt écrit `cronMutt: …` sur stderr et sort avec le code 123 (comme l'aide) :
+**Erreurs avec `-C`** : fichier absent ou illisible, erreur de syntaxe INI, section demandée absente (sauf `default`),
+clef inconnue dans `[default]` ou dans la section appliquée (le message donne la clef et la section ; cela attrape les
+fautes de frappe), booléen invalide. cronMutt écrit `cronMutt: …` sur stderr et sort avec le code 123 (comme l'aide) :
 **la commande n'est pas lancée et aucun mail ne part**. Les messages ne recopient jamais une ligne du fichier. Les
-sections non demandées ne sont pas vérifiées.
+sections non appliquées ne sont pas vérifiées.
 
-**Droits** : si le fichier est lisible par le groupe ou les autres et contient `nextcloud_auth` (dans n'importe quelle
+**Erreurs avec le fichier implicite** : un `~/.cronMuttrc` présent mais invalide (illisible, répertoire, syntaxe, clef
+inconnue, booléen invalide, texte hors section…) ne bloque rien : cronMutt écrit
+`cronMutt: attention, <chemin> ignoré : <raison>` (même raison que pour `-C`) sur stderr, **ignore le fichier en
+entier** (aucune valeur appliquée à moitié) et continue avec les valeurs internes et les arguments ; la commande est
+lancée et le code retour reste le sien. Un fichier absent ne produit aucun message. À la différence de `-C`, une
+tâche cron ne s'arrête donc pas pour une faute dans le fichier de l'utilisateur, mais l'avertissement arrive dans le
+mail de cron : à surveiller.
+
+**Droits** (aussi pour `~/.cronMuttrc`) : si le fichier est lisible par le groupe ou les autres et contient `nextcloud_auth` (dans n'importe quelle
 section), cronMutt avertit sur stderr (`cronMutt: attention, <fichier> contient nextcloud_auth et est lisible par
 d'autres (chmod 600 conseillé)`) et continue. La valeur du secret n'est jamais affichée, debug compris.
 

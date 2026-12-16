@@ -45,8 +45,13 @@ Pensé pour cron : au lieu du mail systématique de cron, cronMutt
     défauts internes < [default] < [section] < ligne de commande. Les clés sont
     les noms longs des options (subject, to, ok_to, reply_to, from, message_id,
     in_reply_to, command, content_type, encoding, nextcloud_url, nextcloud_auth,
-    even_empty, hide_command, keep_subject, tee, debug). Fichier ou clé en
-    erreur : code 123, rien n'est lancé ni envoyé.
+    even_empty, hide_command, keep_subject, tee, debug). Sans section demandée :
+    [default] si le fichier en a une, sinon sa première section. Avec -C, fichier
+    ou clé en erreur : code 123, rien n'est lancé ni envoyé.
+  * sans -C, lit ~/.cronMuttrc s'il existe (même format, même règle de section) ;
+    absent : rien ; invalide : avertissement sur stderr, le fichier est ignoré en
+    entier et cronMutt continue (valeurs internes + arguments). Avec -C, ce fichier
+    n'est pas lu.
 
 Les options et les règles d'envoi sont détaillées dans le README.md de Tools.
 """
@@ -65,8 +70,10 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.25.2"
+Version="0.26"
 ### Todo intercepter le keyboard interrupt
+# 0.26 ~/.cronMuttrc lu sans -C s'il existe (absent : rien ; invalide : avertissement puis on continue, rien d'applique) ;
+#      sans section demandee : [default] si le fichier en a une, sinon la 1re section
 # 0.25.2 aide : -o no documenté
 # 0.25.1 aide : nom des clés du fichier de configuration
 # 0.25 -C fichier[:section] : options lues dans un fichier INI ([default] puis section, la ligne de commande l'emporte) ;
@@ -219,6 +226,20 @@ CONFIG_FLAG_OPTIONS={'-E':'even_empty','-c':'hide_command','-X':'keep_subject','
 CONFIG_STRING_KEYS=set(CONFIG_STRING_OPTIONS.values())
 CONFIG_BOOLEAN_KEYS=set(CONFIG_FLAG_OPTIONS.values())
 CONFIG_SECRET_KEY='nextcloud_auth'
+DEFAULT_CONFIG_FILE='~/.cronMuttrc'      # lu sans -C, s'il existe
+
+class ConfigFileError(Exception):
+    """Erreur de lecture ou de contenu du fichier de configuration.
+
+    Levée par loadConfigFile ; l'appelant décide : fatale pour -C (configError),
+    simple avertissement pour le fichier implicite. missing vaut True quand le
+    fichier n'existe pas (le fichier implicite absent n'est pas une erreur).
+    Le message ne contient jamais le texte d'une ligne du fichier.
+    """
+    def __init__(self,message,missing=False):
+        super().__init__(message)
+        self.message=message
+        self.missing=missing
 
 def configError(message):
     """Signale une erreur de configuration sur stderr et quitte (code 123, comme l'usage).
@@ -230,46 +251,74 @@ def configError(message):
     print(f"cronMutt: {message}",file=sys.stderr)
     sys.exit(123)
 
-def loadConfigFile(spec):
-    """Lit l'option -C "fichier[:section]" et renvoie les réglages du fichier.
+def configHasDefaultSection(configText):
+    """Dit si le texte INI contient réellement un en-tête [default].
 
-    spec : chemin du fichier, éventuellement suivi de ":section" (découpage sur
-           le DERNIER ':' ; "~" développé). Sans section (ou section "default"),
-           seule la section [default] s'applique.
+    Avec default_section='default', configparser range [default] à part : elle
+    n'apparaît pas dans sections(), et defaults() vide ne distingue pas une
+    [default] vide d'une [default] absente. On relit donc le texte avec une
+    section par défaut factice : [default] y devient une section ordinaire,
+    qui figure dans sections() si et seulement si son en-tête est dans le
+    fichier (continuations, commentaires et casse traités par configparser
+    lui-même). strict=False : une [default] en double n'y est pas une erreur.
+    """
+    probe=configparser.ConfigParser(interpolation=None,strict=False,default_section='\x00cronMutt-sans-default')
+    probe.read_string(configText)
+    return(probe.has_section('default'))
+
+def loadConfigFile(spec=None):
+    """Lit le fichier de configuration et renvoie les réglages à appliquer.
+
+    spec : option -C "fichier[:section]" (découpage sur le DERNIER ':' ; "~"
+           développé), ou None pour le fichier implicite DEFAULT_CONFIG_FILE.
+           Section demandée (non vide, y compris "default") : [default] puis la
+           section. Aucune section demandée (sans -C, "fichier" ou "fichier:") :
+           [default] seule si le fichier a un en-tête [default] (même vide),
+           sinon la première section du fichier, sinon rien. ":default" demande
+           explicitement [default] seule.
 
     Format INI (configparser, sans interpolation : un mot de passe peut contenir
     '%'). La section [default] est héritée par toutes les autres. Renvoie un
     dict {clef: valeur} (chaînes, ou booléens pour even_empty, hide_command,
-    keep_subject, tee, debug) : [default] puis la section demandée par-dessus.
+    keep_subject, tee, debug), construit en entier : en cas d'erreur rien n'est
+    renvoyé, donc rien n'est appliqué à moitié.
     Fichier illisible, erreur de syntaxe, section absente, clef inconnue ou
-    booléen invalide : configError (code 123).
+    booléen invalide : ConfigFileError (missing=True si le fichier n'existe pas).
     Si le fichier est lisible par le groupe ou les autres et contient
     nextcloud_auth, un avertissement est affiché (sans la valeur) et on continue.
     """
-    path,separator,section=spec.rpartition(':')
-    if not separator:
-        path,section=spec,None
-    path=os.path.expanduser(path)
-    if section in ('','default'):
-        section=None
+    if spec is None:
+        path,section=os.path.expanduser(DEFAULT_CONFIG_FILE),None
+        noSectionAsked=True
+    else:
+        path,separator,section=spec.rpartition(':')
+        if not separator:
+            path,section=spec,None
+        path=os.path.expanduser(path)
+        noSectionAsked=section in (None,'')
+        if section in ('','default'):
+            section=None
     config=configparser.ConfigParser(interpolation=None,default_section='default')
     try:
         with open(path,encoding='utf-8') as configFile:
-            config.read_file(configFile,source=path)
+            configText=configFile.read()
+        config.read_string(configText,source=path)
+    except FileNotFoundError as err:
+        raise ConfigFileError(f"fichier de configuration {path} illisible : {getattr(err,'strerror',None) or err}",missing=True) from None
     except (OSError,UnicodeDecodeError) as err:
-        configError(f"fichier de configuration {path} illisible : {getattr(err,'strerror',None) or err}")
+        raise ConfigFileError(f"fichier de configuration {path} illisible : {getattr(err,'strerror',None) or err}") from None
     except configparser.MissingSectionHeaderError as err:
-        configError(f"{path} ligne {err.lineno} : valeur hors de toute section [...]")
+        raise ConfigFileError(f"{path} ligne {err.lineno} : valeur hors de toute section [...]") from None
     except configparser.ParsingError as err:
         # Pas str(err) : il recopie les lignes fautives, donc peut-etre un mot de passe
         linenos=", ".join(str(error[0]) for error in getattr(err,'errors',[]))
-        configError(f"erreur de syntaxe dans {path}" + (f" (ligne {linenos})" if linenos else ""))
+        raise ConfigFileError(f"erreur de syntaxe dans {path}" + (f" (ligne {linenos})" if linenos else "")) from None
     except configparser.DuplicateSectionError as err:
-        configError(f"{path} ligne {err.lineno} : section [{err.section}] en double")
+        raise ConfigFileError(f"{path} ligne {err.lineno} : section [{err.section}] en double") from None
     except configparser.DuplicateOptionError as err:
-        configError(f"{path} ligne {err.lineno} : clef {err.option} en double dans [{err.section}]")
+        raise ConfigFileError(f"{path} ligne {err.lineno} : clef {err.option} en double dans [{err.section}]") from None
     except configparser.Error as err:
-        configError(f"erreur de syntaxe dans {path} ({type(err).__name__})")
+        raise ConfigFileError(f"erreur de syntaxe dans {path} ({type(err).__name__})") from None
 
     # Avertissement : mot de passe Nextcloud lisible par d'autres
     try:
@@ -283,16 +332,20 @@ def loadConfigFile(spec):
     layers=[('default',config.defaults())]
     if section is not None:
         if not config.has_section(section):
-            configError(f"section [{section}] absente de {path}")
+            raise ConfigFileError(f"section [{section}] absente de {path}")
         layers.append((section,dict(config.items(section,raw=True))))
+    elif noSectionAsked and config.sections() and not configHasDefaultSection(configText):
+        # Pas de section demandée et pas de [default] : la première section du fichier
+        firstSection=config.sections()[0]
+        layers=[(firstSection,dict(config.items(firstSection,raw=True)))]
     settings={}
     for layerName,layerValues in layers:
         for key,value in layerValues.items():
             if key not in CONFIG_STRING_KEYS and key not in CONFIG_BOOLEAN_KEYS:
-                configError(f"clef inconnue \"{key}\" dans [{layerName}] de {path}")
+                raise ConfigFileError(f"clef inconnue \"{key}\" dans [{layerName}] de {path}")
             if key in CONFIG_BOOLEAN_KEYS:
                 if value.lower() not in config.BOOLEAN_STATES:
-                    configError(f"valeur booléenne invalide \"{value}\" pour {key} dans [{layerName}] de {path} (true/false, yes/no, 1/0, on/off)")
+                    raise ConfigFileError(f"valeur booléenne invalide \"{value}\" pour {key} dans [{layerName}] de {path} (true/false, yes/no, 1/0, on/off)")
                 settings[key]=config.BOOLEAN_STATES[value.lower()]
             else:
                 settings[key]=value
@@ -326,6 +379,7 @@ def printUsage():
     print("     D       debug [debug]")
     print("     C:      fichier[:section] de configuration INI (cles = noms longs des options)")
     print("             fichier INI : [default] puis [section], les arguments l'emportent")
+    print("             defaut ~/.cronMuttrc s'il existe ; sans section : [default], sinon la 1re section")
     print("     h       Helpeur")
     print("     V       Version")
     sys.exit(123)
@@ -401,16 +455,31 @@ for option,value in options:
     elif option in CONFIG_STRING_OPTIONS:
         commandLineSettings[CONFIG_STRING_OPTIONS[option]]=value
 
-# 2/3 Le fichier de configuration (erreur : code 123 ici, avant de lancer quoi que ce soit)
+# 2/3 Le fichier de configuration
+#   -C : fichier en erreur = code 123 ici, avant de lancer quoi que ce soit
+#   sans -C : ~/.cronMuttrc s'il existe ; absent = silence, invalide = avertissement
+#   et on continue sans rien en appliquer (loadConfigFile ne renvoie rien en cas d'erreur)
 settings={}
+configLoaded=None                               # ce qui a ete lu, pour le debug
 if configSpec is not None:
-    settings.update(loadConfigFile(configSpec))
+    try:
+        settings.update(loadConfigFile(configSpec))
+    except ConfigFileError as err:
+        configError(err.message)
+    configLoaded=configSpec
+else:
+    try:
+        settings.update(loadConfigFile())
+        configLoaded=DEFAULT_CONFIG_FILE
+    except ConfigFileError as err:
+        if not err.missing:
+            print(f"cronMutt: attention, {os.path.expanduser(DEFAULT_CONFIG_FILE)} ignoré : {err.message}",file=sys.stderr)
 settings.update(commandLineSettings)
 
 # 3/3 Valeurs par defaut pour ce qui n'est donne ni par le fichier ni par la ligne de commande
 debug=settings.get('debug',False)               # -D
-if debug and configSpec is not None:
-    print(f"config: {configSpec}")
+if debug and configLoaded is not None:
+    print(f"config: {configLoaded}")
 sendEvenIfEmpty=settings.get('even_empty',False)                           # -E
 mailSubject=settings.get('subject',f"//cron//{os.path.basename(__file__)}")   # -s
 inReplyTo=settings.get('in_reply_to')           # -i, defaut : md5 du sujet

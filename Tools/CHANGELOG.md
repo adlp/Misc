@@ -1,5 +1,24 @@
 # Changelog — Tools
 
+## cronMutt 0.26 — ~/.cronMuttrc implicite, règle de section sans section demandée — 2026-12-16
+
+- **Fichier implicite** : sans `-C`, cronMutt lit `~/.cronMuttrc` (`$HOME`) s'il existe. Absent : silence, comportement
+  de la 0.25.2. Invalide (illisible, répertoire, erreur de syntaxe INI, clef inconnue, booléen invalide, texte hors
+  section…) : avertissement `cronMutt: attention, <chemin> ignoré : <raison>` sur stderr, fichier ignoré en entier, et
+  cronMutt continue avec les valeurs internes et les arguments (la commande est lancée, code retour inchangé). Aucune
+  valeur d'un fichier invalide n'est appliquée, et aucun secret n'est affiché. L'avertissement de droits
+  (`nextcloud_auth` lisible par d'autres) vaut aussi pour ce fichier. Avec `-C`, le fichier implicite n'est pas lu ;
+  les erreurs de `-C` restent fatales (code 123, rien n'est lancé), messages inchangés.
+- **Sans section demandée** (fichier implicite, `-C fichier`, `-C fichier:`) : `[default]` seule si le fichier a un
+  en-tête `[default]` (même vide), sinon la première section du fichier, sinon rien. `-C fichier:default` reste
+  `[default]` seule ; `-C fichier:section` est inchangé (`[default]` puis la section). Présence de `[default]` détectée
+  en relisant le texte avec une section par défaut factice (`[default]` devient une section ordinaire de `sections()`),
+  sans regex maison : commentaires et lignes de continuation sont traités par `configparser`.
+- Interne : `loadConfigFile` lève `ConfigFileError` au lieu de quitter ; l'appelant décide (fatal pour `-C`,
+  avertissement pour le fichier implicite).
+- `-h` : ligne `-C` complétée (défaut `~/.cronMuttrc`, règle sans section). `cronMuttrc.example` : nom conseillé
+  `~/.cronMuttrc`, chargé sans `-C`.
+
 ## cronMutt 0.25.2 — aide : -o no documenté — 2026-12-08
 
 - **`-h`** : ligne sous `-o` pour la valeur `no` (aucun mail quand tout va bien ; échec ou Nextcloud en échec : mail aux `-d`). Aucun changement de logique.
