@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## authentik-ctl 1.5.1 — sync-source sans confirmation — 2026-12-16
+
+- `sync-source` ne demande plus de confirmation (une synchro est sans danger) : le plan (sources, planifications, mention « en pause ») est affiché puis envoyé, au terminal comme hors terminal ; fin du refus code 2 « hors terminal : confirmer par -y/--yes » pour cette commande seule. `-y/--yes` est accepté, sans effet (compatibilité). Pour voir avant d'envoyer : `authentik-ctl sources`.
+- La commande à relancer après un état incertain devient `authentik-ctl sync-source -- <slug>` (sans `-y`).
+- Inchangés : `revoke`, `revoke-user`, `disable-user`, `enable-user` (confirmation, `-y` obligatoire hors terminal) ; Ctrl-C code 1, POST jamais rejoué, statut relu avant l'envoi, `--wait`. last-authentik inchangé.
+
 ## authentik-ctl 1.5.0 — session, sources, sync-source — 2026-12-16
 
 - Nouveau `session UUID…` (alias `show`) : toutes les informations d'une session (utilisateur, IP, ASN, localisation, navigateur, système, appareil, dernière utilisation, expiration, état) ; `-f` ajoute le JSON.

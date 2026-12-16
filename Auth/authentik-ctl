@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -58,12 +58,12 @@ p_src = sub.add_parser('sources', parents=[common], help='Lister les sources (f�
 p_src.add_argument('-f','--full', help='Ajoute le JSON des sources (avec leur statut de synchro) après le tableau',action='store_true')
 
 p_sync = sub.add_parser('sync-source', parents=[common], help='Forcer la synchronisation de sources LDAP / Kerberos',
-                        description="Déclenche la synchro des sources (slug) données, ou de toutes les sources synchronisables activées (--all) : envoie la ou les planifications de la source (Authentik ≥ 2025.8), après affichage du plan et une confirmation [o/N] pour l'ensemble. Une source d'un autre type (OAuth, SAML…) n'a pas de synchro : échec, code 1. Sans --wait : « synchro demandée » et le statut courant ; avec --wait : attend la fin (code 1 si la synchro finit en erreur). Jeton non superutilisateur : avertissement. hideuser non appliqué.")
+                        description="Déclenche la synchro des sources (slug) données, ou de toutes les sources synchronisables activées (--all) : envoie la ou les planifications de la source (Authentik ≥ 2025.8), après affichage du plan (sans confirmation : une synchro est sans danger ; `sources` permet de voir avant). Une source d'un autre type (OAuth, SAML…) n'a pas de synchro : échec, code 1. Sans --wait : « synchro demandée » et le statut courant ; avec --wait : attend la fin (code 1 si la synchro finit en erreur). Jeton non superutilisateur : avertissement. hideuser non appliqué.")
 p_sync.add_argument('slug', nargs='*', metavar='SLUG', help="slug de la source (tel qu'affiché par sources)")
 p_sync.add_argument('--all', dest='all_sources', help='Toutes les sources synchronisables ET activées (une désactivée est ignorée, avec mention)', action='store_true')
 p_sync.add_argument('--wait', help="Attendre la fin de la synchro (statut relu toutes les 2 s) et afficher son résultat ; erreur : code 1", action='store_true')
 p_sync.add_argument('--timeout', type=ak.parse_timeout, default=None, metavar='SECONDES', help="Avec --wait (obligatoire) : délai maximum d'attente (défaut 600 ; dépassé : échec, code 1)")
-p_sync.add_argument('-y','--yes', help='Déclencher sans confirmation (obligatoire hors terminal)',action='store_true')
+p_sync.add_argument('-y','--yes', help='Sans effet, conservé pour compatibilité (sync-source ne demande plus de confirmation)',action='store_true')
 
 # revoke : l'ancien -R
 p_rev = sub.add_parser('revoke', parents=[common], help='Révoquer des sessions par uuid',
@@ -119,7 +119,7 @@ if args.cmd == 'sync-source' and not args.slug and not args.all_sources:
 if args.cmd == 'sync-source' and args.timeout is not None and not args.wait:
     p_sync.error("--timeout sans objet sans --wait")
 args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user', 'show': 'session'}.get(args.cmd, args.cmd)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user', 'sync-source') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
+if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
 # commandes de modification : sortie coupée = sortie muette, le travail continue (code = celui du travail)
@@ -146,7 +146,7 @@ if args.cmd == 'enable-user':
     sys.exit(1 if failed else 0)
 
 if args.cmd == 'sync-source':
-    failed = ak.sync_sources(cfg, args.slug, args.all_sources, args.yes, args.wait, 600 if args.timeout is None else args.timeout)
+    failed = ak.sync_sources(cfg, args.slug, args.all_sources, args.wait, 600 if args.timeout is None else args.timeout)
     sys.exit(1 if failed else 0)
 
 ak.exit_on_interrupt()   # listes : Ctrl-C = « Interrompu. », code 130 (les révocations ont leur propre arrêt)

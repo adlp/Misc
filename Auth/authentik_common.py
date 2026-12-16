@@ -993,11 +993,12 @@ def show_sessions(cfg, sids, full=False):
 
 def rerun_command(cfg, cmd, args):
     """Commande à relancer, copiable telle quelle : section `-s` si ce n'est pas `authentik` (sinon elle
-    viserait une autre instance), `-y`, puis `--` et les arguments (un nom commençant par `-`
-    resterait pris pour une option), chacun protégé pour le shell."""
+    viserait une autre instance), `-y` (sauf sync-source, qui ne demande plus de confirmation), puis `--`
+    et les arguments (un nom commençant par `-` resterait pris pour une option), chacun protégé pour le shell."""
     section = cfg.section
     opt = '' if section == 'authentik' else (f" --section={shlex.quote(section)}" if section.startswith('-') else f" -s {shlex.quote(section)}")
-    return f"authentik-ctl{opt} {cmd} -y -- {' '.join(shlex.quote(a) for a in args)}"
+    yes = '' if cmd == 'sync-source' else ' -y'
+    return f"authentik-ctl{opt} {cmd}{yes} -- {' '.join(shlex.quote(a) for a in args)}"
 
 def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est révoqué."):
     """Vrai si yes ou réponse o/oui/y/yes ; Ctrl-C : message `interrupted`, arrêt, code 1."""
@@ -1733,7 +1734,7 @@ def _is_sync_schedule(sched):
     name = as_text(sched.get('actor_name'))
     return name is not None and name.endswith(SYNC_ACTOR_SUFFIX)
 
-def sync_sources(cfg, slugs, all_sources=False, yes=False, wait=False, timeout=600):
+def sync_sources(cfg, slugs, all_sources=False, wait=False, timeout=600):
     """Déclenche la synchro des sources LDAP / Kerberos données (slug) et, avec all_sources, de toutes
     celles qui sont activées. Il n'existe pas de point d'accès « sync » : une synchro est la planification
     de la source (`tasks/schedules/<id>/send/`, Authentik ≥ 2025.8), envoyée par POST. Déroulement :
@@ -1741,12 +1742,13 @@ def sync_sources(cfg, slugs, all_sources=False, yes=False, wait=False, timeout=6
        _schedule_matches ; seules celles dont l'actor_name se termine par `_sync` sont retenues, une
        planification en pause est retenue et signalée) ; le plan est affiché. Une source donnée par slug
        mais désactivée est refusée (rien envoyé), comme --all l'ignore ;
-    2. UNE confirmation [o/N] (yes : aucune) pour tout le plan ; sans confirmation aucun POST ;
+    2. aucune confirmation (une synchro est sans danger ; `sources` permet de voir avant) : le plan affiché
+       est envoyé tel quel ;
     3. pour chaque source : statut de référence relu juste avant le POST (voir _wait_sources), puis POST
        de chaque planification (jamais rejoué) ; sans wait : statut courant de chaque source ; avec
        wait : statut relu toutes les WAIT_INTERVAL s jusqu'à la fin de la synchro, `timeout` secondes au plus.
     Rend le nombre de sources en échec (inconnue, sans synchro, sans planification, envoi refusé, fin en
-    erreur, délai dépassé, non confirmée). Ctrl-C (code 1) et erreur réseau (code 3) : état de ce qui est
+    erreur, délai dépassé). Ctrl-C (code 1) et erreur réseau (code 3) : état de ce qui est
     parti et de ce qui ne l'est pas."""
     failed = 0
     phase = 'plan'        # 'plan' (rien envoyé), 'envoi' (POST en cours), 'attente' (envoyé, suivi en cours)
@@ -1853,13 +1855,6 @@ def sync_sources(cfg, slugs, all_sources=False, yes=False, wait=False, timeout=6
                 print("  synchro déjà en cours : la demande peut être ignorée par Authentik (une seule synchro à la fois)")
             for s in p['scheds']:
                 print(f"  planification {_schedule_label(s)}{PAUSED_NOTE if s.get('paused') is True else ''}")
-        nsched = sum(len(p['scheds']) for p in plan)
-        npaused = sum(1 for p in plan for s in p['scheds'] if s.get('paused') is True)
-        pausednote = f", dont {npaused} en pause : lancée(s) quand même, la pause n'est pas modifiée" if npaused else ''
-        if not confirm(f"Déclencher la synchro de {len(plan)} source(s) ({nsched} planification(s){pausednote}) ? [o/N] ", yes, "Interrompu : rien n'est envoyé."):
-            for p in plan:
-                print(f"{p['slug']} : synchro non demandée")
-            return failed + len(plan)
         phase = 'envoi'
         results = []   # sources dont l'envoi est complet
         for p in plan:
