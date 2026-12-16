@@ -1,5 +1,11 @@
 # Changelog — Auth
 
+## authentik-ctl 1.5.2 — revoke-user '#pk' d'un compte illisible par le jeton — 2026-12-16
+
+- `revoke-user '#pk'` : un HTTP 404 sur `users/<pk>/` ne conclut plus « introuvable » d'office (Authentik filtre les objets selon les droits : un jeton sans droit de lecture sur le compte peut recevoir un 404 et non un 403 ; déduit du code d'Authentik, non mesuré sur instance). Si des sessions ont ce pk, elles sont révoquées par pk (mention `#N : compte illisible par ce jeton (HTTP 404 : droits ou compte supprimé), sessions choisies par pk`, confirmation et filet inchangés) ; sinon `#N : utilisateur introuvable ou illisible par ce jeton, aucune session`, code 1 comme avant.
+- `disable-user` / `enable-user` `#pk` (alias `kick-ban` / `unban`) : message 404 `utilisateur introuvable (ou illisible par ce jeton)` ; le comportement ne change pas (un PATCH exige le compte).
+- 403 et autres statuts, noms : inchangés. last-authentik inchangé.
+
 ## last-authentik 3.12.0 — -e/-E sur les échecs de connexion — 2026-12-16
 
 - `-e`/`-E` s'appliquent aux échecs (`login_failed`) avec `--failed` (refusé jusqu'ici, code 2), `-W` et `-G` : le nom saisi est rattaché au compte Authentik (username exact, puis sans casse, puis email sans casse si le nom contient `@` ; plusieurs comptes = ambigu, aucun email ; nom inconnu = sans email, comme avant) et l'échec est filtré comme une connexion de ce compte. Avant, `-W -e X` masquait tous les échecs et `-W -E X` les gardait tous. `-G` : `ko` toujours comptés sous le nom saisi.

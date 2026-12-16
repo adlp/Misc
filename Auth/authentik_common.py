@@ -1123,6 +1123,10 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     sinon sans casse si unique), liste ses sessions (choisies par pk, jamais par nom) puis les
     révoque après une confirmation unique. Argument introuvable, ambigu ou recherche impossible :
     échec (1 par argument). Utilisateur résolu sans session : rien à faire, pas un échec.
+    `#pk` dont `users/<pk>/` répond 404 : Authentik filtre les objets selon les droits du jeton,
+    c'est donc peut-être un compte existant mais illisible. Si des sessions ont ce pk : elles sont
+    traitées comme celles d'un compte lisible (mention sur stderr) ; sinon échec (code 1) « introuvable
+    ou illisible par ce jeton, aucune session ». (403 et autres statuts : traité comme avant.)
     Un même compte (même pk) n'est traité qu'une fois. Rend le nombre d'échecs (sessions non
     révoquées comprises).
     Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de l'utilisateur en
@@ -1182,13 +1186,22 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 continue
             if str(pk) in done_pks:
                 continue
-            done_pks.add(str(pk))
-            if isinstance(pk, int) and user.get('username') is not None:
-                cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
             if asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
                 sessions = fetch_sessions(cfg)
                 asked = False
             mine = [x for x in sessions if str(x.get('user')) == str(pk)]
+            unread404 = user.get('_http') == 404   # `#pk` en 404 : introuvable, ou compte que le jeton ne peut pas lire
+            if unread404 and not mine:
+                # aucune session pour ce pk : rien ne prouve que le compte existe ; pas de pk retenu (un doublon se redit)
+                print(f"{target} : utilisateur introuvable ou illisible par ce jeton, aucune session", file=sys.stderr)
+                failed += 1
+                continue
+            done_pks.add(str(pk))
+            if isinstance(pk, int) and user.get('username') is not None:
+                cfg.users_cache.setdefault(pk, user)   # nom déjà lu : pas de nouvelle requête pour l'affichage
+            if unread404:
+                cfg.users_cache.setdefault(pk, {})   # déjà vu illisible : affiché #pk sans relire users/<pk>/
+                print(f"{target} : compte illisible par ce jeton (HTTP 404 : droits ou compte supprimé), sessions choisies par pk", file=sys.stderr)
             if not mine:
                 print(f"{target} : aucune session")
                 continue
@@ -1276,7 +1289,11 @@ def find_user(cfg, target, unreadable_ok=False):
     """Résout `#pk` ou un nom : (utilisateur dict, None) ou (None, message d'échec).
     #pk : lecture directe (le pk ne contient que des chiffres : il va dans le chemin) ;
     unreadable_ok : un compte illisible (HTTP autre que 200 et 404, droits du jeton) est rendu
-    réduit à son pk {'pk': N}, pour l'appelant qui n'a besoin que du pk (404 = introuvable).
+    réduit à son pk {'pk': N}, pour l'appelant qui n'a besoin que du pk. Un 404 l'est aussi, mais
+    marqué {'pk': N, '_http': 404} : Authentik filtre les objets selon les droits (déduit de son
+    code, non mesuré), un jeton sans droit de lecture sur ce compte peut donc recevoir un 404 et
+    non un 403 ; l'appelant décide (revoke-user : sessions du pk). Sans unreadable_ok, un 404 est
+    « introuvable (ou illisible par ce jeton) » : le PATCH de disable-user/enable-user exige le compte.
     Nom : filtre serveur `username` (égalité, casse non garantie) puis, faute de mieux,
     recherche `search` ; dans les résultats : égalité exacte, sinon égalité sans casse.
     Plusieurs candidats sans casse : refus (action destructrice : on ne devine pas)."""
@@ -1286,7 +1303,9 @@ def find_user(cfg, target, unreadable_ok=False):
             return None, "utilisateur introuvable"
         r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/", step="lecture de l'utilisateur")
         if r.status_code == 404:
-            return None, "utilisateur introuvable"
+            if unreadable_ok:
+                return {'pk': int(pk), '_http': 404}, None
+            return None, "utilisateur introuvable (ou illisible par ce jeton)"
         try:
             user = r.json() if r.status_code == 200 else None
         except ValueError:

@@ -38,12 +38,19 @@
 #       sessions, last (sessions)   : authentik_core.view_authenticatedsession
 #       noms/emails des sessions    : authentik_core.view_user
 #       revoke, revoke-user         : + authentik_core.delete_authenticatedsession
-#                                     (revoke-user par nom : + authentik_core.view_user ; par #pk, non)
+#                                     (revoke-user par nom : + authentik_core.view_user ; par #pk, non :
+#                                     un compte que le jeton ne peut pas lire, HTTP 404 ou 403 sur
+#                                     users/<pk>/, est traité par son pk s'il a des sessions ; sans session,
+#                                     « introuvable ou illisible par ce jeton », code 1. Authentik filtre les
+#                                     objets selon les droits, d'où possiblement un 404 et non un 403 :
+#                                     déduit de son code, NON mesuré sur une instance)
 #       disable-user                : authentik_core.view_user, authentik_core.change_user,
 #                                     + view_authenticatedsession (vérification finale : sans ce droit
 #                                     le compte est désactivé mais la commande échoue, code 1)
 #                                     + delete_authenticatedsession (si des sessions restent)
 #       enable-user                 : authentik_core.view_user, authentik_core.change_user
+#                                     (disable-user et enable-user, aussi par #pk, exigent de lire le compte :
+#                                     un 404 y reste un échec, « introuvable (ou illisible par ce jeton) »)
 #       session (détail)            : authentik_core.view_authenticatedsession, authentik_core.view_user
 #       sources, sync-source        : voir les sources (authentik_core.view_source), leur statut de synchro
 #                                     et les planifications de tâches ; envoyer une planification : droit
