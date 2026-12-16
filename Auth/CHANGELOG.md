@@ -1,5 +1,21 @@
 # Changelog — Auth
 
+## last-authentik 3.9.0 / authentik-ctl 1.3.1 — corrections de la 3e revue, pied de page sans arrêt réseau — 2026-12-16
+
+last-authentik 3.9.0 :
+- `-n`/`-l` : la lecture s'arrête juste après la N-ième ligne affichée (trois modes) ; le pied « authentik begins » ne change pas (début de l'historique du serveur, comme `wtmp begins`).
+- `--failed` avec `-e`/`-E` : refusé (code 2) ; le nom saisi d'un échec n'a pas d'email, le filtre ne pouvait que tout masquer en silence.
+- `--ip`/`--exclude-ip` : comparaison sur la forme canonique des adresses (IPv6 sous toutes ses écritures, zone `%`).
+- Mode last : un `login` sans pk plus récent que ceux avec pk du même nom ne forme plus une seconde identité (plus de « still logged in » en double pour une seule session).
+- `--` : ce qui suit est un nom d'utilisateur, aussi sous Python 3.10 et 3.11.
+- `--since`/`--until`/`-t` : comparaison à la seconde, comme `last`.
+- Instants absolus : secondes 60 et 61 acceptées (`AAAA-MM-JJ hh:mm:60`, `AAAAMMJJhhmm60`), comme `last`.
+- Pied de page : une erreur réseau sur ses requêtes (liste déjà affichée) n'arrête plus la commande en code 3 : pied omis, avertissement d'une ligne sur stderr (`authentik begins : hôte:port cause (pied de page), pied omis`), code de sortie celui de la liste.
+
+authentik-ctl 1.3.1 (module commun) :
+- `events -l N` : lecture arrêtée à la N-ième ligne affichée.
+- `sessions` et `events` : `--ip`/`--exclude-ip` comparés sur la forme canonique des adresses.
+
 ## authentik-ctl 1.3.0 — corrections de la 3e revue, messages réseau lisibles — 2026-12-16
 
 authentik-ctl 1.3.0 et module commun (`last-authentik` en bénéficie déjà ; son numéro change au lot suivant) :

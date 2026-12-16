@@ -426,6 +426,15 @@ def list_page(data):
 
 # 🧰 Filtres (communs aux événements et aux sessions)
 
+def ip_key(text):
+    """Clé de comparaison d'une adresse IP : forme canonique (ipaddress, zone `%` comprise : `FE80::0001%eth0`
+    = `fe80::1%eth0`) quand le texte est une IP valide, sinon le texte en minuscules. Les deux côtés d'une
+    comparaison passent par là : canonique des deux côtés seulement quand les deux sont des IP valides."""
+    try:
+        return str(ipaddress.ip_address(text)).lower()
+    except ValueError:
+        return text.lower()
+
 class Filters:
     """Filtres locaux, comparés sans casse (sauf les id). None = filtre absent."""
     def __init__(self, action=None, exclude_action=None, username=None, exclude_username=None,
@@ -439,8 +448,8 @@ class Filters:
         self.noemails    = [e.lower() for e in exclude_email] if exclude_email else None
         self.brands      = [b.lower() for b in brand] if brand else None
         self.nobrands    = [b.lower() for b in exclude_brand] if exclude_brand else None
-        self.ips         = [i.lower() for i in ip] if ip else None
-        self.noips       = [i.lower() for i in exclude_ip] if exclude_ip else None
+        self.ips         = [ip_key(i) for i in ip] if ip else None
+        self.noips       = [ip_key(i) for i in exclude_ip] if exclude_ip else None
         self.ip_raw      = ip      # tel que saisi (préfiltrage serveur)
         self.ids         = id
         # exclusions `utilisateur:action:ip` (clé nouseractip) ; None = aucune
@@ -543,9 +552,9 @@ def list_sessions(cfg, flt, limit, full=False, hide=False):
             continue
         if flt.noemails and email in flt.noemails:
             continue
-        if flt.ips and not ip.lower() in flt.ips:
+        if flt.ips and not ip_key(ip) in flt.ips:
             continue
-        if flt.noips and ip.lower() in flt.noips:
+        if flt.noips and ip_key(ip) in flt.noips:
             continue
         if limit and shown >= limit:
             break
@@ -1191,9 +1200,9 @@ def event_selected(flt, event, username, brand, client_ip, action):
         return False
     if flt.nobrands and brand.lower() in flt.nobrands:
         return False
-    if flt.ips and not client_ip.lower() in flt.ips:
+    if flt.ips and not ip_key(client_ip) in flt.ips:
         return False
-    if flt.noips and client_ip.lower() in flt.noips:
+    if flt.noips and ip_key(client_ip) in flt.noips:
         return False
     if flt.ids and not event.get('pk','') in flt.ids:
         return False
@@ -1253,6 +1262,9 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
     params : préfiltrage serveur, par défaut event_params(cfg, flt))."""
     if params is None:
         params = event_params(cfg, flt)
+    # bornes comparées à la seconde (created tronqué), comme last
+    since = since.replace(microsecond=0) if since else None
+    until = until.replace(microsecond=0) if until else None
     page=1
     shown=0       # lignes affichées
     done=False    # limite atteinte ou date_min/since dépassée
@@ -1278,6 +1290,7 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
                 created = parse_created(event.get("created"))
                 if created is None:
                     continue
+                created = created.replace(microsecond=0)
                 if since and created < since:
                     done=True
                     break
@@ -1288,9 +1301,6 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
             if not event_selected(flt, event, username, brand, client_ip, action):
                 continue
 
-            if limit and shown >= limit:
-                done=True
-                break
             if hide and event_hidden(cfg, username, brand):
                 continue
             # 🖨️ Affichage des logs
@@ -1298,6 +1308,9 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
             if full:
                 print(json.dumps(event, indent=2))
             shown+=1
+            if limit and shown >= limit:   # arrêt dès la N-ième ligne : aucune lecture de plus
+                done=True
+                break
 
         if next_page and not done:
             page=next_page

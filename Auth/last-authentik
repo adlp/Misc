@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.8.1"
+__version__ = "3.9.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -89,12 +89,21 @@ def parse_when(value):
             return now - delta if m.group(1) == '-' else now + delta
         except (OverflowError, ValueError):   # durée ou date résultante hors des bornes de datetime
             raise argparse.ArgumentTypeError(f"instant hors bornes : {value!r}")
+    # secondes intercalaires 60 et 61, acceptées par last (`hh:mm:60`, `…mm60`) : datetime les refuse,
+    # lues à 00 puis remises à 60/61 pour mktime, qui les normalise
+    leap = None
+    m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{1,2}:\d{1,2}:)(6[01])', v) or re.fullmatch(r'(\d{12})(6[01])', v)
+    if m:
+        v, leap = m.group(1) + '00', int(m.group(2))
     for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S') + (('%Y%m%d%H%M%S',) if re.fullmatch(r'\d{14}', v) else ()):
         try:
             naive = datetime.strptime(v, fmt)
         except ValueError:
             continue
-        return local_instant(naive.timetuple()[:6], value)   # heure locale, comme last (mktime)
+        fields = naive.timetuple()[:6]
+        if leap is not None:
+            fields = fields[:5] + (leap,)
+        return local_instant(fields, value)   # heure locale, comme last (mktime)
     raise argparse.ArgumentTypeError(f"instant invalide : {value!r} (attendu AAAAMMJJhhmmss, AAAA-MM-JJ[ hh:mm[:ss]], hh:mm[:ss], today, yesterday, tomorrow, now, ±N<us|ms|s|m|h|d|w|months|y…>[ N<unité>…] ou +N…)")
 
 def fix_relative_argv(argv):
@@ -187,14 +196,14 @@ def fix_number_argv(argv):
 
 # 🧰 Arguments CLI
 parser = argparse.ArgumentParser(description="Connexions à Authentik, à la manière de last (--failed : lastb ; -a/-A : événements bruts)",
-                                 epilog="-NOMBRE = -n NOMBRE (comme last -5).")
+                                 epilog="-NOMBRE = -n NOMBRE (comme last -5). -- : ce qui suit est un nom d'utilisateur.")
 parser.add_argument('-V','--version', action='version', version=f'%(prog)s {__version__}')
 parser.add_argument('-a','--action', help='Mode brut : filtrer par action (pex login_failed)',action="append")
 parser.add_argument('-A','--exclude-action', help='Mode brut : exclure un type d’action',action="append")
 parser.add_argument('-u','--username', help='Filtrer par nom d’utilisateur',action="append")
 parser.add_argument('-U','--exclude-username', help='Exclure un nom d’utilisateur',action="append")
-parser.add_argument('-e','--email', help='Filtrer par email',action="append")
-parser.add_argument('-E','--exclude-email', help='Exclure un email',action="append")
+parser.add_argument('-e','--email', help='Filtrer par email (refusé avec --failed)',action="append")
+parser.add_argument('-E','--exclude-email', help='Exclure un email (refusé avec --failed)',action="append")
 parser.add_argument('-b','--brand', help='Filtrer par brand',action="append")
 parser.add_argument('-B','--exclude-brand', help='Exclure un brand',action="append")
 parser.add_argument('-C','--no-exclude-config',help='Exclusion de l’exclusion nouseractip',action='store_true')
@@ -219,7 +228,15 @@ parser.add_argument('users', nargs='*', metavar='USER', help="Nom d'utilisateur 
 parser.add_argument('-S','--sessions', action='store_true', help=argparse.SUPPRESS)
 parser.add_argument('--revoke','--revoke-user', action='store_true', dest='revoke', help=argparse.SUPPRESS)
 parser.add_argument('-y','--yes', action='store_true', help=argparse.SUPPRESS)
-args = parser.parse_intermixed_args(fix_number_argv(fix_relative_argv(sys.argv[1:])))
+argv = fix_number_argv(fix_relative_argv(sys.argv[1:]))
+# `--` : parse_intermixed_args (Python 3.10/3.11) ne sait pas le traiter avec un positionnel
+# facultatif ; l'argv est coupé au premier `--` et la suite est ajoutée aux noms d'utilisateur
+tail = []
+if '--' in argv:
+    cut = argv.index('--')
+    argv, tail = argv[:cut], argv[cut + 1:]
+args = parser.parse_intermixed_args(argv)
+args.users += tail
 
 if args.sessions:
     parser.error("-S/--sessions : remplacé par « authentik-ctl sessions »")
@@ -241,6 +258,10 @@ if raw:
                          ('-R', args.nohostname), ('-w', args.fullnames)) if v]
     if bad:
         parser.error(f"{', '.join(bad)} : sans objet avec -a/-A (événements bruts)")
+if args.failed and (args.email or args.exclude_email):
+    # l'événement login_failed porte l'utilisateur anonyme de la requête (voir event_fields) : le nom
+    # saisi n'a pas d'email, -e/-E ne filtrerait rien de significatif
+    parser.error("-e/-E sans objet avec --failed : le nom saisi n'a pas d'email")
 usernames = (args.username or []) + args.users
 
 # 🔧 Lecture du fichier INI
@@ -303,18 +324,42 @@ def last_line(username, brand, client_ip, start, end, status):
     # util-linux retire les espaces de fin de ligne
     return ' '.join(cols).rstrip()
 
+class FooterOmitted(Exception):
+    """Erreur réseau sur une requête du pied : pied omis."""
+
 def footer():
     """Pied de last : `authentik begins <plus ancien événement du serveur>` (rien en notime ;
-    rien si le serveur ne donne pas le compte ou refuse : HTTP ≠ 200, non JSON)."""
+    rien si le serveur ne donne pas le compte ou refuse : HTTP ≠ 200, non JSON). C'est le début de
+    l'historique du serveur, pas la date de la dernière ligne lue (comme `wtmp begins` de last,
+    début du fichier) : indépendant de -n/-l. Erreur réseau : la liste est déjà affichée, pied omis
+    avec un avertissement d'une ligne sur stderr, code de sortie inchangé."""
     if tfmt == 'notime':
         return
+    def get(params):
+        """JSON de la page ; None si HTTP ≠ 200 ou non JSON."""
+        r, err = ak.api_try(cfg, 'GET', cfg.query_event, params=params)
+        if r is None:
+            if cfg.dsn:
+                cfg.sentry.capture_exception(err)   # l'exception brute, comme pour toute erreur réseau
+            sys.stdout.flush()   # la liste d'abord, puis l'avertissement (ordre lisible si stdout et stderr vont au même endroit)
+            print(f"authentik begins : {ak.describe_network_error(err, cfg, 'pied de page')}, pied omis", file=sys.stderr)
+            raise FooterOmitted
+        if r.status_code != 200:
+            return None
+        try:
+            return r.json()
+        except ValueError:
+            return None
     base = {'ordering': '-created', 'page_size': 1}
-    data = ak.api_get(cfg, cfg.query_event, params=base, soft=True, step="lecture des événements")
-    pagination = data.get('pagination') if isinstance(data, dict) else None
-    count = pagination.get('count') if isinstance(pagination, dict) else None
-    if not isinstance(count, int) or count < 1:
+    try:
+        data = get(base)
+        pagination = data.get('pagination') if isinstance(data, dict) else None
+        count = pagination.get('count') if isinstance(pagination, dict) else None
+        if not isinstance(count, int) or count < 1:
+            return
+        data = get({**base, 'page': count})
+    except FooterOmitted:
         return
-    data = ak.api_get(cfg, cfg.query_event, params={**base, 'page': count}, soft=True, step="lecture des événements")
     lp = ak.list_page(data)
     results = lp[0] if lp else None
     oldest = ak.parse_created(results[0].get('created')) if results else None
@@ -438,13 +483,22 @@ def identity(event):
     name = ak.as_text(user.get('username')) if isinstance(user, dict) else None
     pk = user.get('pk') if isinstance(user, dict) else None
     if pk is not None:
+        first = not pks_of_name.get(name)
         pks_of_name.setdefault(name, set()).add(pk)
+        # premier pk vu pour ce nom : les logins sans pk lus avant (plus récents) ont un compteur
+        # au nom ; il devient celui du pk (un utilisateur = un compteur), les décisions déjà prises
+        # ne changent pas (elles ne dépendent que des logins plus récents). Pas de fusion si ce pk
+        # a déjà son compteur (compte renommé : deux flux déjà entrelacés).
+        if first and name and ('name', name) in unpaired and ('pk', pk) not in unpaired:
+            unpaired[('pk', pk)] = unpaired.pop(('name', name))
         return ('pk', pk)
     pks = pks_of_name.get(name) if name else None
     if pks and len(pks) == 1:
         return ('pk', next(iter(pks)))
     return ('name', 'None' if name is None else name)
 
+since_s = args.since.replace(microsecond=0) if args.since else None
+until_s = args.until.replace(microsecond=0) if args.until else None
 params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
 if cfg.page_size > 0:
     params['page_size'] = cfg.page_size
@@ -465,8 +519,9 @@ while not done:
         created = ak.parse_created(event.get('created'))
         if created is None:
             continue
+        created_s = created.replace(microsecond=0)   # bornes comparées à la seconde, comme last
         # tri -created : tous les suivants sont plus anciens → fin
-        if args.since and created < args.since:
+        if since_s and created_s < since_s:
             done = True
             break
         day = ak.created_day(event) if args.date_min or args.date_max else None
@@ -492,7 +547,7 @@ while not done:
             idx = len(unp.times) - 1
 
         # 🔍 Filtres d'affichage
-        if args.until and created > args.until:
+        if until_s and created_s > until_s:
             continue
         if args.date_max and day > args.date_max:
             continue
@@ -500,9 +555,6 @@ while not done:
             continue
         if hide and ak.event_hidden(cfg, username, brand):
             continue
-        if limit and shown >= limit:
-            done = True
-            break
         if end is not None:
             status = 'normal'
         elif idx is not None and unp.decide(idx, ident):
@@ -513,6 +565,9 @@ while not done:
         if args.full:
             print(json.dumps(event, indent=2))
         shown += 1
+        if limit and shown >= limit:   # arrêt dès la N-ième ligne : aucune lecture de plus
+            done = True
+            break
 
     if next_page and not done:
         page = next_page
