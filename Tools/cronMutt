@@ -71,8 +71,9 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.26.1"
+Version="0.26.2"
 ### Todo intercepter le keyboard interrupt
+# 0.26.2 sortie assemblée par join : += au niveau module est quadratique depuis Python 3.11 (300000 lignes bloquaient)
 # 0.26.1 securite : "clef inconnue" et "valeur booleenne invalide" ne recopient plus le nom de clef inconnu ni la valeur lus
 #      (section + numero de ligne, et "voulait-on dire <clef connue> ?") ; "clef en double" sans le nom de clef
 # 0.26 ~/.cronMuttrc lu sans -C s'il existe (absent : rien ; invalide : avertissement puis on continue, rien d'applique) ;
@@ -663,13 +664,12 @@ else:
     readStream(io.TextIOWrapper(sys.stdin.buffer,encoding=outputEncoding,errors='replace'), capturedOutput, "stdout")
 
 # Traitement des donnees : stdout, puis stderr apres une ligne de separation
-output=""
-for line in capturedOutput['stdout']:
-    output+=line+"\n"
+# join et non output+= en boucle : au niveau module, += sur str est quadratique
+# depuis Python 3.11 (300000 lignes = plusieurs minutes)
+output="".join(line+"\n" for line in capturedOutput['stdout'])
 if len(capturedOutput['stderr']):
     output+="\n=============================================================================\n"
-    for line in capturedOutput['stderr']:
-        output+=line+"\n"
+    output+="".join(line+"\n" for line in capturedOutput['stderr'])
 
 ################################################################################
 # Depot Nextcloud

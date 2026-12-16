@@ -1,5 +1,11 @@
 # Changelog — Tools
 
+## cronMutt 0.26.2 — performance : grosse sortie assemblée par join — 2026-12-16
+
+- **Correctif** : une sortie de centaines de milliers de lignes était quasi bloquante sous Python 3.11+, car la
+  concaténation `+=` au niveau module n'y est plus optimisée (quadratique). La sortie est désormais assemblée par
+  `"".join(...)`. Le correctif 0.24.3 du mode tee n'était pas en cause.
+
 ## cronMutt 0.26.1 — sécurité : plus de secret recopié dans les erreurs de configuration — 2026-12-16
 
 - **Correctif** : le message `clef inconnue "X" dans [section] de <fichier>` recopiait le nom de clef lu (en
