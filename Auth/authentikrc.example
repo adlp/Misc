@@ -33,7 +33,12 @@
 #       sessions, last (sessions)   : authentik_core.view_authenticatedsession
 #       noms/emails des sessions    : authentik_core.view_user
 #       revoke, revoke-user         : + authentik_core.delete_authenticatedsession
-#       disable-user, enable-user   : + authentik_core.change_user
+#                                     (revoke-user par nom : + authentik_core.view_user ; par #pk, non)
+#       disable-user                : authentik_core.view_user, authentik_core.change_user,
+#                                     + view_authenticatedsession (vérification finale : sans ce droit
+#                                     le compte est désactivé mais la commande échoue, code 1)
+#                                     + delete_authenticatedsession (si des sessions restent)
+#       enable-user                 : authentik_core.view_user, authentik_core.change_user
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
 #
 # Vérification : curl -H "Authorization: Bearer <jeton>" https://auth.example.com/api/v3/core/users/me/
@@ -45,7 +50,7 @@ url = https://auth.example.com
 # Jeton API, voir plus haut (obligatoire)
 token = REMPLACER_PAR_LE_JETON
 
-# Nombre maximum de lignes affichées (défaut 20, 0 = sans limite)
+# Nombre maximum de lignes affichées (entier ≥ 0, défaut 20, 0 = sans limite)
 #event_limit = 20
 
 # Exclusions utilisateur:action:ip, séparées par des virgules, sans casse
@@ -53,13 +58,14 @@ token = REMPLACER_PAR_LE_JETON
 #nouseractip = monitoring:login:192.0.2.10, akadmin:login:192.0.2.1
 
 # Lignes masquées utilisateur%brand, séparées par des virgules, sans casse
-# (brand tel qu'affiché : Default, ou ce qui suit le premier espace du nom de brand ;
+# (brand tel qu'affiché : Default pour « Default brand », sinon ce qui suit le premier espace
+# du nom de brand, ou le nom entier s'il n'a pas d'espace ;
 # None pour un champ absent ; --no-hide pour les afficher)
 #hideuser = monitoring%Default, akadmin%auth.example.com
 
-# Délai maximum d'une requête HTTP, en secondes (défaut 30)
+# Délai maximum d'une requête HTTP, en secondes (nombre > 0, défaut 30)
 #timeout = 30
-# Événements demandés par page (défaut 100, 0 = taille par défaut du serveur)
+# Événements demandés par page (entier ≥ 0, défaut 100, 0 = taille par défaut du serveur)
 #page_size = 100
 
 # Chemins de l'API (valeurs par défaut ; à changer seulement si Authentik est derrière un préfixe)
@@ -67,7 +73,8 @@ token = REMPLACER_PAR_LE_JETON
 #query_authsess = /api/v3/core/authenticated_sessions/
 #query_users = /api/v3/core/users/
 
-# Sentry, optionnel (nécessite le module Python sentry_sdk) ; aussi pour les autres sections
+# Sentry, optionnel (nécessite le module Python sentry_sdk : sans lui, un dsn configuré = code 4) ;
+# celui de la section -s, sinon celui de [authentik]
 #dsn = https://cle@sentry.example.com/1
 
 # Autre instance (ou autre jeton) : last-authentik -s preprod, authentik-ctl -s preprod sessions

@@ -1,5 +1,14 @@
 # Changelog — Auth
 
+## Docs — README et authentikrc.example : corrections de la 2e revue — 2026-12-16
+
+- README : `sessions` liste aussi les sessions expirées ; `revoke-user` les compte et les révoque (question « Révoquer ces N session(s) »), `disable-user` et le filet ne comptent que les non expirées.
+- README : nom d'utilisateur affiché en minuscules dans les trois modes de `last-authentik` et dans `events` (`last` garde la casse) ; `sessions` l'affiche tel quel.
+- README et authentikrc.example : brand sans espace affiché entier, `None` si absent.
+- README : section en double = code 4 ; `dsn` sans `sentry_sdk` = code 4 ; code 3 des commandes de modification (état de l'élément en cours) ; Ctrl-C pendant une requête ; filet de `revoke-user` (sessions illisibles = échec) ; uuid de `revoke` normalisé ; « nombre sans unité refusé » rattaché à util-linux 2.37.2.
+- README racine (section Auth) : `sessions` = sessions authentifiées, expirées comprises.
+- authentikrc.example : droits par commande précisés (disable-user : lecture et suppression de sessions pour le filet, view_user pour les noms) ; page_size, event_limit, timeout, dsn.
+
 ## authentik-ctl 1.2.2 / last-authentik 3.8.1 — corrections diverses (2e revue) — 2026-12-16
 
 authentik-ctl 1.2.2 (et module commun) :
