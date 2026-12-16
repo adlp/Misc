@@ -77,10 +77,10 @@ Script shell pour activer ou désactiver une règle de pare-feu en ligne de comm
 
 ## Auth
 ### last-authentik
-Connexions à Authentik à la manière de `last` (durée de session, `still logged in`), échecs comme `lastb` (`--failed`), événements bruts (`-a`/`-A`) ; filtres et exclusions configurables.
+Connexions à Authentik à la manière de `last` (durée de session, `still logged in`), échecs comme `lastb` (`--failed`) ou mêlés aux connexions (`--with-failed`), regroupement par utilisateur (`--group`), événements bruts (`-a`/`-A`) ; filtres et exclusions configurables.
 
 ### authentik-ctl
-Gestion des connexions Authentik en sous-commandes : `sessions` (sessions authentifiées, expirées comprises), `revoke` / `revoke-user` (révocation), `disable-user` / `enable-user` (alias `kick-ban` / `unban` : bloquer le compte et couper ses sessions, débloquer), `events` (tous les événements, filtres).
+Gestion des connexions Authentik en sous-commandes : `sessions` (sessions actives, `--expired` pour les expirées, regroupement par utilisateur ou IP), `revoke` / `revoke-user` (révocation), `disable-user` / `enable-user` (alias `kick-ban` / `unban` : bloquer le compte et couper ses sessions, débloquer), `events` (tous les événements, filtres).
 
 ## Borg
 ### borgHelper
