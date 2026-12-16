@@ -689,14 +689,31 @@ def session_names(cfg, sess):
     username = as_text(info.get('username')) or (f'#{upk}' if upk is not None else 'None')
     return username, (as_text(info.get('email')) or '').lower(), as_text(sess.get('last_ip')) or 'None'
 
+def geo_text(geo):
+    """Localisation affichée (`<pays> <ville>`, parties vides omises) d'un objet géo d'Authentik
+    (`geo_ip` d'une session, `context.geo` d'un événement : clés country, city, continent, lat,
+    long). Absent, null, pas un objet, clés absentes ou vides : chaîne vide ; une valeur qui n'est
+    pas une chaîne est convertie en texte (jamais d'exception)."""
+    if not isinstance(geo, dict):
+        return ''
+    return ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
+
+def event_geo(event):
+    """Localisation (geo_text) d'un événement : `context.geo`, rien de plus à lire sur le serveur."""
+    return geo_text(newGet(event, 'context,geo'))
+
+def event_country(event):
+    """Pays (`context.geo.country`, texte) d'un événement ; chaîne vide si inconnu."""
+    country = newGet(event, 'context,geo,country')
+    return str(country) if country else ''
+
 def session_line(sess, username, ip):
     ua = sess.get('user_agent') or {}
     browser = newGet(ua, 'user_agent,family') or ''
     major = newGet(ua, 'user_agent,major')
     osname = newGet(ua, 'os,family') or ''
     uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
-    geo = sess.get('geo_ip') or {}
-    geod = ' '.join(str(g) for g in (geo.get('country'), geo.get('city')) if g)
+    geod = geo_text(sess.get('geo_ip'))
     return f"{username[:20]:20} {ip[:15]:15} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
 def fetch_sessions(cfg, soft=False):
@@ -1427,14 +1444,17 @@ def event_brand(event):
         brand=brand.split(' ',1)[1]
     return brand
 
-def raw_line(event, username, brand, client_ip, action):
-    """Ligne d'affichage brute d'un événement."""
+def raw_line(event, username, brand, client_ip, action, geo=False):
+    """Ligne d'affichage brute d'un événement. geo : ajoute en fin de ligne, après une tabulation,
+    la localisation de l'événement (rien si elle est inconnue : la ligne reste celle d'avant)."""
     outPost=newGet(event,"context,outpost,instance,name") or ''
     There=newGet(event,'context,authorized_application,name') or ''
     what=f'{There}\\{outPost}\\{action}'
     whatd=f"{what[:20]:20}"
     affna=f"{username}({newGet(event,'context,auth_method_args,source,name') or ''})"
-    return f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{event.get('created')}\t({event.get('pk','')})"
+    line = f"{brand[:15]:15} {affna[:20]:20}\t{client_ip[:15]:15}({whatd})\t{event.get('created')}\t({event.get('pk','')})"
+    where = event_geo(event) if geo else ''
+    return f"{line}\t{where}" if where else line
 
 def parse_created(value):
     """Horodatage d'Authentik (`2026-12-15T10:02:03.123456Z`, `+00:00`…) → datetime avec

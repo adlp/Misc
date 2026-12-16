@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.10.1"
+__version__ = "3.11.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -222,7 +222,8 @@ parser.add_argument('-R','--nohostname', help="Sans la colonne IP",action='store
 parser.add_argument('-w','--fullnames', help="Utilisateur et IP complets (non tronqués)",action='store_true')
 parser.add_argument('--failed','--bad', help="Échecs de connexion (login_failed), à la manière de lastb",action='store_true')
 parser.add_argument('-W','--with-failed', help="Mode last : mêle les échecs de connexion (lignes lastb préfixées « ! », les réussies de deux espaces) au même flux chronologique",action='store_true')
-parser.add_argument('-G','--group', help="Une ligne par utilisateur (réussies « ok N », échecs « ko N », premier et dernier instant, IP distinctes) ; -n borne les N derniers événements avant regroupement ; seul : réussies, avec --failed : échecs, avec --with-failed : les deux",action='store_true')
+parser.add_argument('-G','--group', help="Une ligne par utilisateur (réussies « ok N », échecs « ko N », premier et dernier instant, IP distinctes, pays) ; -n borne les N derniers événements avant regroupement ; seul : réussies, avec --failed : échecs, avec --with-failed : les deux",action='store_true')
+parser.add_argument('--no-geo', help="Sans la localisation de l'IP (context.geo de l'événement), affichée en fin de ligne (mode last, --failed, -W, -a/-A) et en colonne pays avec -G",action='store_true')
 parser.add_argument('--no-hide', help="Ignorer la clé hideuser",action='store_true')
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 parser.add_argument('users', nargs='*', metavar='USER', help="Nom d'utilisateur (= -u USER)")
@@ -286,8 +287,11 @@ flt = ak.Filters(action=['login_failed'] if args.failed else args.action, exclud
 
 # 📜 Mode brut (-a/-A) : l'affichage d'événements de last-authentik 2.x, inchangé
 if raw:
+    # la ligne brute montre l'IP : la localisation s'y ajoute en dernier champ (après une tabulation) ;
+    # --no-geo : l'ancienne ligne, octet pour octet
     ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=hide,
-                   since=args.since, until=args.until)
+                   since=args.since, until=args.until,
+                   render=lambda *a: ak.raw_line(*a, geo=not args.no_geo))
     sys.exit(0)
 
 # 🖨️ Format de ligne de last (util-linux) : colonnes user(8) tty(12) host(16) début fin (durée)
@@ -306,8 +310,33 @@ def fmt_time(dt, which):
     local = dt.astimezone()
     return local.isoformat(timespec='seconds') if f[which] == 'iso' else local.strftime(f[which])
 
-def last_line(username, brand, client_ip, start, end, status):
-    """Ligne façon last : status 'normal' (fin = end), 'still' (still logged in), 'gone' (gone - no logout)."""
+# Localisation de l'IP (context.geo de l'événement, comme la colonne de `authentik-ctl sessions`) :
+# dernière colonne de la ligne, `<pays> <ville>`, séparée du reste par deux espaces, tronquée à
+# GEO_WIDTH = 20 (comme sessions ; `-w` : non tronquée). Les colonnes de last qui précèdent sont
+# identiques ; la fin de ligne (durée, `still logged in`, `gone - no logout`) est complétée à
+# GEO_TAIL caractères pour que la localisation commence à la même position sur toutes les lignes.
+# GEO_TAIL = 11 : le plus long des textes possibles après la colonne de fin, quel que soit le
+# format : `- no logout` (11, formats short et notime : `no logout` 9), `logged in` (9), `(J+HH:MM)`
+# (9 pour moins de 10 jours, 10 jusqu'à 99 jours, 11 jusqu'à 999 jours : la rétention des événements
+# d'Authentik est de 365 jours par défaut), ` (HH:MM)` (8). Au-delà (ou avec -w sur un nom de plus
+# de 8 caractères, une IP de plus de 16), la colonne se décale comme celles de last. Sans
+# localisation connue : rien n'est ajouté, la ligne est celle d'avant (espaces de fin retirés).
+GEO_WIDTH = 20
+GEO_TAIL = 11
+
+def geo_cell(geo):
+    """Texte de la colonne localisation."""
+    return geo if args.fullnames else geo[:GEO_WIDTH]
+
+def geo_start():
+    """Largeur d'une ligne standard avant la colonne localisation (utilisateur 8, brand 12, IP 16
+    sauf -R, début, fin, fin de ligne GEO_TAIL ; une espace entre chaque)."""
+    in_len, out_len, _ = TIMEFMTS[tfmt]
+    return 8 + 1 + 12 + (0 if args.nohostname else 17) + 1 + in_len + 1 + out_len + 1 + GEO_TAIL
+
+def last_line(username, brand, client_ip, start, end, status, geo=''):
+    """Ligne façon last : status 'normal' (fin = end), 'still' (still logged in), 'gone' (gone - no logout).
+    geo : localisation (ak.event_geo), vide = aucune colonne."""
     in_len, out_len, _ = TIMEFMTS[tfmt]
     if status == 'still':
         logout, length = ('  still logged in', '') if tfmt in ('full', 'iso') else ('  still', 'logged in')
@@ -327,7 +356,11 @@ def last_line(username, brand, client_ip, start, end, status):
     cols = [user, f'{brand:<12.12}']
     if not args.nohostname:
         cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
+    if geo:
+        length = f'{length:<{GEO_TAIL}}'
     cols += [f'{fmt_time(start, 0):<{in_len}.{in_len}}', f'{logout:<{out_len}.{out_len}}', length]
+    if geo:
+        return f"{' '.join(cols)}  {geo_cell(geo)}".rstrip()
     # util-linux retire les espaces de fin de ligne
     return ' '.join(cols).rstrip()
 
@@ -378,14 +411,18 @@ def footer():
 def lastb_render(event, username, brand, client_ip, action):
     """Ligne lastb d'un échec : fin = début, durée (00:00)."""
     start = ak.parse_created(event.get('created'))
+    geo = '' if args.no_geo else ak.event_geo(event)
     if start is None:
         # horodatage illisible (cas d'école) : ligne sans heure plutôt qu'un événement perdu
         # (mêmes colonnes que last_line : -w sans troncature, -R sans la colonne IP)
         cols = [f'{username:<8}' if args.fullnames else f'{username:<8.8}', f'{brand:<12.12}']
         if not args.nohostname:
             cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
-        return ' '.join(cols + [str(event.get('created'))])
-    return last_line(username, brand, client_ip, start, start, 'normal')
+        line = ' '.join(cols + [str(event.get('created'))])
+        if geo:
+            return f'{line:<{geo_start()}}  {geo_cell(geo)}'.rstrip()
+        return line
+    return last_line(username, brand, client_ip, start, start, 'normal', geo)
 
 # 👥 --group : une ligne par utilisateur
 #
@@ -401,7 +438,7 @@ def lastb_render(event, username, brand, client_ip, action):
 
 def scan_grouped(wanted):
     """Événements retenus, du plus récent au plus ancien : (genre 'ok' ou 'ko', created ou None,
-    utilisateur en minuscules, ip). wanted : actions demandées ('login', 'login_failed')."""
+    utilisateur en minuscules, ip, pays de context.geo ou ''). wanted : actions demandées ('login', 'login_failed')."""
     if wanted == ('login_failed',):
         params = ak.event_params(cfg, flt)      # comme --failed : action=login_failed
     else:
@@ -441,7 +478,7 @@ def scan_grouped(wanted):
             if hide and ak.event_hidden(cfg, username, brand):
                 continue
             kept += 1
-            yield ('ko' if failed else 'ok'), created, username, client_ip
+            yield ('ko' if failed else 'ok'), created, username, client_ip, ('' if args.no_geo else ak.event_country(event))
             if limit and kept >= limit:   # arrêt dès le N-ième événement : aucune lecture de plus
                 return
         if next_page:
@@ -451,14 +488,16 @@ def scan_grouped(wanted):
 
 def group_mode():
     """Affiche une ligne par utilisateur, le dernier vu d'abord :
-    utilisateur  ok N  ko N  premier - dernier instant  ip N (distinctes ; sans -R)."""
+    utilisateur  ok N  ko N  premier - dernier instant  ip N (distinctes ; sans -R)  pays (sans --no-geo)."""
     ok_on = not args.failed
     ko_on = args.failed or args.with_failed
     wanted = (('login',) if ok_on else ()) + (('login_failed',) if ko_on else ())
     groups = {}
-    for kind, created, username, client_ip in scan_grouped(wanted):
-        g = groups.setdefault(username, {'ok': 0, 'ko': 0, 'first': None, 'last': None, 'ips': set()})
+    for kind, created, username, client_ip, country in scan_grouped(wanted):
+        g = groups.setdefault(username, {'ok': 0, 'ko': 0, 'first': None, 'last': None, 'ips': set(), 'countries': {}})
         g[kind] += 1
+        if country:
+            g['countries'][country] = g['countries'].get(country, 0) + 1
         if client_ip != 'None':
             g['ips'].add(ak.ip_key(client_ip))   # forme canonique : 2001:0db8::1 = 2001:db8::1
         if created is not None:
@@ -486,6 +525,12 @@ def group_mode():
                 cols.append(f"{fmt_time(g['first'], 0):<{in_len}.{in_len}} - {fmt_time(g['last'], 0):<{in_len}.{in_len}}")
         if not args.nohostname:
             cols.append(f"ip {len(g['ips']):>{ip_w}}")
+        # pays distincts des événements (context.geo.country) : codes, les plus fréquents d'abord, jusqu'à 3,
+        # sinon « N pays » ; colonne absente d'une ligne sans pays connu (dernière colonne : l'alignement
+        # des précédentes, de largeur fixe, n'en dépend pas)
+        if g['countries']:
+            codes = sorted(g['countries'], key=lambda c: (-g['countries'][c], c))
+            cols.append(','.join(codes) if len(codes) <= 3 else f'{len(codes)} pays')
         print('  '.join(cols).rstrip())
 
 if args.group:
@@ -684,7 +729,8 @@ while not done:
                 status = 'still'
             else:
                 status = 'gone'
-            print(('  ' if args.with_failed else '') + last_line(username, brand, client_ip, created, end, status))
+            print(('  ' if args.with_failed else '') + last_line(username, brand, client_ip, created, end, status,
+                                                         '' if args.no_geo else ak.event_geo(event)))
         if args.full:
             print(json.dumps(event, indent=2))
         shown += 1

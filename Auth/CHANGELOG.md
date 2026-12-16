@@ -1,5 +1,18 @@
 # Changelog — Auth
 
+## last-authentik 3.11.0 / authentik-ctl 1.4.2 — localisation de l'IP — 2026-12-16
+
+last-authentik 3.11.0 :
+- Localisation de l'IP (`<pays> <ville>`, lue dans `context.geo` de l'événement : aucune requête de plus) en DERNIÈRE colonne des modes last, `--failed` et `-W`, comme la colonne de `authentik-ctl sessions` : séparée par deux espaces, tronquée à 20 caractères (`-w` : entière), alignée sur toutes les lignes (la fin de ligne est complétée à 11 caractères : le plus long de `- no logout`, `logged in`, `(J+HH:MM)`). Les colonnes de `last` qui précèdent sont inchangées ; sans localisation connue, la ligne est celle d'avant. `-R` ne la retire pas.
+- `-G` : colonne `pays` en fin de ligne (codes distincts, le plus fréquent d'abord, jusqu'à 3 ; au-delà « N pays »). Mode brut `-a/-A` : localisation en dernier champ de la ligne (après une tabulation).
+- `--no-geo` : sans localisation, sortie identique à celle de la 3.10.1 (octet pour octet).
+- Tolérance : `context.geo` absent, `null`, pas un objet, clés vides ou de type inattendu = pas de localisation, jamais d'erreur.
+
+authentik-ctl 1.4.2 :
+- `sessions` : la localisation passe par la fonction commune `geo_text` ; sortie inchangée, sauf qu'un `geo_ip` qui n'est pas un objet n'arrête plus la commande (plantage `AttributeError`). `events` inchangé (sans localisation).
+
+README : `--no-geo`, colonne de localisation (exemples réels), colonne `pays` de `-G`, mode brut.
+
 ## authentik-ctl 1.4.1 / last-authentik 3.10.1 — connexion réutilisée, utilisateurs lus en lot — 2026-12-16
 
 - Une connexion (TCP + TLS) par exécution au lieu d'une par requête : `requests.Session` par fil (keep-alive), fermées à la sortie ; un `GET` dont la connexion réutilisée a été coupée sans réponse est refait une fois sur une connexion neuve (jamais un délai dépassé, un refus, DNS/TLS) ; un `DELETE`/`PATCH` n'est jamais rejoué ; aucun cookie mémorisé, messages d'erreur réseau inchangés.
