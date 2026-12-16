@@ -7,7 +7,7 @@ Deux commandes pour l'API Authentik, avec le même fichier de configuration `~/.
 
 ## last-authentik
 
-Script Python 3 qui liste les connexions à Authentik (événements `login`, appariés avec les `logout`) au plus près de la commande `last`, les échecs de connexion comme `lastb` (`--failed`), ou les événements bruts (`-a`/`-A`, affichage de la version 2). Les sessions et la révocation sont dans `authentik-ctl` (les anciennes options `-S`/`--sessions`, `--revoke`/`--revoke-user` et `-y`/`--yes` sont refusées avec un renvoi, code 2 ; de même tout argument positionnel qui a la forme canonique d'un uuid (8-4-4-4-12 chiffres hexadécimaux avec tirets ; `{…}`, `urn:uuid:…` et les 32 chiffres sans tirets sont des noms d'utilisateur), p. ex. l'ancien `-R UUID` : `-R` est désormais `--nohostname`, l'uuid serait pris pour un nom d'utilisateur).
+Script Python 3 qui liste les connexions à Authentik (événements `login`, appariés avec les `logout`) au plus près de la commande `last`, les échecs de connexion comme `lastb` (`--failed`, ou mêlés aux connexions par `--with-failed`), un regroupement par utilisateur (`--group`), ou les événements bruts (`-a`/`-A`, affichage de la version 2). Les sessions et la révocation sont dans `authentik-ctl` (les anciennes options `-S`/`--sessions`, `--revoke`/`--revoke-user` et `-y`/`--yes` sont refusées avec un renvoi, code 2 ; de même tout argument positionnel qui a la forme canonique d'un uuid (8-4-4-4-12 chiffres hexadécimaux avec tirets ; `{…}`, `urn:uuid:…` et les 32 chiffres sans tirets sont des noms d'utilisateur), p. ex. l'ancien `-R UUID` : `-R` est désormais `--nohostname`, l'uuid serait pris pour un nom d'utilisateur).
 
 ### Installation
 
@@ -41,7 +41,7 @@ Fichier `~/.authentikrc` (INI, sans interpolation), section `[authentik]` par d�
 ### Usage
 
 ```
-last-authentik [-V] [--failed|--bad] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
+last-authentik [-V] [--failed|--bad] [-W|--with-failed] [-G|--group] [-a ACTION] [-A ACTION] [-u USER] [-U USER] [-e EMAIL] [-E EMAIL]
                [-b BRAND] [-B BRAND] [-C] [-i ID] [--ip IP] [--exclude-ip IP] [-f] [-l|-n N|-N]
                [--since T] [-t|--until T] [--date-min AAAA-MM-JJ] [--date-max AAAA-MM-JJ]
                [-F] [--time-format notime|short|full|iso] [-R] [-w] [--no-hide] [-s SECTION] [USER…]
@@ -53,7 +53,9 @@ Trois modes :
 |---|---|---|
 | last (défaut) | — | connexions réussies (`login`), la plus récente d'abord, avec leur fin (`logout` apparié), `still logged in` ou `gone - no logout` |
 | lastb | `--failed` (alias `--bad`) | échecs de connexion (`login_failed`), fin = début, durée `(00:00)` ; utilisateur = nom saisi (`context.username`), sinon `user.username` (un échec sur un nom inconnu, et tout échec en 2024.2, porte l'utilisateur anonyme dans `user`) |
-| brut | `-a` ou `-A` | les événements, à l'ancien format brut de la version 2, avec toutes ses règles (inchangé) ; incompatible avec `--failed`, `-F`, `--time-format`, `-R`, `-w` (code 2) |
+| brut | `-a` ou `-A` | les événements, à l'ancien format brut de la version 2, avec toutes ses règles (inchangé) ; incompatible avec `--failed`, `-W`, `-G`, `-F`, `--time-format`, `-R`, `-w` (code 2) |
+
+Deux options modifient le mode last ou lastb sans être un mode de plus : `-W`/`--with-failed` (échecs mêlés aux connexions) et `-G`/`--group` (une ligne par utilisateur), décrites après le format des lignes.
 
 Options communes aux trois modes :
 
@@ -83,6 +85,45 @@ authentik begins Tue Dec  1 09:17:52 2026
 - `--time-format` : `short` (défaut : `Tue Dec 15 10:00 - 10:30`), `full` (= `-F`/`--fulltimes` : `Tue Dec 15 10:00:00 2026 - Tue Dec 15 10:30:00 2026`), `iso` (`2026-12-15T10:00:00+01:00`), `notime` (sans colonnes d'heure, durée seule, sans pied de page) ;
 - pied de page : ligne vide puis `authentik begins <date du plus ancien événement du serveur>` (deux requêtes `page_size=1`, la seconde sur la dernière page ; absent si le serveur ne donne pas le nombre d'événements ou refuse). C'est le début de l'historique du serveur, indépendant de `-n` et des filtres, comme `wtmp begins` de `last` (début du fichier). Erreur réseau sur ces requêtes (la liste est déjà affichée) : pied omis, avertissement d'une ligne sur stderr (`authentik begins : <hôte>:<port> <cause> (pied de page), pied omis`), code de sortie inchangé (0) ; l'exception est transmise à Sentry si un `dsn` est configuré.
 
+### Échecs mêlés : `-W` / `--with-failed`
+
+Mode last, avec les échecs de connexion (`login_failed`) dans le **même flux chronologique** (du plus récent au plus ancien) : une seule pagination (`actions=login&actions=logout&actions=login_failed`), pas deux lectures.
+
+```
+  alice    other.exampl 10.0.0.9         Tue Dec 15 12:00   still logged in
+! mallory  auth.example 10.0.0.77        Tue Dec 15 11:40 - 11:40  (00:00)
+  alice    auth.example 10.0.0.1         Tue Dec 15 10:00 - 10:30  (00:30)
+! alice    auth.example 10.0.0.66        Tue Dec 15 07:30 - 07:30  (00:00)
+```
+
+- une ligne d'échec est exactement la ligne de `--failed` (mêmes colonnes, `-F`, `--time-format`, `-R`, `-w` ; utilisateur = nom saisi), précédée de `! ` ; une ligne de connexion est la ligne du mode last précédée de deux espaces (alignement). Sans `-W`, la sortie est inchangée. Avec `-f`, le JSON de l'événement suit sa ligne, sans préfixe ;
+- les filtres s'appliquent à chaque type comme dans son mode (`-u`, `-b`, `--ip` canonique, `--since`, `--until` à la seconde, `--date-min`/`--date-max`, `hideuser`, `nouseractip`…) ; `-n N` = N lignes au total (connexions et échecs), la lecture s'arrêtant juste après la N-ième ; le pied `authentik begins …` est celui du mode last ;
+- `-e`/`-E` (email) : acceptés, contrairement à `--failed`, car les lignes de connexion ont un email ; un échec n'en a jamais (l'événement porte l'utilisateur anonyme ou le nom saisi, pas le compte : il est toujours vu sans email), donc `-e X` ne garde que des connexions et `-E X` laisse passer tous les échecs ;
+- les échecs ne sont ni appariés ni liés aux sessions : l'appariement et les `still logged in` des connexions sont ceux du mode last, que les échecs soient là ou non ;
+- un échec dont `created` est illisible est affiché en ligne sans heure (comme `--failed`), sauf avec `--since`/`--until` qui l'écartent ;
+- incompatible avec `--failed` (code 2) et avec `-a`/`-A` (code 2).
+
+### Regroupement par utilisateur : `-G` / `--group`
+
+Une ligne par utilisateur (nom affiché, en minuscules ; pour un échec, le nom saisi) :
+
+```
+$ last-authentik --with-failed --group
+alice             ok 5  ko 2  Sat Dec 12 23:00 - Tue Dec 15 12:00  ip 4
+mallory           ok 0  ko 3  Tue Dec 15 10:45 - Tue Dec 15 11:40  ip 2
+bob               ok 3  ko 1  Sun Dec 13 11:00 - Tue Dec 15 08:00  ip 1
+dave              ok 1  ko 0  Mon Dec 14 13:00 - Mon Dec 14 13:00  ip 1
+
+authentik begins Tue Dec  1 09:17:52 2026
+```
+
+- `ok N` : connexions réussies (un `login` = une connexion ; pas d'appariement, **aucune lecture des sessions** ni des utilisateurs) ; `ko N` : échecs ; les deux sont toujours comptés séparément. Types comptés : `--group` seul = réussies (colonne `ok` seule) ; `--failed --group` = échecs (colonne `ko` seule) ; `--with-failed --group` = les deux ;
+- puis le premier et le dernier instant vus (format de `-F`/`--time-format` ; `notime` : sans ces colonnes ; `-` pour un utilisateur dont aucun événement n'a d'heure lisible, ce qui n'arrive que pour des échecs) et `ip N` : nombre d'adresses IP distinctes (forme canonique ; hors `None` ; `-R` supprime cette colonne) ;
+- tri par dernier instant vu, le plus récent d'abord (à égalité, par nom) ; colonne du nom aussi large que le plus long nom (jamais tronqué : une troncature à 8 caractères confondrait des utilisateurs ; `-w` est donc accepté sans effet), nombres alignés à droite ;
+- les limites sont respectées : temporelles (`--since`, `--until`/`-t` à la seconde, `--date-min`, `--date-max`) et en nombre : `-n N` (ou `event_limit` ; `0` = sans limite) borne les N derniers **événements** retenus après filtres, connexions et échecs confondus, avant le regroupement, comme `last -n N | uniq -c` (pas N utilisateurs) ; la lecture s'arrête juste après le N-ième ;
+- mêmes filtres que les modes respectifs (`-u`, `-b`, `--ip`, `hideuser`, `nouseractip`… ; `-e`/`-E` : voir `-W`, refusés avec `--failed`) ; pied `authentik begins …` conservé ;
+- refusé avec `-f`/`--full` (JSON complet d'un événement : sans objet pour un regroupement, il n'y a pas de sortie JSON) et avec `-a`/`-A` : code 2.
+
 ### Appariement login/logout (mode last) — approximatif
 
 Authentik n'a pas d'identifiant de session commun aux événements `login` et `logout` : l'appariement est déduit. Les événements arrivent du plus récent au plus ancien ; clé = (nom d'utilisateur exact — casse comprise : `Zed` et `zed` ne sont pas confondus —, IP cliente, brand) : le brand joue le rôle du tty de `last`, un `logout` sur un brand ne ferme pas un `login` d'un autre brand (`None` = brand absent, une clé comme une autre). Un `logout` est mis en attente sur sa clé ; un `login` prend le plus ancien des `logout` en attente de sa clé (le plus proche après lui), qui devient sa fin. Un `logout` ne sert qu'une fois ; un `logout` sans `login` est ignoré.
@@ -104,6 +145,7 @@ Pour réduire le nombre d'appels, le script demande au serveur un premier tri, d
 - pages de `page_size` événements, tri `-created` ; un événement dont le `pk` a déjà été lu (page décalée par un événement créé pendant le parcours) est ignoré : il n'est ni affiché deux fois, ni compté dans la limite, ni apparié deux fois (mode last) ;
 - mode last : `action=log` (sous-chaîne, toutes versions) et `actions=login&actions=logout` (versions récentes, ignoré par les anciennes) ; l'IP n'est **pas** transmise (les `login` d'autres IP comptent pour `still logged in`) ;
 - mode lastb : `action=login_failed` ; une seule `--ip`, adresse valide : `client_ip` ;
+- `--with-failed` : comme le mode last, avec `actions=login_failed` en plus ; `--group` : comme le mode lastb avec `--failed`, sinon `action=log` et `actions=login` (`login_failed` avec `--with-failed`), et, faute d'appariement, une seule `--ip` valide est transmise comme `client_ip` ;
 - mode brut : un seul `-a` : `action` ; une seule `--ip`, adresse valide : `client_ip` ;
 - `--ip` : jamais transmise si l'adresse porte une zone (`fe80::1%eth0`, que le serveur refuserait : HTTP 500) ; le filtrage local s'applique seul ;
 - `--since` et `--date-min` : arrêt de la pagination au premier événement plus ancien.
@@ -116,7 +158,7 @@ Non transmis au serveur (filtrés localement seulement) : `-u`, `-b`, `-e`, `-i`
 |---|---|
 | 0 | succès |
 | 1 | `authentik-ctl` seulement. `revoke` : au moins une session non révoquée (introuvable, lecture impossible — HTTP ≠ 200 ou non JSON à la lecture de la session, ce n'est pas un code 5 —, non confirmée, refusée) ; `revoke-user` : au moins une session non révoquée (non confirmée, refusée, uuid de session invalide renvoyé par le serveur) ou un argument non résolu (introuvable, ambigu, recherche impossible) ou des sessions restantes non vérifiables (filet final : sessions illisibles) ; `disable-user`/`enable-user` : au moins un compte en échec (introuvable, ambigu, refusé, non confirmé, refusé par le serveur, sessions restantes non révoquées ou non vérifiables) ; les quatre : Ctrl-C pendant la confirmation (`Interrompu : rien d'autre n'est révoqué.` / `…modifié.`) ou pendant une requête (voir « Pannes et interruptions ») |
-| 2 | option invalide (argparse : valeur illisible, instant invalide ou hors bornes, limite négative, sans sous-commande…), options incompatibles (dont `-e`/`-E` avec `--failed`), option ou uuid déplacés dans `authentik-ctl` (voir plus haut), `revoke`/`revoke-user`/`disable-user`/`enable-user` hors terminal sans `-y`, uuid de session invalide donné à `revoke` |
+| 2 | option invalide (argparse : valeur illisible, instant invalide ou hors bornes, limite négative, sans sous-commande…), options incompatibles (dont `-e`/`-E` avec `--failed` ; `--with-failed` avec `--failed`, `-a`/`-A` ; `--group` avec `-a`/`-A`, `-f`), option ou uuid déplacés dans `authentik-ctl` (voir plus haut), `revoke`/`revoke-user`/`disable-user`/`enable-user` hors terminal sans `-y`, uuid de session invalide donné à `revoke` |
 | 3 | erreur réseau (connexion, délai dépassé ; sauf sur le pied de page de `last-authentik` : avertissement seul, voir « Format des lignes »), en une ligne lisible `Erreur réseau : <hôte>:<port> <cause> (<étape>)` (voir « Pannes et interruptions ») ; pour `revoke`, `revoke-user`, `disable-user`, `enable-user`, avec l'état de l'élément en cours et la liste des éléments non traités (voir « Pannes et interruptions ») |
 | 4 | configuration : fichier `~/.authentikrc` absent ou illisible (droits, répertoire : `Fichier de configuration illisible … : <erreur>`), de syntaxe invalide (option ou section en double, ligne sans `=`, pas d'en-tête de section, encodage), section absente, `url` ou `token` absent ou vide, `url` sans `http://` ou `https://`, `token` contenant un espace, un retour à la ligne ou un caractère hors latin-1 (le jeton n'est jamais répété dans le message), valeur invalide d'une clé numérique (`timeout` : nombre fini > 0 ; `page_size` : entier ≥ 0 ; `event_limit` : entier ≥ 0 ; valeur vide ou illisible) ou `dsn` invalide : message sur stderr (section, clé, valeur), sans trace ; `dsn` configuré mais `sentry_sdk` non installé |
 | 5 | réponse HTTP en erreur (≠ 200), non JSON ou de forme inattendue (voir « Pannes et interruptions ») (sauf sessions du mode last et pied de page : avertissement ou rien ; erreur réseau sur le pied de page : avertissement, code inchangé) |

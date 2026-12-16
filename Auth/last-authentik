@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.9.0"
+__version__ = "3.10.0"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -221,6 +221,8 @@ parser.add_argument('--time-format', choices=('notime','short','full','iso'), de
 parser.add_argument('-R','--nohostname', help="Sans la colonne IP",action='store_true')
 parser.add_argument('-w','--fullnames', help="Utilisateur et IP complets (non tronqués)",action='store_true')
 parser.add_argument('--failed','--bad', help="Échecs de connexion (login_failed), à la manière de lastb",action='store_true')
+parser.add_argument('-W','--with-failed', help="Mode last : mêle les échecs de connexion (lignes lastb préfixées « ! », les réussies de deux espaces) au même flux chronologique",action='store_true')
+parser.add_argument('-G','--group', help="Une ligne par utilisateur (réussies « ok N », échecs « ko N », premier et dernier instant, IP distinctes) ; -n borne les N derniers événements avant regroupement ; seul : réussies, avec --failed : échecs, avec --with-failed : les deux",action='store_true')
 parser.add_argument('--no-hide', help="Ignorer la clé hideuser",action='store_true')
 parser.add_argument("-s","--section",type=str,help="Nom de la section de cfg (defaut:authentik)",default="authentik")
 parser.add_argument('users', nargs='*', metavar='USER', help="Nom d'utilisateur (= -u USER)")
@@ -255,13 +257,18 @@ for u in args.users:
 raw = bool(args.action or args.exclude_action)
 if raw:
     bad = [o for o, v in (('--failed', args.failed), ('-F/--time-format', args.time_format),
-                         ('-R', args.nohostname), ('-w', args.fullnames)) if v]
+                         ('-R', args.nohostname), ('-w', args.fullnames),
+                         ('-W/--with-failed', args.with_failed), ('-G/--group', args.group)) if v]
     if bad:
         parser.error(f"{', '.join(bad)} : sans objet avec -a/-A (événements bruts)")
 if args.failed and (args.email or args.exclude_email):
     # l'événement login_failed porte l'utilisateur anonyme de la requête (voir event_fields) : le nom
     # saisi n'a pas d'email, -e/-E ne filtrerait rien de significatif
     parser.error("-e/-E sans objet avec --failed : le nom saisi n'a pas d'email")
+if args.with_failed and args.failed:
+    parser.error("-W/--with-failed et --failed s'excluent (--with-failed = connexions ET échecs, --failed = échecs seuls)")
+if args.group and args.full:
+    parser.error("-f/--full : sans objet avec -G/--group (une ligne par utilisateur, pas d'événement à détailler)")
 usernames = (args.username or []) + args.users
 
 # 🔧 Lecture du fichier INI
@@ -368,18 +375,126 @@ def footer():
     local = oldest.astimezone()
     print(f"\nauthentik begins {local.isoformat(timespec='seconds') if tfmt == 'iso' else local.strftime('%a %b %e %H:%M:%S %Y')}")
 
+def lastb_render(event, username, brand, client_ip, action):
+    """Ligne lastb d'un échec : fin = début, durée (00:00)."""
+    start = ak.parse_created(event.get('created'))
+    if start is None:
+        # horodatage illisible (cas d'école) : ligne sans heure plutôt qu'un événement perdu
+        # (mêmes colonnes que last_line : -w sans troncature, -R sans la colonne IP)
+        cols = [f'{username:<8}' if args.fullnames else f'{username:<8.8}', f'{brand:<12.12}']
+        if not args.nohostname:
+            cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
+        return ' '.join(cols + [str(event.get('created'))])
+    return last_line(username, brand, client_ip, start, start, 'normal')
+
+# 👥 --group : une ligne par utilisateur
+#
+# Un seul flux paginé (-created), sans appariement ni lecture des sessions : une réussie = un login
+# (les logout ne sont pas demandés). Types demandés : last seul → login ; --failed → login_failed ;
+# --with-failed → les deux. Mêmes bornes et filtres que les modes respectifs (--since, --until à la
+# seconde, --date-min/--date-max, -u -U -b -B --ip --exclude-ip -i, nouseractip, hideuser ; pour un
+# échec, l'utilisateur est le nom saisi comme avec --failed ; -e/-E : l'email est celui du compte, un
+# échec n'en a pas). -n N (ou event_limit ; 0 = sans limite) borne les N derniers ÉVÉNEMENTS retenus,
+# ok et ko confondus, AVANT le regroupement (comme `last -n N | uniq -c`) ; la lecture s'arrête juste
+# après le N-ième. Un login a toujours un horodatage lisible ; un échec dont l'horodatage est illisible
+# reste compté (comme --failed l'affiche) mais ne donne ni premier ni dernier instant.
+
+def scan_grouped(wanted):
+    """Événements retenus, du plus récent au plus ancien : (genre 'ok' ou 'ko', created ou None,
+    utilisateur en minuscules, ip). wanted : actions demandées ('login', 'login_failed')."""
+    if wanted == ('login_failed',):
+        params = ak.event_params(cfg, flt)      # comme --failed : action=login_failed
+    else:
+        params = {**ak.event_params(cfg, flt), 'action': 'log', 'actions': list(wanted)}
+    since_s = args.since.replace(microsecond=0) if args.since else None   # bornes à la seconde, comme last
+    until_s = args.until.replace(microsecond=0) if args.until else None
+    seen = set()
+    page = 1
+    kept = 0
+    while True:
+        events, next_page = ak.fetch_event_page(cfg, params, page)
+        for event in events:
+            action = (ak.as_text(event.get('action')) or '').lower()
+            if action not in wanted or ak.already_seen(seen, event):
+                continue
+            failed = action == 'login_failed'
+            created = ak.parse_created(event.get('created'))
+            if created is None and (not failed or since_s or until_s):
+                continue
+            created_s = created.replace(microsecond=0) if created else None
+            # tri -created : tous les suivants sont plus anciens → fin
+            if since_s and created_s < since_s:
+                return
+            day = ak.created_day(event) if args.date_min or args.date_max else None
+            if (args.date_min or args.date_max) and day is None:
+                continue
+            if args.date_min and day < args.date_min:
+                return
+            if until_s and created_s > until_s:
+                continue
+            if args.date_max and day > args.date_max:
+                continue
+            username, brand, client_ip, _ = ak.event_fields(event, attempted=failed)
+            # un échec n'a jamais d'email (utilisateur anonyme ou nom saisi) : -e/-E le voient sans email
+            if not ak.event_selected(flt, {**event, 'user': None} if failed else event, username, brand, client_ip, ak.as_text(event.get('action')) or ''):
+                continue
+            if hide and ak.event_hidden(cfg, username, brand):
+                continue
+            kept += 1
+            yield ('ko' if failed else 'ok'), created, username, client_ip
+            if limit and kept >= limit:   # arrêt dès le N-ième événement : aucune lecture de plus
+                return
+        if next_page:
+            page = next_page
+        else:
+            return
+
+def group_mode():
+    """Affiche une ligne par utilisateur, le dernier vu d'abord :
+    utilisateur  ok N  ko N  premier - dernier instant  ip N (distinctes ; sans -R)."""
+    ok_on = not args.failed
+    ko_on = args.failed or args.with_failed
+    wanted = (('login',) if ok_on else ()) + (('login_failed',) if ko_on else ())
+    groups = {}
+    for kind, created, username, client_ip in scan_grouped(wanted):
+        g = groups.setdefault(username, {'ok': 0, 'ko': 0, 'first': None, 'last': None, 'ips': set()})
+        g[kind] += 1
+        if client_ip != 'None':
+            g['ips'].add(ak.ip_key(client_ip))   # forme canonique : 2001:0db8::1 = 2001:db8::1
+        if created is not None:
+            if g['first'] is None or created < g['first']:
+                g['first'] = created
+            if g['last'] is None or created > g['last']:
+                g['last'] = created
+    if not groups:
+        return
+    rows = sorted(groups.items(), key=lambda kv: (kv[1]['last'] is None, -(kv[1]['last'].timestamp() if kv[1]['last'] else 0), kv[0]))
+    in_len = TIMEFMTS[tfmt][0]
+    name_w = max(8, max(len(name) for name, _ in rows))   # -w sans effet : le nom n'est jamais tronqué
+    count_w = {k: len(str(max(g[k] for _, g in rows))) for k in ('ok', 'ko')}
+    ip_w = len(str(max(len(g['ips']) for _, g in rows)))
+    for name, g in rows:
+        cols = [f'{name:<{name_w}}']
+        if ok_on:
+            cols.append(f"ok {g['ok']:>{count_w['ok']}}")
+        if ko_on:
+            cols.append(f"ko {g['ko']:>{count_w['ko']}}")
+        if in_len:
+            if g['first'] is None:
+                cols.append(f"{'-':<{in_len}} - {'-':<{in_len}}")
+            else:
+                cols.append(f"{fmt_time(g['first'], 0):<{in_len}.{in_len}} - {fmt_time(g['last'], 0):<{in_len}.{in_len}}")
+        if not args.nohostname:
+            cols.append(f"ip {len(g['ips']):>{ip_w}}")
+        print('  '.join(cols).rstrip())
+
+if args.group:
+    group_mode()
+    footer()
+    sys.exit(0)
+
 # ❌ --failed (lastb) : échecs de connexion, fin = début, durée (00:00)
 if args.failed:
-    def lastb_render(event, username, brand, client_ip, action):
-        start = ak.parse_created(event.get('created'))
-        if start is None:
-            # horodatage illisible (cas d'école) : ligne sans heure plutôt qu'un événement perdu
-            # (mêmes colonnes que last_line : -w sans troncature, -R sans la colonne IP)
-            cols = [f'{username:<8}' if args.fullnames else f'{username:<8.8}', f'{brand:<12.12}']
-            if not args.nohostname:
-                cols.append(f'{client_ip:<16}' if args.fullnames else f'{client_ip:<16.16}')
-            return ' '.join(cols + [str(event.get('created'))])
-        return last_line(username, brand, client_ip, start, start, 'normal')
     ak.list_events(cfg, flt, limit, args.date_min, args.date_max, args.full, hide=hide,
                    render=lastb_render, since=args.since, until=args.until, attempted=True)
     footer()
@@ -499,7 +614,9 @@ def identity(event):
 
 since_s = args.since.replace(microsecond=0) if args.since else None
 until_s = args.until.replace(microsecond=0) if args.until else None
-params = {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout']}
+# --with-failed : les échecs (login_failed) dans le même flux ; ni appariés ni liés aux sessions
+wanted = ('login', 'logout') + (('login_failed',) if args.with_failed else ())
+params = {'ordering': '-created', 'action': 'log', 'actions': list(wanted)}
 if cfg.page_size > 0:
     params['page_size'] = cfg.page_size
 seen = set()    # pk d'événements déjà lus (pages décalées : un événement relu est ignoré)
@@ -512,14 +629,15 @@ while not done:
     events, next_page = ak.fetch_event_page(cfg, params, page)
     for event in events:
         action = (ak.as_text(event.get('action')) or '').lower()
-        if action not in ('login', 'logout'):
+        if action not in wanted:
             continue
         if ak.already_seen(seen, event):
             continue
+        failed = action == 'login_failed'
         created = ak.parse_created(event.get('created'))
-        if created is None:
+        if created is None and (not failed or since_s or until_s):   # échec sans heure : ligne sans heure, comme --failed
             continue
-        created_s = created.replace(microsecond=0)   # bornes comparées à la seconde, comme last
+        created_s = created.replace(microsecond=0) if created else None   # bornes comparées à la seconde, comme last
         # tri -created : tous les suivants sont plus anciens → fin
         if since_s and created_s < since_s:
             done = True
@@ -530,17 +648,17 @@ while not done:
         if args.date_min and day < args.date_min:
             done = True
             break
-        username, brand, client_ip, _ = ak.event_fields(event)   # username en minuscules : affichage et filtres seulement
-        ident = identity(event)
+        username, brand, client_ip, _ = ak.event_fields(event, attempted=failed)   # username en minuscules : affichage et filtres seulement ; échec : nom saisi, comme --failed
+        ident = None if failed else identity(event)
         exact = ak.as_text(ak.newGet(event, 'user,username'))
         exact = 'None' if exact is None else exact   # nom exact : clé d'appariement (username est en minuscules)
         key = (exact, client_ip, brand)
         if action == 'logout':
             pending.setdefault(key, []).append(created)
             continue
-        end = pending[key].pop() if pending.get(key) else None
+        end = pending[key].pop() if pending.get(key) and not failed else None
         idx = None
-        if end is None and isinstance(event.get('user'), dict):
+        if end is None and not failed and isinstance(event.get('user'), dict):
             # un utilisateur = une identité (un seul compteur de sessions attribuées)
             unp = unpaired.setdefault(ident, Unpaired())
             unp.times.append(created)
@@ -551,17 +669,21 @@ while not done:
             continue
         if args.date_max and day > args.date_max:
             continue
-        if not ak.event_selected(flt, event, username, brand, client_ip, ak.as_text(event.get('action')) or ''):
+        # un échec n'a jamais d'email (utilisateur anonyme ou nom saisi) : -e/-E le voient sans email
+        if not ak.event_selected(flt, {**event, 'user': None} if failed else event, username, brand, client_ip, ak.as_text(event.get('action')) or ''):
             continue
         if hide and ak.event_hidden(cfg, username, brand):
             continue
-        if end is not None:
-            status = 'normal'
-        elif idx is not None and unp.decide(idx, ident):
-            status = 'still'
+        if failed:
+            print('! ' + lastb_render(event, username, brand, client_ip, action))
         else:
-            status = 'gone'
-        print(last_line(username, brand, client_ip, created, end, status))
+            if end is not None:
+                status = 'normal'
+            elif idx is not None and unp.decide(idx, ident):
+                status = 'still'
+            else:
+                status = 'gone'
+            print(('  ' if args.with_failed else '') + last_line(username, brand, client_ip, created, end, status))
         if args.full:
             print(json.dumps(event, indent=2))
         shown += 1

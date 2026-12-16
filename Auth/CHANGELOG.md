@@ -1,5 +1,12 @@
 # Changelog — Auth
 
+## last-authentik 3.10.0 — `--with-failed` (échecs mêlés) et `--group` (regroupement par utilisateur) — 2026-12-16
+
+- `-W`/`--with-failed` : mode last avec les échecs de connexion (`login_failed`) dans le même flux chronologique, une seule pagination. Ligne d'échec = ligne de `--failed` (mêmes colonnes, -F/--time-format/-R/-w) précédée de `! ` ; ligne de connexion précédée de deux espaces. `-n N` = N lignes au total (lecture arrêtée après la N-ième) ; filtres, bornes à la seconde, `--ip` canonique et pied comme le mode last. Les échecs ne participent ni à l'appariement ni aux sessions. `-e/-E` acceptés (les échecs n'ont pas d'email : `-e` ne garde que des connexions, `-E` laisse passer les échecs). Incompatible avec `--failed` et `-a`/`-A` (code 2). Sans l'option, sortie, code et requêtes inchangés.
+- `-G`/`--group` : une ligne par utilisateur (`ok N`, `ko N`, premier et dernier instant, `ip N` distinctes), tri par dernier instant ; seul = réussies, `--failed` = échecs, `--with-failed` = les deux. Sans appariement ni lecture des sessions ; respecte `--since`/`--until`/`--date-*` et `-n N`/`event_limit` (N derniers événements avant regroupement, lecture arrêtée après le N-ième ; comme `last -n N | uniq -c`). `-w` sans effet ; refusé avec `-f` et `-a`/`-A` (code 2).
+- `lastb_render` remonté au niveau du module (partagé par `--failed` et `--with-failed`), sans changement de comportement.
+- README : sections « Échecs mêlés » et « Regroupement par utilisateur », usage, codes de sortie, préfiltrage serveur.
+
 ## last-authentik 3.9.0 / authentik-ctl 1.3.1 — corrections de la 3e revue, pied de page sans arrêt réseau — 2026-12-16
 
 last-authentik 3.9.0 :
