@@ -23,6 +23,9 @@
 #   encoding       (-p)  encodage de la sortie lue
 #   nextcloud_url  (-n)  URL WebDAV Nextcloud, nom de fichier compris
 #   nextcloud_auth (-N)  login:motdepasse Nextcloud (le mot de passe peut contenir ':' et '%')
+#   nextcloud_prefix     (fichier seul, pas d'option) préfixe d'URL WebDAV : si nextcloud_url / -n n'est pas une URL
+#                        complète (http:// ou https://), l'URL visée est préfixe + '/' + chemin ; une URL complète
+#                        reste telle quelle ; le préfixe seul n'active pas Nextcloud
 #   even_empty     (-E)  booléen : mail même si la sortie est vide
 #   hide_command   (-c)  booléen : ne pas écrire la commande dans X-cronMuttCmd
 #   keep_subject   (-X)  booléen : pas de "*** " devant le sujet en cas d'échec
@@ -38,6 +41,7 @@ to = admin@example.com
 from = cron <cron@example.com>
 encoding = utf-8
 hide_command = false
+nextcloud_prefix = https://nc.example.com/remote.php/dav/files/bot/Backups/
 
 # cronMutt -C ~/.cronMuttrc:modeleA -e "backup.sh"
 [modeleA]
@@ -45,6 +49,12 @@ subject = backup srv1
 nextcloud_url = https://nc.example.com/remote.php/dav/files/bot/backup-srv1.txt
 # Mot de passe factice. Le fichier doit être en chmod 600, sinon cronMutt avertit sur stderr.
 nextcloud_auth = bot:p%ss:w0rd-factice
+
+# cronMutt -C ~/.cronMuttrc:modeleB -e "rapport.sh"   (dépôt sur <nextcloud_prefix>/srv2/rapport.txt)
+[modeleB]
+subject = rapport srv2
+nextcloud_url = srv2/rapport.txt
+nextcloud_auth = bot:mot-de-passe-factice
 
 # cronMutt -C ~/.cronMuttrc:silencieux -e "purge.sh"   (mail seulement en cas d'échec)
 [silencieux]

@@ -45,7 +45,10 @@ Pensé pour cron : au lieu du mail systématique de cron, cronMutt
     défauts internes < [default] < [section] < ligne de commande. Les clés sont
     les noms longs des options (subject, to, ok_to, reply_to, from, message_id,
     in_reply_to, command, content_type, encoding, nextcloud_url, nextcloud_auth,
-    even_empty, hide_command, keep_subject, tee, debug). Sans section demandée :
+    even_empty, hide_command, keep_subject, tee, debug), plus nextcloud_prefix
+    (fichier seul, sans option) : si -n / nextcloud_url n'est pas une URL complète
+    (http:// ou https://), l'URL visée est prefix + '/' + chemin ; une URL complète
+    reste telle quelle ; le préfixe seul n'active pas Nextcloud. Sans section demandée :
     [default] si le fichier en a une, sinon sa première section. Avec -C, fichier
     ou clé en erreur : code 123, rien n'est lancé ni envoyé.
   * sans -C, lit ~/.cronMuttrc s'il existe (même format, même règle de section) ;
@@ -71,8 +74,10 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.26.2"
+Version="0.27"
 ### Todo intercepter le keyboard interrupt
+# 0.27 clef nextcloud_prefix (fichier de configuration seul) : -n / nextcloud_url relatif = prefix + '/' + chemin ;
+#      URL complete (http:// ou https://) inchangee ; prefixe absent ou vide : comportement inchange
 # 0.26.2 sortie assemblée par join : += au niveau module est quadratique depuis Python 3.11 (300000 lignes bloquaient)
 # 0.26.1 securite : "clef inconnue" et "valeur booleenne invalide" ne recopient plus le nom de clef inconnu ni la valeur lus
 #      (section + numero de ligne, et "voulait-on dire <clef connue> ?") ; "clef en double" sans le nom de clef
@@ -184,6 +189,25 @@ def nextcloudFileName(webdavUrl):
         name=os.path.basename(unquote(urlsplit(webdavUrl).path).rstrip('/'))
     return(name if name and name not in ('.','..') else "cronMutt-output.txt")
 
+def nextcloudEffectiveUrl(webdavUrl,prefix):
+    """URL Nextcloud réellement visée, en tenant compte de nextcloud_prefix.
+
+    webdavUrl : valeur de -n / nextcloud_url (ou None)
+    prefix    : valeur de nextcloud_prefix (fichier de configuration seul), ou None
+
+    URL complète (http:// ou https://, casse indifférente) : gardée telle quelle,
+    le préfixe est ignoré. Sinon, si le préfixe est défini et non vide, le
+    résultat est préfixe + '/' + chemin avec exactement un '/' à la jonction
+    ('/' finaux du préfixe et initiaux du chemin retirés). Sans préfixe (absent
+    ou vide) ou sans URL : l'URL est rendue inchangée. Le préfixe seul n'active
+    pas Nextcloud : sans URL, None est rendu.
+    """
+    if webdavUrl is None or not prefix:
+        return(webdavUrl)
+    if re.match(r'https?://',webdavUrl,re.IGNORECASE):
+        return(webdavUrl)
+    return(prefix.rstrip('/')+'/'+webdavUrl.lstrip('/'))
+
 def sendMail(muttCommand,body):
     """Envoie le mail en passant le corps à mutt sur son stdin.
 
@@ -227,7 +251,8 @@ CONFIG_STRING_OPTIONS={'-s':'subject','-d':'to','-o':'ok_to','-r':'reply_to','-f
                        '-m':'message_id','-i':'in_reply_to','-e':'command','-t':'content_type',
                        '-p':'encoding','-n':'nextcloud_url','-N':'nextcloud_auth'}
 CONFIG_FLAG_OPTIONS={'-E':'even_empty','-c':'hide_command','-X':'keep_subject','-T':'tee','-D':'debug'}
-CONFIG_STRING_KEYS=set(CONFIG_STRING_OPTIONS.values())
+CONFIG_FILE_ONLY_STRING_KEYS={'nextcloud_prefix'}      # clefs du fichier de configuration sans option de ligne de commande
+CONFIG_STRING_KEYS=set(CONFIG_STRING_OPTIONS.values())|CONFIG_FILE_ONLY_STRING_KEYS
 CONFIG_BOOLEAN_KEYS=set(CONFIG_FLAG_OPTIONS.values())
 CONFIG_SECRET_KEY='nextcloud_auth'
 DEFAULT_CONFIG_FILE='~/.cronMuttrc'      # lu sans -C, s'il existe
@@ -447,6 +472,7 @@ def printUsage():
     print("     p:      code Page encoding (default: utf8 / ISO-8859–16) [encoding]")
     print("     T       mode tee affiche a l'ecran [tee]")
     print("     n:      url path avec nom de fichier webdav du nextcloud [nextcloud_url]")
+    print("             (ou chemin relatif a nextcloud_prefix du fichier de conf, sans option -)")
     print("     N:      login:password du nextcloud [nextcloud_auth]")
     print("     D       debug [debug]")
     print("     C:      fichier[:section] de configuration INI (cles = noms longs des options)")
@@ -573,6 +599,7 @@ hideCommandHeader=settings.get('hide_command',False)                       # -c
 outputEncoding=settings.get('encoding',"utf-8") # -p
 nextcloudUrl=settings.get('nextcloud_url')      # -n
 nextcloudCredentials=settings.get('nextcloud_auth')                        # -N
+nextcloudPrefix=settings.get('nextcloud_prefix')                           # fichier seul, pas d'option
 
 
 ################################################################################
@@ -585,7 +612,14 @@ if messageId is None:
     messageId=f'<{datetime.now().strftime("%Y%m%d%H%M%S")}.{os.getpid()}.{uuid.uuid4().hex[:12]}.cronMutt@{hostname}>'
 elif "<" not in messageId:
     messageId=f'<{messageId}>' if "@" in messageId else f'<{messageId}@{hostname}>'
-# Nextcloud : -n et -N vont ensemble ; un seul des deux compte comme un depot en echec
+# Nextcloud : URL effective (chemin relatif complete par nextcloud_prefix), utilisee partout ensuite :
+# depot, nom de la piece jointe, messages. Le prefixe seul n'active rien.
+nextcloudUrl=nextcloudEffectiveUrl(nextcloudUrl,nextcloudPrefix)
+# nextcloud_auth venu du FICHIER sans aucune URL : usage normal (auth dans [default], -n seulement pour certaines
+# taches) = pas de depot, ni message ni echec. Un -N de la ligne de commande sans URL reste un -n/-N incomplet.
+if nextcloudUrl is None and nextcloudCredentials is not None and 'nextcloud_auth' not in commandLineSettings:
+    nextcloudCredentials=None
+# -n et -N vont ensemble ; un seul des deux compte comme un depot en echec
 nextcloudEnabled=nextcloudUrl is not None and nextcloudCredentials is not None
 nextcloudIncomplete=(nextcloudUrl is None) != (nextcloudCredentials is None)
 if nextcloudIncomplete:

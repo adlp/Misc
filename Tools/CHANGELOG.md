@@ -1,5 +1,23 @@
 # Changelog — Tools
 
+## cronMutt 0.27 — clef nextcloud_prefix (chemins Nextcloud relatifs) — 2026-12-16
+
+- **Nouveau** : clef `nextcloud_prefix`, dans le fichier de configuration seulement (pas d'option de ligne de
+  commande), dans `[default]` et/ou une section (même priorité que les autres clefs : section > `[default]`). Quand
+  `-n` / `nextcloud_url` n'est pas une URL complète, l'URL visée est `préfixe/chemin`, avec un seul `/` à la jonction.
+  Exemple : préfixe `https://cloud.ex.org/remote.php/dav/files/moi/Backups/` et `-n serveurA/rapport.txt` ⇒
+  `https://cloud.ex.org/remote.php/dav/files/moi/Backups/serveurA/rapport.txt`.
+- **Compatibilité** : une URL complète (`http://` ou `https://`, casse indifférente) est gardée telle quelle et le
+  préfixe est ignoré ; préfixe absent ou vide : comportement inchangé.
+- Le préfixe seul n'active pas Nextcloud (aucun dépôt) ; la règle « `-n` et `-N` vont ensemble » reste celle de l'URL.
+- L'URL effective est calculée après la fusion des couches et sert partout : dépôt (PUT), nom de la pièce jointe en
+  cas d'échec, messages. Le préfixe n'est affiché qu'en debug.
+- **Correctif** : `nextcloud_auth` venu du fichier de configuration, sans aucune URL (ni `-n` ni `nextcloud_url`), ne
+  déclenche plus « -n et -N vont ensemble » ni « **Output non sauvé** » : pas de dépôt, aucun message, comme sans
+  Nextcloud. Inchangés : `-N` en ligne de commande sans URL, et URL sans auth, restent « incomplet ».
+- `-h` : ligne `-n` complétée ; docstring du module à jour. `cronMuttrc.example` : `nextcloud_prefix` et section
+  utilisant un `nextcloud_url` relatif.
+
 ## cronMutt 0.26.2 — performance : grosse sortie assemblée par join — 2026-12-16
 
 - **Correctif** : une sortie de centaines de milliers de lignes était quasi bloquante sous Python 3.11+, car la

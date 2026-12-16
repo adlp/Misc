@@ -5,7 +5,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | Outil | Langage | Version | Description |
 |---|---|---|---|
 | `checkssl` | bash | 1.5 | État d'un certificat TLS (serveur ou fichier) et jours restants avant expiration |
-| `cronMutt` | Python 3 | 0.26.2 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
+| `cronMutt` | Python 3 | 0.27 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
@@ -68,13 +68,25 @@ fil. cronMutt rend le code retour de la commande (128+signal si elle est tuée p
 | `-t type` | `content_type=text/<type>` (ex. `html`) | `text/plain` |
 | `-p encodage` | Encodage de la sortie lue (octets invalides remplacés) | `utf-8` |
 | `-T` | Mode tee : affiche aussi la sortie à l'écran (stderr préfixé `[STDERR]:`) | actif si stdin est un terminal |
-| `-n url` | URL WebDAV Nextcloud, nom de fichier compris, où déposer la sortie | — |
+| `-n url` | URL WebDAV Nextcloud, nom de fichier compris, où déposer la sortie (ou chemin relatif à `nextcloud_prefix` du fichier de configuration) | — |
 | `-N login:motdepasse` | Identifiants Nextcloud (le mot de passe peut contenir `:`) | — |
 | `-D` | Debug | — |
 | `-C fichier[:section]` | Lit les options dans un fichier INI, voir « Fichier de configuration » | `~/.cronMuttrc` s'il existe |
 | `-V` / `-h`, `--help` | Version / aide | — |
 
-`-n` et `-N` vont ensemble : un seul des deux ⇒ avertissement sur stderr, traité comme un dépôt en échec.
+`-n` et `-N` vont ensemble : un seul des deux ⇒ avertissement sur stderr, traité comme un dépôt en échec. Exception :
+un `nextcloud_auth` venu du **fichier de configuration** (n'importe quelle couche) sans aucune URL (ni `-n` ni
+`nextcloud_url`) n'est pas une erreur : pas de dépôt, aucun message, comportement exactement comme sans Nextcloud. On
+peut ainsi mettre l'auth dans `[default]` et ne donner `-n` que pour certaines tâches. Un `-N` de la ligne de commande
+sans URL, ou une URL sans auth (nulle part), reste incomplet (message, mail de secours).
+
+**Préfixe Nextcloud** (`nextcloud_prefix`, clef du fichier de configuration seulement, pas d'option) : quand `-n`
+(ou `nextcloud_url`) n'est **pas une URL complète**, l'URL visée est `préfixe/chemin`, avec exactement un `/` à la
+jonction (les `/` finaux du préfixe et initiaux du chemin sont retirés). Une URL complète (commence par `http://` ou
+`https://`, casse indifférente) est gardée telle quelle et le préfixe est ignoré : les crons existants ne changent pas.
+Préfixe absent ou vide : `-n` est utilisé tel quel. Le préfixe seul n'active pas Nextcloud (aucun dépôt) : la règle
+« `-n` et `-N` vont ensemble » porte sur l'URL, pas sur le préfixe. L'URL effective sert partout : dépôt, nom de la
+pièce jointe en cas d'échec, messages. Le préfixe n'est affiché qu'en debug (`-D`, via `Depose sur nc <url>`).
 
 ### Fichier de configuration (`-C fichier[:section]`, ou `~/.cronMuttrc`)
 
@@ -114,13 +126,15 @@ Un drapeau de la ligne de commande (`-E`, `-c`, `-X`, `-T`, `-D`) force `true` ;
 | `encoding` | `-p` | texte |
 | `nextcloud_url` | `-n` | texte |
 | `nextcloud_auth` | `-N` | texte (`login:motdepasse`) |
+| `nextcloud_prefix` | — (fichier seul) | texte : préfixe d'URL WebDAV, complète un `-n` / `nextcloud_url` relatif |
 | `even_empty` | `-E` | booléen |
 | `hide_command` | `-c` | booléen |
 | `keep_subject` | `-X` | booléen |
 | `tee` | `-T` | booléen : absent = détection automatique (stdin sur un terminal), `true`/`false` forcent la valeur |
 | `debug` | `-D` | booléen |
 
-Booléens : `true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`. `-h`, `-V` et `-C` n'ont pas de clef.
+Booléens : `true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`. `-h`, `-V` et `-C` n'ont pas de clef ; `nextcloud_prefix`
+est la seule clef sans option.
 
 **Erreurs avec `-C`** : fichier absent ou illisible, erreur de syntaxe INI, section demandée absente (sauf `default`),
 clef inconnue dans `[default]` ou dans la section appliquée, booléen invalide. cronMutt écrit `cronMutt: …` sur stderr
@@ -185,6 +199,10 @@ Si `mutt` est introuvable, cronMutt le dit sur stderr ; son code retour reste ce
 
 # sortie toujours déposée sur Nextcloud, mail seulement en cas d'échec
 0 4 * * * cronMutt -s "rapport" -o no -n https://nc.example.com/remote.php/dav/files/bot/rapport.txt -N bot:secret -e "rapport.sh"
+
+# préfixe dans ~/.cronMuttrc : nextcloud_prefix = https://nc.example.com/remote.php/dav/files/bot/Backups/
+# -n relatif : dépôt sur https://nc.example.com/remote.php/dav/files/bot/Backups/srv1/rapport.txt
+0 4 * * * cronMutt -s "rapport srv1" -o no -n srv1/rapport.txt -N bot:secret -e "rapport.sh"
 
 # mode pipe
 df -h | cronMutt -s "disques" -d admin@example.com
