@@ -1,5 +1,12 @@
 # Changelog — Auth
 
+## authentik-ctl 1.4.1 / last-authentik 3.10.1 — connexion réutilisée, utilisateurs lus en lot — 2026-12-16
+
+- Une connexion (TCP + TLS) par exécution au lieu d'une par requête : `requests.Session` par fil (keep-alive), fermées à la sortie ; un `GET` dont la connexion réutilisée a été coupée sans réponse est refait une fois sur une connexion neuve (jamais un délai dépassé, un refus, DNS/TLS) ; un `DELETE`/`PATCH` n'est jamais rejoué ; aucun cookie mémorisé, messages d'erreur réseau inchangés.
+- `authentik-ctl sessions` (`-G` compris) et mode last de `last-authentik` : noms et emails lus en lot avant l'affichage : une page de la liste des utilisateurs quand l'annuaire est petit (`pagination.count` ≤ max(200, 4 × utilisateurs nécessaires)), sinon `users/<pk>/` 8 à la fois ; un pk absent de la liste, une liste refusée ou illisible : lecture individuelle, comme avant. Avec `-l N` : tranches de max(N, 8) noms. Sortie identique ; une erreur réseau ou un Ctrl-C pendant cette lecture ne laisse plus de lignes déjà affichées.
+- Mesure (faux serveur, 45 sessions, 22 utilisateurs, 50 ms par connexion et 30 ms par requête) : `sessions` 2,2 s → 0,35 s (24 requêtes et 24 connexions → 3 requêtes et 1 connexion).
+- README : sous-section « Performances ».
+
 ## authentik-ctl 1.4.0 — `sessions` : toutes les sessions actives, regroupement ; docs de la 3e revue — 2026-12-16
 
 authentik-ctl 1.4.0 :

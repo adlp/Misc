@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "3.10.0"
+__version__ = "3.10.1"
 
 # sortie dans un tube fermé (`| head`) : fin silencieuse comme les outils Unix (Linux) ;
 # Ctrl-C : « Interrompu. », code 130, sans trace
@@ -561,9 +561,10 @@ class Active:
         if kind == 'pk':
             mine = [s for s in self.sessions if s.get('user') == value]
         else:
-            # événement sans pk : nom lu sur query_users (une requête par utilisateur des sessions), casse comprise
+            # événement sans pk : nom lu sur query_users (en lot, voir prefetch_users), casse comprise
             if self.by_name is None:
                 self.by_name = {}
+                ak.prefetch_session_users(cfg, self.sessions)   # noms lus en lot, pas un par un
                 for s in self.sessions:
                     self.by_name.setdefault(ak.session_names(cfg, s)[0], []).append(s)
             mine = self.by_name.get(value, [])

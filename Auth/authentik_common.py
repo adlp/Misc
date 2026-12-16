@@ -1,10 +1,14 @@
 # Module commun à last-authentik et authentik-ctl (doit rester à côté des scripts).
 # Pas d'état global caché : la configuration et les caches vivent dans un objet Config.
 
+import atexit
+import collections
 import configparser
 import contextlib
+import http.cookiejar
 import math
 import signal
+import threading
 import warnings
 # requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
 # RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
@@ -270,9 +274,74 @@ def _sigpipe_ignored():
     finally:
         signal.signal(signal.SIGPIPE, previous)
 
-def _http(method, url, **kwargs):
+_session_lock = threading.Lock()
+
+def _session(cfg):
+    """requests.Session du fil courant : les requêtes d'une exécution partagent leurs connexions
+    (keep-alive : une seule connexion TCP+TLS au lieu d'une par requête). Une Session par fil (celle
+    de requests ne garantit pas l'usage concurrent) ; créées à la demande, fermées à la sortie du
+    programme (atexit : aucun ResourceWarning). Comme requests.request avant elle : aucune relance
+    (adaptateur par défaut, max_retries=0 : un DELETE ou un PATCH n'est jamais rejoué ; seul un GET dont
+    la connexion réutilisée a été coupée est refait une fois, voir _request), cookies
+    jamais mémorisés (chaque requête ne porte que ses en-têtes), proxies et variables d'environnement
+    lus à chaque requête."""
+    local = cfg.__dict__.setdefault('http_local', threading.local())
+    session = getattr(local, 'session', None)
+    if session is None:
+        session = requests.Session()
+        session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        with _session_lock:
+            opened = cfg.__dict__.setdefault('http_sessions', [])
+            if not opened:
+                atexit.register(_close_sessions, opened)
+            opened.append(session)
+        local.session = session
+    return session
+
+def _close_sessions(sessions):
+    for session in sessions:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+def _connection_dropped(e):
+    """True si e est une coupure de connexion SANS réponse (RemoteDisconnected, ConnectionResetError,
+    BrokenPipeError, ProtocolError « Connection aborted »), typiquement une connexion réutilisée que
+    le serveur ou un proxy a fermée entre-temps. Jamais un délai dépassé, un refus, le DNS, le TLS
+    ni un proxy en erreur."""
+    if not isinstance(e, requests.exceptions.ConnectionError):
+        return False
+    if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.SSLError,
+                      requests.exceptions.ProxyError)):
+        return False
+    chain = _exception_chain(e)
+    if any(isinstance(x, (socket.timeout, TimeoutError, ssl.SSLError, socket.gaierror,
+                          ConnectionRefusedError)) for x in chain):
+        return False
+    return any(type(x).__name__ in ('RemoteDisconnected', 'ProtocolError')
+               or isinstance(x, (ConnectionResetError, BrokenPipeError)) for x in chain)
+
+def _request(cfg, method, url, **kwargs):
+    session = _session(cfg)
+    try:
+        return session.request(method, url, **kwargs)
+    except requests.exceptions.ConnectionError as e:
+        # Keep-alive : le serveur ou un proxy a pu fermer la connexion réutilisée (keepalive_timeout
+        # dépassé) au moment où on s'en servait. Un GET sans effet de bord est refait UNE fois sur une
+        # connexion neuve (pool vidé) ; DELETE, PATCH et autres ne sont jamais rejoués.
+        if str(method).upper() != 'GET' or not _connection_dropped(e):
+            raise
+        session.close()
+        return session.request(method, url, **kwargs)
+
+def _http(cfg, method, url, **kwargs):
+    if threading.current_thread() is not threading.main_thread():
+        # signal.signal n'existe que dans le fil principal : SIGPIPE est déjà ignoré par lui pendant
+        # la lecture parallèle (prefetch_users), la disposition d'un signal étant celle du processus
+        return _request(cfg, method, url, **kwargs)
     with _sigpipe_ignored():
-        return requests.request(method, url, **kwargs)
+        return _request(cfg, method, url, **kwargs)
 
 def _exception_chain(e):
     """Exceptions de la chaîne d'une erreur de requests, de la plus externe à la plus profonde :
@@ -381,7 +450,7 @@ def api_get(cfg, path, params=None, soft=False, step=None):
     """GET JSON sur l'API. Erreur réseau : code 3 (step : étape nommée dans le message, voir
     describe_network_error). HTTP ≠ 200 ou réponse non JSON : code 5, ou None si soft (l'appelant se débrouille)."""
     try:
-        response = _http('GET', f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
+        response = _http(cfg, 'GET', f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
         _network_error(cfg, e, step)
     if response.status_code != 200:
@@ -401,7 +470,7 @@ def api_request(cfg, method, path, json=None, params=None, step=None):
     """Requête brute (réponse rendue telle quelle) ; erreur réseau : code 3.
     json : corps JSON (Content-Type posé par requests) ; params : paramètres d'URL."""
     try:
-        return _http(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
+        return _http(cfg, method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout)
     except requests.RequestException as e:
         _network_error(cfg, e, step)
 
@@ -409,7 +478,7 @@ def api_try(cfg, method, path, json=None, params=None):
     """Comme api_request, sans arrêt sur erreur réseau : (réponse, None) ou (None, exception).
     Pour une requête dont l'effet doit être vérifié après une erreur (PATCH d'un compte)."""
     try:
-        return _http(method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout), None
+        return _http(cfg, method, f"{cfg.url}{path}", params=params, json=json, headers=cfg.headers, timeout=cfg.timeout), None
     except requests.RequestException as e:
         return None, e
 
@@ -461,23 +530,157 @@ def user_info(cfg, pk):
     """Utilisateur (dict) d'après son pk, mis en cache ; {} si illisible (affiché #pk). Avertissement
     unique « utilisateurs illisibles » seulement si le serveur refuse le jeton (HTTP 401 ou 403)."""
     if pk not in cfg.users_cache:
-        d = None
-        if pk is not None:
+        if pk is None:
+            cfg.users_cache[pk] = {}
+        else:
             r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/", step="lecture d'un utilisateur")
-            if r.status_code == 200:
-                try:
-                    d = r.json()
-                except ValueError:
-                    pass
-            elif r.status_code in (401, 403) and not cfg.users_warned:
-                # droits du jeton : avertissement unique ; un autre échec (404 d'un compte supprimé…)
-                # ne concerne que ce compte, affiché #pk sans avertissement
-                print(f"Avertissement : utilisateurs illisibles via {cfg.query_users} (droits du jeton ?), affichés #pk", file=sys.stderr)
-                cfg.users_warned = True
-        if not isinstance(d, dict):
-            d = {}
-        cfg.users_cache[pk] = d
+            _store_user(cfg, pk, r)
     return cfg.users_cache[pk]
+
+def _store_user(cfg, pk, r):
+    """Range dans le cache la réponse r de GET users/<pk>/ ({} si illisible). Avertissement unique
+    seulement si le serveur refuse le jeton (HTTP 401 ou 403)."""
+    d = None
+    if r.status_code == 200:
+        try:
+            d = r.json()
+        except ValueError:
+            pass
+    elif r.status_code in (401, 403) and not cfg.users_warned:
+        # droits du jeton : avertissement unique ; un autre échec (404 d'un compte supprimé…)
+        # ne concerne que ce compte, affiché #pk sans avertissement
+        print(f"Avertissement : utilisateurs illisibles via {cfg.query_users} (droits du jeton ?), affichés #pk", file=sys.stderr)
+        cfg.users_warned = True
+    if not isinstance(d, dict):
+        d = {}
+    cfg.users_cache[pk] = d
+
+# Lecture des utilisateurs en lot. Une liste de sessions nomme un utilisateur par session : lire
+# `users/<pk>/` un par un, en série, coûte un aller-retour réseau par utilisateur distinct.
+# prefetch_users remplit le cache d'avance : d'abord par la liste des utilisateurs (peu de pages)
+# quand l'annuaire est petit, sinon (et pour ce que la liste ne donne pas) par des lectures
+# individuelles, 8 à la fois. Ce que ni l'une ni l'autre ne remplit est lu à la demande par user_info.
+PREFETCH_MIN_DIRECTORY = 3      # à partir de ce nombre d'utilisateurs : lecture de la liste d'abord
+PREFETCH_DIRECTORY_FLOOR = 200  # liste lue si son nombre d'utilisateurs ≤ max(200, 4 × utilisateurs nécessaires)
+PREFETCH_WORKERS = 8            # lectures individuelles simultanées
+
+def _parallel_results(fn, items, workers):
+    """Applique fn à chaque élément dans `workers` fils démons ; rend (valeur, exception) de chacun,
+    DANS L'ORDRE de `items`, à mesure qu'ils sont prêts. Aucun fil ne touche à la sortie ni n'arrête
+    le programme (sys.exit n'y terminerait que le fil) : l'exception d'un fil est rendue à l'appelant,
+    qui décide. Sortie anticipée (erreur, Ctrl-C : SystemExit dans l'appelant) : les tâches non
+    démarrées sont abandonnées et rien n'attend les fils (démons : ils ne retiennent pas la sortie
+    du programme)."""
+    todo = collections.deque(range(len(items)))   # popleft : atomique
+    results = [None] * len(items)
+    ready = [threading.Event() for _ in items]
+    stop = threading.Event()
+    def work():
+        while not stop.is_set():
+            try:
+                i = todo.popleft()
+            except IndexError:
+                return
+            try:
+                results[i] = (fn(items[i]), None)
+            except BaseException as e:   # rien ne doit rester sans réponse : l'appelant attend chaque élément
+                results[i] = (None, e)
+            ready[i].set()
+    for _ in range(min(workers, len(items))):
+        threading.Thread(target=work, daemon=True).start()
+    try:
+        for i in range(len(items)):
+            ready[i].wait()
+            yield results[i]
+    finally:
+        stop.set()
+
+def _directory_users(cfg, wanted):
+    """Utilisateurs de la liste `query_users` dont le pk est dans `wanted` : {pk: dict}, ou {} si la
+    liste n'est pas utilisable (HTTP ≠ 200 dont 401 et 403, non JSON, forme inattendue, annuaire trop
+    grand : count > max(200, 4 × len(wanted))). Pages lues jusqu'à avoir tout trouvé ; une page
+    illisible après la première arrête la lecture, ce qui manque est lu individuellement.
+    `include_groups=false` : sans les groupes de chaque compte (paramètre inconnu : ignoré par le serveur)."""
+    found = {}
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    page, tried = 1, set()
+    while page and page not in tried and len(found) < len(wanted):
+        tried.add(page)
+        r, err = api_try(cfg, 'GET', cfg.query_users, params={**sparams, 'include_groups': 'false', 'page': page})
+        if r is None:
+            _network_error(cfg, err, "lecture d'un utilisateur")
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        lp = list_page(data)
+        if lp is None:
+            break
+        if page == 1:
+            count = data['pagination'].get('count') if isinstance(data.get('pagination'), dict) else None
+            if not isinstance(count, int) or isinstance(count, bool) or count > max(PREFETCH_DIRECTORY_FLOOR, 4 * len(wanted)):
+                return {}
+        for u in lp[0]:
+            pk = u.get('pk')
+            try:
+                if pk in wanted and pk not in found:
+                    found[pk] = u
+            except TypeError:   # pk illisible (liste, objet)
+                pass
+        page = lp[1]
+    return found
+
+def prefetch_users(cfg, pks):
+    """Remplit cfg.users_cache pour les pk donnés pas encore connus (même contenu que user_info : un
+    compte illisible y est {}, affiché #pk). Aucun effet visible hors du cache et de l'avertissement
+    unique « utilisateurs illisibles » (HTTP 401/403 d'une lecture individuelle, donné dans l'ordre des
+    pk, comme en série). Erreur réseau : code 3, étape « lecture d'un utilisateur ». À appeler dans le
+    fil principal. Moins de deux pk à lire : rien (user_info les lira à la demande)."""
+    needed = []
+    for pk in pks:
+        try:
+            if pk is not None and pk not in cfg.users_cache and pk not in needed:
+                needed.append(pk)
+        except TypeError:   # pk non hachable : user_info le dira
+            pass
+    if len(needed) < 2:
+        return
+    with _sigpipe_ignored():   # processus entier : les fils n'y touchent pas (voir _http)
+        if len(needed) >= PREFETCH_MIN_DIRECTORY:
+            for pk, user in _directory_users(cfg, set(needed)).items():
+                cfg.users_cache[pk] = user
+            needed = [pk for pk in needed if pk not in cfg.users_cache]
+        if len(needed) < 2:
+            return
+        def read(pk):
+            return _http(cfg, 'GET', f"{cfg.url}{cfg.query_users}{pk}/", headers=cfg.headers, timeout=cfg.timeout)
+        for pk, (r, err) in zip(needed, _parallel_results(read, needed, PREFETCH_WORKERS)):
+            if isinstance(err, requests.RequestException):
+                _network_error(cfg, err, "lecture d'un utilisateur")
+            if err is not None:
+                raise err
+            _store_user(cfg, pk, r)
+
+def prefetch_session_users(cfg, sessions, start=0, ahead=None):
+    """prefetch_users pour les utilisateurs de sessions[start:]. ahead : nombre maximal d'utilisateurs
+    distincts (pas encore connus) lus d'un coup, None = tous. Rend l'indice de la première session
+    dont l'utilisateur n'a pas été lu d'avance (len(sessions) si toutes le sont)."""
+    pks, end = [], len(sessions)
+    for i in range(start, len(sessions)):
+        pk = sessions[i].get('user')
+        try:
+            if pk is None or pk in cfg.users_cache or pk in pks:
+                continue
+        except TypeError:
+            continue
+        if ahead is not None and len(pks) >= ahead:
+            end = i
+            break
+        pks.append(pk)
+    prefetch_users(cfg, pks)
+    return end
 
 def session_names(cfg, sess):
     """(nom d'utilisateur, email en minuscules, ip) d'une session."""
@@ -605,9 +808,15 @@ def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=
     hidden = hidden_users(cfg) if hide else ()
     now = datetime.now(timezone.utc)
     rows = []
-    for sess in sessions:
-        if not expired and session_expired(sess, now):
-            continue
+    retained = [s for s in sessions if expired or not session_expired(s, now)]
+    # noms lus d'avance, en lot (prefetch_users) : tous d'un coup ; avec une limite (sans regroupement),
+    # par tranches de max(limite, 8) utilisateurs, pour ne pas lire tout l'annuaire quand les
+    # premières lignes suffisent
+    ahead = max(limit, 8) if limit and not group else None
+    covered = 0
+    for pos, sess in enumerate(retained):
+        if pos >= covered:
+            covered = prefetch_session_users(cfg, retained, pos, ahead)
         username, email, ip = session_names(cfg, sess)
         if username.lower() in hidden:
             continue
