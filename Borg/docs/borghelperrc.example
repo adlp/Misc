@@ -92,9 +92,10 @@ BORG_PASSPHRASE = change-moi-une-vraie-passphrase-longue
 ;BKP_PULL = direct
 ; En direct, BORG_RSH du rc (section ou [DEFAULT]) part au client dans la commande et en --rsh, visible dans ps des deux
 ; machines (sendenv compris) : aucun secret dedans ; un BORG_RSH de [DEFAULT] qui est l'identité de CE serveur (ssh -i
-; /root/.ssh/id_depot) part aussi au client — le poser dans les sections qui en ont besoin. BORG_RSH + SSH_REPO_HOSTKEY : refusé.
-; Dépôt VU PAR LE BORG DU CLIENT (URL ssh joignable depuis le client, sans identifiants : refusés en direct, comme un « @ » ou
-; un « = » dans le chemin). C'est le
+; /root/.ssh/id_depot) part aussi au client — le poser dans les sections qui en ont besoin. BORG_RSH + SSH_REPO_HOSTKEY :
+; SSH_REPO_HOSTKEY gagne (BORG_RSH construit, épinglé ; celui du rc est ignoré pour ce Bkp, avec un [WARN]).
+; Dépôt VU PAR LE BORG DU CLIENT (URL ssh joignable depuis le client, de préférence sans identifiants : un SSH_REPO à
+; identifiants ou non ssh est accepté avec un [WARN] : visible dans ps des deux machines, masqué partout ailleurs). C'est le
 ; MÊME dépôt que BORG_REPO ci-dessus, vu du client : ici le dépôt /srv/backups/mon-serveur est sur CE serveur
 ; (backup-srv.example.org) ; dépôt sur une autre machine : BORG_REPO = la même URL ssh, vue d'ici :
 ;SSH_REPO = ssh://borg@backup-srv.example.org/srv/backups/mon-serveur

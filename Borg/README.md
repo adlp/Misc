@@ -370,22 +370,24 @@ SER_LOGIN        = root
   1.0.217 : `BatchMode`, `ConnectTimeout=30`, `ServerAlive*`), **sans `-R`**.
 - **`BORG_REPO` du client** = `SSH_REPO`, TOUJOURS dans la commande distante (`exec env BORG_REPO=<valeur citée> … <BORG_EXE> create
   …`), en `SSH_ENV = sendenv` aussi (comme les valeurs construites de la 1.0.216 : un `AcceptEnv` qui ne l'accepte pas ne le perd
-  pas), et dans l'environnement transmis (`SendEnv`) comme avant. Visible dans `ps` des deux machines, donc refusé en `direct` :
-  `SSH_REPO` à identifiants possibles ou de forme non ssh — `ssh://u:mdp@…`, `u:mdp@h:/r`, `sftp://…`, borg 2, et aussi un `@` ou
-  un `=` DANS LE CHEMIN (`ssh://borg@depot/srv/root@srv1`, `borg@depot:/srv/a=b` : forme prise pour des identifiants) ; formes
-  acceptées : `ssh://[user@]hôte[:port]/chemin`, scp `[user@]hôte:/chemin`, chemin local ; à marqueur `{…}` ou à caractère de
-  contrôle (plusieurs lignes, tabulation) : refusé (comme la 1.0.216) ; chemin local (`/srv/…`) : accepté avec un `[WARN]` (le borg
-  du CLIENT écrit sur SON disque).
+  pas), et dans l'environnement transmis (`SendEnv`) comme avant. Visible dans `ps` des deux machines : un `SSH_REPO` à
+  identifiants possibles ou de forme non ssh — `ssh://u:mdp@…`, `u:mdp@h:/r`, `sftp://…`, `s3:…`, rclone, borg 2, et aussi un `@` ou
+  un `=` DANS LE CHEMIN (`ssh://borg@depot/srv/root@srv1`, `borg@depot:/srv/a=b` : forme prise pour des identifiants) — est ACCEPTÉ
+  avec un `[WARN]` par nick et par Bkp (1.0.233, décision de l'utilisateur ; avant : refusé) qui dit le schéma seul, jamais la
+  valeur ni le mot de passe ; formes sans avertissement : `ssh://[user@]hôte[:port]/chemin`, scp `[user@]hôte:/chemin` ; à marqueur
+  `{…}` ou à caractère de contrôle (plusieurs lignes, tabulation) : refusé (comme la 1.0.216) ; chemin local (`/srv/…`) : accepté avec
+  un `[WARN]` (le borg du CLIENT écrit sur SON disque).
 - **Clé à commande forcée côté client** : en `direct`, la commande distante commence TOUJOURS par `exec env …` (`sendenv` compris,
   contrairement au tunnel sans `SSH_REPO_USER`) — une commande forcée qui n'accepte que `borg …` la refuse ; une commande qui
   exécute `SSH_ORIGINAL_COMMAND` par un shell la garde (voir la 1.0.216).
 - **`BORG_RSH` du client** : celui du rc s'il est non vide (section du nick ou `[DEFAULT]` ; `BORG_RSH =` vide = absente ; revue 1,
   décision de l'utilisateur : comme le construit, dans la commande distante `exec env` ET en `--rsh` de `borg create`, en `sendenv`
-  comme en `commande` — un `AcceptEnv` qui le refuse ne le perd pas ; rien construit ; posé avec `SSH_REPO_HOSTKEY` : refus).
+  comme en `commande` — un `AcceptEnv` qui le refuse ne le perd pas ; rien construit ; posé avec `SSH_REPO_HOSTKEY` : IGNORÉ pour ce
+  Bkp, `SSH_REPO_HOSTKEY` gagne — `[WARN]`, 1.0.233 ; avant : refus).
   **Visible dans `ps`** des deux machines (argv, `sendenv` compris) : aucun secret dedans (`sshpass -p …` interdit). Un `BORG_RSH`
   de `[DEFAULT]` — souvent l'identité de CE serveur pour joindre ses dépôts (`ssh -i /root/.ssh/id_depot`) — part aussi au client
-  en `--rsh` : le poser dans les sections qui en ont besoin, pas dans `[DEFAULT]`, si ce n'est pas celui du client. Sinon,
-  si `SSH_REPO_HOSTKEY` est posée : construit comme en 1.0.216
+  en `--rsh` : le poser dans les sections qui en ont besoin, pas dans `[DEFAULT]`, si ce n'est pas celui du client (avec
+  `SSH_REPO_HOSTKEY`, il est ignoré pour ce Bkp). Si `SSH_REPO_HOSTKEY` est posée (elle prime sur le `BORG_RSH` du rc) : construit comme en 1.0.216
   (`ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o
   HostKeyAlias=borghelper-<nick> -o KnownHostsCommand=… [-o IdentitiesOnly=yes -i <SSH_REPO_KEY>]`, dans la commande distante et
   en `--rsh` de `borg create` ; OpenSSH ≥ 8.5 sur le client), clés de `SSH_REPO_HOSTKEY` seulement (jamais `/etc/ssh` : aucun
@@ -403,12 +405,9 @@ SER_LOGIN        = root
   de la dernière archive) : `BKP_PULL inconnu (« … » ; attendu : tunnel ou direct)` ; `BKP_PULL = direct avec SSH_REMFO : conflit
   (direct = sans tunnel -R) — retirer SSH_REMFO, ou BKP_PULL = tunnel` ; `BKP_PULL = direct sans SSH_REPO (dépôt joint par le borg
   du client) — poser SSH_REPO = ssh://…` ; `BKP_PULL = tunnel sans SSH_REMFO (tunnel inverse -R) — poser SSH_REMFO, ou BKP_PULL =
-  direct` ; clé `bkp_pull` (autre casse) ; `SSH_REPO refusé en direct (<schéma>…) : identifiants possibles (« @ » ou « = » dans le
-  chemin compris) ou forme non ssh — il passerait dans la commande, visible dans ps ; utiliser ssh://utilisateur@hôte/chemin et une
-  clé ssh` (la valeur n'est jamais affichée) ; `SSH_REPO à marqueur {…} ou sur plusieurs lignes — dépôt du client inconnu` (aussi
-  une tabulation) ; `BORG_RSH du rc et SSH_REPO_HOSTKEY : choisir l'un — retirer BORG_RSH de [DEFAULT] et le poser dans les sections
-  qui en ont besoin, ou retirer SSH_REPO_HOSTKEY` (jamais `BORG_RSH =` vide dans la section : un `BORG_RSH` vide est passé tel quel
-  aux borg de CE serveur — Index, lectures, Prune — qui échouent) ; en `direct` épinglé : `clé d'hôte du dépôt mal
+  direct` ; clé `bkp_pull` (autre casse) ; `SSH_REPO à marqueur {…} ou sur plusieurs lignes — dépôt du client inconnu` (aussi
+  une tabulation) ; jamais `BORG_RSH =` vide dans la section pour « l'ôter » : un `BORG_RSH` vide est passé tel quel aux borg de CE
+  serveur — Index, lectures, Prune — qui échouent (il est tenu pour absent par le Bkp tiré) ; en `direct` épinglé : `clé d'hôte du dépôt mal
   formée (SSH_REPO_HOSTKEY)`, `SSH_REPO_KEY contient « % » ou « ${ » …`. Une `BKP_PULL` refusée l'est avant `SSH_ENV` (une
   `SSH_ENV` inconnue n'est dite qu'avec une `BKP_PULL` valide). Message de conflit `direct` + `SSH_REMFO` : « … retirer SSH_REMFO
   (ou la vider dans la section si elle vient de [DEFAULT]) … ». « % » mal formé dans `BKP_PULL` : `rc illisible`, code 2, rien lancé.
@@ -416,6 +415,81 @@ SER_LOGIN        = root
 - Mesuré au bac (borg 1.2.6, OpenSSH 8.9) : vrai sshd de test servant le dépôt en `borg serve --restrict-to-path`, ssh du pull
   simulé (exécution locale), vrai ssh et vrai borg côté client — archives créées en `sendenv` épinglé, `commande` sans `BORG_RSH`,
   `sendenv` sans `BORG_RSH`, `sendenv` avec `BORG_RSH` du rc (perdu par l'environnement, reçu par la commande et `--rsh`) ; clé épinglée étrangère : « Host key verification failed. », échec.
+
+### Bkp tiré : comment remplir `SSH_REPO`, `SSH_REPO_KEY`, `SSH_REPO_HOSTKEY`, `BORG_RSH`, `BKP_PULL`, `SSH_REMFO` (1.0.233)
+
+Six clés (plus `SSH_REPO_USER` pour le tunnel construit, ci-dessous), deux questions : **qui joint le dépôt** (le client par un tunnel
+de CE serveur, ou directement) et **comment le client vérifie la clé du dépôt**. Les règles du tableau valent pour le mode **direct** ;
+les limites du **tunnel** sont dites après les exemples.
+
+| Clé | Quoi mettre | Mode |
+|---|---|---|
+| `BKP_PULL` | `direct` (le client joint le dépôt lui-même) ou `tunnel` (le client joint le dépôt par un tunnel inverse `-R` ouvert par CE serveur) ; absente ou vide : `tunnel` si `SSH_REMFO` est posée, sinon Bkp local | les deux |
+| `SSH_REMFO` | le tunnel inverse `port:hôte:port` (`2222:localhost:22`) ; vide ou absente en `direct` (posée : conflit, refus) | `tunnel` |
+| `SSH_REPO` | le dépôt tel que le **client** le voit : `ssh://utilisateur@hôte[:port]/chemin` (ou scp `utilisateur@hôte:/chemin`) ; en `tunnel`, `ssh://…@localhost:<port du -R>/…` à la main (ou construit par `SSH_REPO_USER`, qui exige alors `SSH_REPO` absente) | `direct` : requis |
+| `SSH_REPO_KEY` | clé privée DU CLIENT utilisée pour joindre le dépôt (`/root/.ssh/id_borg`) ; en `direct`, n'a d'effet qu'avec `SSH_REPO_HOSTKEY` (sinon ignorée, Status le dit) ; en `tunnel` construit, utilisée aussi | `direct` épinglé, `tunnel` construit |
+| `SSH_REPO_HOSTKEY` | clé publique du serveur de dépôt (`ssh-ed25519 AAAA…`, une ligne `known_hosts` sans l'hôte, ou plusieurs) : borgHelper construit alors le `BORG_RSH` du client avec cette clé épinglée (OpenSSH ≥ 8.5 sur le client) ; en `tunnel` construit : clés de CE serveur (`/etc/ssh`) à défaut | `direct`, `tunnel` construit |
+| `BORG_RSH` | commande ssh complète du client (`ssh -i /root/.ssh/id_borg -o …`), visible dans `ps` : aucun secret dedans ; **ignoré** (`[WARN]`) si `SSH_REPO_HOSTKEY` est posée | `direct` |
+
+Quatre exemples, du plus sûr au plus ouvert. Dans les exemples 1 à 3, **ce serveur EST `depot.example.org`** : `BORG_REPO` est le
+chemin local du dépôt vu d'ici, `SSH_REPO` le même dépôt vu du client (URL ssh) ; si le dépôt est sur une autre machine, `BORG_REPO` y
+est l'URL ssh vue d'ici et `SSH_REPO` l'URL vue du client :
+
+```ini
+; 1. direct, clé d'hôte épinglée par le serveur (le client n'a rien à configurer pour la clé d'hôte)
+[portable1]
+BORG_REPO        = /srv/borg/portable1
+BKP_PULL         = direct
+SSH_REPO         = ssh://borg@depot.example.org/srv/borg/portable1
+SSH_REPO_HOSTKEY = ssh-ed25519 AAAAC3Nza…
+SSH_REPO_KEY     = /root/.ssh/id_borg
+SER_NAME         = portable1
+SER_LOGIN        = root
+
+; 2. direct, config ssh du client (known_hosts, ~/.ssh/config, ProxyJump du client) : ni HOSTKEY ni BORG_RSH
+[portable2]
+BORG_REPO = /srv/borg/portable2
+BKP_PULL  = direct
+SSH_REPO  = ssh://borg@depot.example.org/srv/borg/portable2
+SER_NAME  = portable2
+SER_LOGIN = root
+
+; 3. direct, BORG_RSH du rc : transmis tel quel (commande distante et --rsh) ; sans SSH_REPO_HOSTKEY
+[portable3]
+BORG_REPO = /srv/borg/portable3
+BKP_PULL  = direct
+SSH_REPO  = ssh://borg@depot.example.org/srv/borg/portable3
+BORG_RSH  = ssh -i /root/.ssh/id_borg -o StrictHostKeyChecking=yes
+SER_NAME  = portable3
+SER_LOGIN = root
+
+; 4. tunnel : le client joint le dépôt de CE serveur par le -R ouvert ici (ni SSH_REPO ni BORG_RSH : borgHelper construit
+;    BORG_REPO = ssh://borg@127.0.0.1:2222/srv/borg/portable4 et le BORG_RSH épinglé sur les clés ssh de CE serveur)
+[portable4]
+BORG_REPO        = /srv/borg/portable4
+BKP_PULL         = tunnel
+SSH_REMFO        = 2222:localhost:22
+SSH_REPO_USER    = borg
+; facultatif : clés d'hôte de ce serveur ailleurs que /etc/ssh ; SSH_REPO_KEY = clé du client
+; SSH_REPO_HOSTKEY = ssh-ed25519 AAAAC3Nza…
+SER_NAME         = portable4
+SER_LOGIN        = root
+```
+
+**Limites du tunnel** : la construction (`SSH_REPO_USER`) est inactive — rien n'est construit, aucun `[WARN]` — dès que `SSH_REPO` OU
+`BORG_RSH` figure dans le rc du nick, même vide (un `BORG_RSH =` vide dans la section ne rend donc PAS la construction ; il la désactive) ;
+le `BORG_RSH` du rc n'y est jamais « ignoré » au profit de `SSH_REPO_HOSTKEY` (cette règle est propre au mode `direct`) ; un `SSH_REPO`
+à identifiants en tunnel garde le comportement d'avant 1.0.233.
+
+
+Avertissements (`[WARN]` sur stderr, sans effet sur le code de sortie du Bkp, un par nick et par Bkp ; le Bkp lancé peut ensuite
+échouer pour une autre raison) : `SSH_REPO (<schéma>) : identifiants possibles ou forme non ssh` pour une valeur à identifiants ou non
+ssh (`ssh://u:mdp@…`, `sftp://…`, `s3:…`) — jamais la valeur citée ; elle passe en clair dans la commande du borg du client, donc dans
+`ps` **des deux machines** (celle de ce serveur, via l'argv du ssh, et celle du client) ; partout ailleurs borgHelper la remplace par son
+schéma seul — trace `-d`, erreurs de borg relayées (CLI, borgHelperWWW), JSON du Bkp (`repository.location`), Sentry — et masque aussi
+le mot de passe seul (forme d'URL et percent-décodée, trois caractères au moins) ; préférer `ssh://utilisateur@hôte/chemin` et une clé ssh ;
+`BORG_RSH du rc ignoré pour le Bkp tiré — SSH_REPO_HOSTKEY posée` (le `BORG_RSH` du rc reste utilisé par tous les autres borg de ce
+serveur : Index, Prune…). Un `[DEFAULT]` qui pose `BORG_RSH` pour ce serveur reste donc sans danger avec un nick épinglé.
 
 ### Variables BORG_* d'un Bkp tiré (`SSH_ENV`, 1.0.213)
 
@@ -2843,9 +2917,11 @@ Par nick :
 - **Bkp tiré direct** (1.0.218, `BKP_PULL = direct` — voir « Bkp tiré : trois modes ») : `Bkp tiré direct (sans tunnel), borg
   du client : BORG_REPO=<SSH_REPO>` puis `BORG_RSH=<construit>` (épinglé, `SSH_REPO_HOSTKEY`), `BORG_RSH du rc (dans la commande
   distante et en --rsh)` (valeur jamais affichée) ou `BORG_RSH : aucun (ssh du client avec sa propre config et son known_hosts)` (suivi
-  de ` — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY` si elle est posée) ; JSON `bkp_pull: {mode: "direct", BORG_REPO, BORG_RSH
-  (construit ou null), rsh: "construit"|"rc"|"client"[, ignored: ["SSH_REPO_KEY"]]}`. `BKP_PULL` refusée (clé d'une autre casse,
-  `SSH_REPO` à identifiants — schéma seul cité — compris) : `Bkp tiré : <motif> — Bkp refusé` (JSON `{error}`). Sans `BKP_PULL` :
+  de ` — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY` si elle est posée, ou de ` — BORG_RSH du rc ignoré (SSH_REPO_HOSTKEY posée)` quand
+  `SSH_REPO_HOSTKEY` gagne sur un `BORG_RSH` du rc) ; JSON `bkp_pull: {mode: "direct", BORG_REPO, BORG_RSH
+  (construit ou null), rsh: "construit"|"rc"|"client"[, ignored: ["SSH_REPO_KEY"] ou ["BORG_RSH"]]}`. Un `SSH_REPO` à identifiants ou non ssh montre
+  son schéma seul (`ssh://…`), jamais le mot de passe ; `SSH_REPO_HOSTKEY` + `BORG_RSH` du rc : `construit` (le `BORG_RSH` du rc est
+  ignoré). `BKP_PULL` refusée (clé d'une autre casse) : `Bkp tiré : <motif> — Bkp refusé` (JSON `{error}`). Sans `BKP_PULL` :
   comme avant.
 - **Client absent** (1.0.217, Bkp tiré — voir « Bkp tiré : client absent ») : dernier Bkp fini du nick en `absent`, plus récent
   que la dernière fin succès ou échec -> « Client absent au dernier Bkp : tentative à HH:MM (XhYYmin) — client injoignable, Bkp

@@ -3889,28 +3889,40 @@ vide, autre valeur refusée ; « % » mal formé dans `BKP_PULL` (ou `SSH_REMFO`
   `preBorg = None` si `pull_mode is None` (avant : `SSH_REMFO` absente ou vide — même valeur sans `BKP_PULL`). Construction :
   `_bkp_pull_env` (117) en `tunnel`, `_bkp_direct_env` en `direct` ; résultat fusionné dans `forceEnv` et passé en `cmdEnv`
   (sendenv) par le même chemin ; `pull_rsh` (BORG_RSH construit, ou du rc en direct) -> `--rsh` ; `pull_khc` (construit seulement :
-  jamais le BORG_RSH du rc) -> aide OpenSSH < 8.5 ; direct avec `SSH_REPO` sans hôte (`_ssh_repo_host` None : chemin local) ->
-  `[WARN]`, après les refus. `_bkp_pull_mode` (revue 1) : clé `k != 'BKP_PULL'` avec `k.upper() == 'BKP_PULL'` dans `cfg.keys()`
+  jamais le BORG_RSH du rc ; en direct : `SSH_REPO_HOSTKEY` non vide) -> aide OpenSSH < 8.5 ; `pull_warns` (3e valeur de
+  `_bkp_direct_env`, 1.0.233) imprimés en `[WARN]` après les refus ; direct avec `SSH_REPO` chemin local (`_secret_form` ET
+  `_ssh_repo_host` None) -> `[WARN]` aussi. `_bkp_pull_mode` (revue 1) : clé `k != 'BKP_PULL'` avec `k.upper() == 'BKP_PULL'` dans `cfg.keys()`
   (section ou [DEFAULT], optionxform=str) -> refus nommant la clé, avant toute lecture de valeur ; valeur refusée citée avec ses
   caractères de contrôle remplacés par une espace (une ligne). Refus : `mode_err or ssh_env_err
   or pull_err`, même bloc que 115/117 (après `wait_index_idle` et le rapprochement d'un Bkp tué — `_reconcile_killed_bkp` peut lancer
   un `borg list` s'il reste une ligne de Bkp tué ouverte —, avant tout ssh et tout `borg create` ; `getlastbkp` sauté) ; ordre `mode_err` / `ssh_env_err` STRUCTUREL : `mode_err` posé implique `pull_mode` None, donc `_ssh_env_mode` jamais appelée et `ssh_env_err` None — l'ordre de l'expression est inobservable (sous-cas `rpe` gardé en non-régression).
-- `_bkp_direct_env(cfg, nick)` -> `({'BORG_REPO': cfg['SSH_REPO'] [, 'BORG_RSH']}, None)` ou `(None, refus)`, dans l'ordre : `{` ou
+- `_bkp_direct_env(cfg, nick)` -> `({'BORG_REPO': cfg['SSH_REPO'] [, 'BORG_RSH']}, None, avertissements)` ou `(None, refus, [])`
+  (1.0.233, story 134 : 3e valeur = textes `[WARN]` sans préfixe que `backup()` imprime ; avant : couple, avec refus pour `SSH_REPO` à
+  identifiants et pour `BORG_RSH` + `SSH_REPO_HOSTKEY`), dans l'ordre : `{` ou
   caractère de contrôle dans `SSH_REPO` -> refus (comme la 117) ; `_secret_form(SSH_REPO)` non `None` (identifiants, borg 2, schéma
-  non ssh, `@`/`=` dans le chemin compris) -> refus citant le schéma seul (la valeur irait dans l'argv : `ps`) ; `BORG_RSH` du rc non vide (nick ou [DEFAULT] ; vide
-  = absente) ET `SSH_REPO_HOSTKEY` non vide -> refus « choisir l'un » (conseil : retirer `BORG_RSH` de [DEFAULT] — jamais le vider, revue 2
-  row 17) ; `BORG_RSH` du rc seul -> rendu tel quel (revue 1, décision de
-  l'utilisateur : préfixe `exec env` et `--rsh` comme le construit) ; sinon `SSH_REPO_HOSTKEY` non vide -> `SSH_REPO_KEY` (« % »,
+  non ssh, `@`/`=` dans le chemin compris) -> avertissement citant le schéma seul (jamais la valeur : elle irait dans l'argv, `ps`),
+  PAS un refus ; sans `SSH_REPO_HOSTKEY` : `BORG_RSH` du rc non vide (nick ou [DEFAULT] ; vide
+  = absente) -> rendu tel quel (revue 1, décision de
+  l'utilisateur : préfixe `exec env` et `--rsh` comme le construit) ; `SSH_REPO_HOSTKEY` non vide -> gagne, même avec un `BORG_RSH` du rc
+  (avertissement « ignoré pour le Bkp tiré » ; lu BRUT, `cfg.get('BORG_RSH',raw=True)` : un « % » mal formé d'une valeur ignorée ne refuse rien ici ; l'environnement du borg le reçoit déjà écrasé : `_borg_child_env` fait `env.update(force)`) ; `SSH_REPO_KEY` (« % »,
   « ${ » : refus 117), `_pull_hostkeys(cfg, '')` (clés de `SSH_REPO_HOSTKEY` seulement ; `None`/vide -> `_DIRECT_HOSTKEY_ERR`),
   `_pull_rsh(nick, keys, key)` (construction de la 117, extraite de `_bkp_pull_env` à l'identique) ; sinon aucun `BORG_RSH` (config
   ssh du client — pas de TOFU ajouté). `BORG_REPO` toujours en `cmdEnv` : préfixe `exec env BORG_REPO=…` en `sendenv` aussi (comme
   la 117), et dans l'environnement du ssh local (SendEnv) ; en `commande`, dans le préfixe `_ssh_env_prefix` (via `forceEnv`).
 - `_bkp_server_version(…, direct=False)` : `preBorg` et `direct` -> `(None, "Bkp tiré direct (BKP_PULL = direct, sans tunnel) : borg
   du dépôt joint par le client, version non mesurable d'ici")`, rien lancé (`[WARN]` de `backup()`).
-- `_bkp_pull_view` (Status) : `BKP_PULL` non vide, ou clé de même majuscule d'une autre casse, seulement — refus -> `{error}` (forme
-  à identifiants : schéma seul) ; direct -> `{mode, BORG_REPO, BORG_RSH (construit ou None), rsh: construit|rc|client[, ignored:
+- `_bkp_pull_view` (Status) : `BKP_PULL` non vide, ou clé de même majuscule d'une autre casse, seulement — refus -> `{error}` ;
+  `BORG_REPO` d'une forme à identifiants ou non ssh : son schéma seul (1.0.233) ; `SSH_REPO_HOSTKEY` posée : `rsh` = `construit` même
+  avec un `BORG_RSH` du rc, `ignored` = `['BORG_RSH']` (décision 5 ; ligne texte existante + « BORG_RSH du rc ignoré (SSH_REPO_HOSTKEY posée) »),
+  et `SSH_REPO_KEY` n'est plus « ignorée » ;
   ['SSH_REPO_KEY']]}` (valeur d'un `BORG_RSH` du rc jamais rendue ; `ignored` : `SSH_REPO_KEY` posée sans `SSH_REPO_HOSTKEY`) ;
   tunnel -> vue 117. Sans `BKP_PULL` : inchangé.
+- Masquage (1.0.233, décision 4) : `_bkp_direct_env` enregistre (`_repo_secret_note`) la valeur de `SSH_REPO` à identifiants ou non ssh
+  (`_secret_form` non `None`) et son mot de passe seul — userinfo d'URL, `:xxx@`, `secret=…` ; brut, percent-décodé (hexadécimal aussi en minuscules), identifiants lus jusqu'au dernier « @ » (mot de passe à « / » non encodé que borg réécrit), cité (`shlex`, repr,
+  json, `urllib.parse.quote`) ; au moins 3 caractères — dans `_REPO_SECRETS` (texte -> schéma). `_secret_scrub` (le plus long d'abord) est appelé
+  aux seuls points de sortie : `printer`, `_print_borg_stderr` (via `dm`), `_dbg_mask`, l'impression du JSON du Bkp (objet nettoyé avant `json.dumps`, valeurs textuelles seulement : un mot de passe numérique ne casse pas les nombres), `sentry_alert` (message et
+  extra) et `_sentry_scrub_text`. Le registre n'est jamais vidé en production (processus court) ; l'argv du ssh et `forceEnv` gardent la
+  valeur. `bkp_status` ne stocke aucun texte. Contrôle : borg factice qui cite le dépôt (texte, WARNING, ERROR, `repository.location`). direct -> `{mode, BORG_REPO, BORG_RSH (construit ou None), rsh: construit|rc|client[, ignored:
 - `_borg_runs_elsewhere` : inchangé (K2 de l'étude, docstring) — `SSH_REPO` seul reste « ailleurs » bien que `backup()` lance borg
   ICI : côté prudent, le dépôt écrit au Bkp n'est pas `BORG_REPO` ; `direct` exige `SSH_REPO`, donc « ailleurs » aussi
   (`_repo_local_path` None : BkpReconcile « non vérifiable », Storage sans df local).

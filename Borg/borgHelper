@@ -10,7 +10,7 @@ import getopt,sys,os,socket,configparser,subprocess,select,json,sqlite3,re,time,
 import hmac,hashlib,secrets,base64,stat,functools,shutil,contextlib,itertools,glob,shlex
 from concurrent.futures import ThreadPoolExecutor,as_completed,CancelledError
 
-Version="1.0.232"
+Version="1.0.233"
 # Versions de schéma — deux notions distinctes (AD-10) :
 #   *_SCHEMA_VERSION      = version MAXIMALE comprise par ce binaire (refus si base plus récente) ;
 #   *_BASE_SCHEMA_VERSION = version écrite dans une base 'plain' (un ancien binaire continue de l'ouvrir
@@ -91,7 +91,56 @@ def _iso_now():
     from datetime import datetime
     return datetime.now().astimezone().isoformat(timespec='seconds')
 
+# 1.0.233 (story 134, décision 4 de l'utilisateur) : la valeur d'un SSH_REPO à identifiants (ou de forme non ssh) et son mot de passe seul
+# sont des secrets du PROCESSUS — enregistrés par _bkp_direct_env, remplacés par le schéma seul (_secret_form) par _secret_scrub, appelé aux
+# seuls points de sortie : printer (messages, relais de borg), _print_borg_stderr, _dbg_mask (trace -d), JSON du Bkp, sentry_alert et
+# _sentry_scrub_text. Seuls l'argv du ssh (ps des deux machines) et l'environnement du borg du client gardent la vraie valeur.
+_REPO_SECRETS={}   # texte (valeur, forme citée, mot de passe…) -> remplacement
+_REPO_SECRETS_LOCK=threading.Lock()
+_REPO_PW_MIN=3     # un mot de passe plus court masquerait d'autres mots de la sortie
+
+def _repo_secret_note(repo,scheme):
+    """Retient `repo` (valeur entière) et son mot de passe seul — forme d'URL et percent-décodée — comme secrets à remplacer par `scheme`."""
+    import urllib.parse
+    pws=set()
+    m=re.match(r'^[A-Za-z][A-Za-z0-9+.-]*://([^/]*)',repo)
+    ui=m.group(1).rpartition('@')[0] if m and '@' in m.group(1) else ''
+    if ':' in ui: pws.add(ui.split(':',1)[1])
+    pws.update(re.findall(r':([^:@/]+)@',repo))
+    # revue 134 row 17 : identifiants lus jusqu'au DERNIER « @ » — un mot de passe à « / » non encodé (borg réécrit `sftp://u:p/w@h/p` en
+    # `sftp:/u:p/w@h/p`) n'apparaît dans aucune forme d'URL ; schéma retiré (`xxx:/…`), puis tout après le premier « : »
+    cre=re.sub(r'^[A-Za-z][A-Za-z0-9+.-]*:/+','',repo.rpartition('@')[0]) if '@' in repo else ''
+    if ':' in cre: pws.add(cre.split(':',1)[1])
+    pws.update(re.findall(r'(?i)(?:pass\w*|secret\w*|token|key)=([^,:@\s]+)',repo))
+    vals={repo:scheme}
+    for p in pws:
+        for q in (p,urllib.parse.unquote(p)):
+            if len(q)>=_REPO_PW_MIN: vals[q]=scheme
+    forms={}
+    for v,r in vals.items():
+        pq=(urllib.parse.quote(v,safe=''),urllib.parse.quote(v))   # revue 134 row 28 : hexadécimal du pourcentage aussi en minuscules (%2f)
+        for f in {v,shlex.quote(v),repr(v)[1:-1],json.dumps(v)[1:-1],json.dumps(v,ensure_ascii=False)[1:-1],*pq,
+                  *(re.sub(r'%[0-9A-F]{2}',lambda mm: mm.group().lower(),q) for q in pq)}:
+            if f: forms[f]=r
+    with _REPO_SECRETS_LOCK: _REPO_SECRETS.update(forms)
+
+def _secret_scrub(x):
+    """Copie de `x` (texte, liste, tuple, dict ; autre : tel quel) où chaque secret de _REPO_SECRETS est remplacé par son schéma, les plus longs
+    d'abord. Sans secret enregistré : `x` lui-même."""
+    if not _REPO_SECRETS: return x
+    with _REPO_SECRETS_LOCK: forms=sorted(_REPO_SECRETS.items(),key=lambda kv: len(kv[0]),reverse=True)
+    def m(v):
+        if isinstance(v,str):
+            for f,r in forms: v=v.replace(f,r)
+            return v
+        if isinstance(v,dict): return {k:m(i) for k,i in v.items()}   # revue 134 row 16 : valeurs seulement (le JSON reste valide)
+        if isinstance(v,list): return [m(i) for i in v]
+        if isinstance(v,tuple): return tuple(m(i) for i in v)
+        return v
+    return m(x)
+
 def printer(data,debug=0):
+    data=_secret_scrub(data)
     if isinstance(data,str):
         with _PRINT_LOCK:
             _PRINT_TAIL.append(data)
@@ -3131,7 +3180,7 @@ def _print_borg_stderr(entries,debug=0):
     tel quel (lignes de texte avec leur indentation, enregistrements JSON « [NIVEAU] message », DEBUG seulement avec debug).
     Avant : tout imprimé brut (Restore, ListPerms, Mount, Key, Bkp)."""
     st={}; txt=[]
-    dm=_dbg_mask if debug else (lambda x: x)   # 1.0.215 (story 116) : avec debug (DEBUG de borg compris), lignes masquées
+    dm=(lambda x: _secret_scrub(_dbg_mask(x))) if debug else _secret_scrub   # 1.0.215 (story 116) : avec debug, lignes masquées ; 1.0.233 : dépôt à identifiants
     def flush():
         for l in _borg_err_lines(txt,st,raw=True): print(dm(l),file=sys.stderr,flush=True)
         txt.clear()
@@ -3171,7 +3220,7 @@ def _borg_child_env(cfg,force=None):
     sonde de version) : clés borg du rc (_BORG_RC_ENV_KEYS), puis `force` (forceEnv de boex), puis PATH, LC_ALL et
     BORG_EXIT_CODES=legacy. Ni HOME ni BORG_BASE_DIR (voir le harnais « vrai borg »). PATH absent ou vide : os.defpath (jamais
     le dossier courant)."""
-    try: env={k:cfg[k] for k in cfg.keys() if k in _BORG_RC_ENV_KEYS}
+    try: env={k:cfg[k] for k in cfg.keys() if k in _BORG_RC_ENV_KEYS and not (k=='BORG_RSH' and force and 'BORG_RSH' in force)}   # 1.0.233 (story 134, row 9) : BORG_RSH du rc écrasé par `force` : jamais lu
     except configparser.InterpolationError as e: raise _RcValueError(e) from None   # revue 96, 3 (row 29) : tout site boex, jamais la valeur
     if force is not None: env.update(force)
     env['PATH']=os.environ.get('PATH') or os.defpath; env['LC_ALL']='fr_FR.UTF-8'; env.update(_BORG_EXIT_CODES_ENV)
@@ -3210,6 +3259,7 @@ def _dbg_mask(obj):
         if isinstance(x,list): return [m(i) for i in x]
         if isinstance(x,tuple): return tuple(m(i) for i in x)
         if isinstance(x,str):
+            x=_secret_scrub(x)   # 1.0.233 (story 134) : SSH_REPO à identifiants -> schéma seul
             for f in forms: x=x.replace(f,'***')
             x=_DBG_KV_RE.sub(lambda r: r.group(1)+'=***',x)   # après les valeurs : une valeur à espace jamais coupée avant
         return x
@@ -3511,38 +3561,41 @@ def _bkp_pull_mode(cfg):
 
 def _bkp_direct_env(cfg,nick):
     """1.0.218 (story 119) : BKP_PULL = direct — variables du borg du client, toujours dans la commande distante (comme la 117) ->
-    ({'BORG_REPO': SSH_REPO[, 'BORG_RSH': du rc ou construit]}, None) ou (None, texte du refus). BORG_RSH : celui du rc s'il est non vide
-    (section du nick ou [DEFAULT] ; revue 1, décision de l'utilisateur : comme le construit, dans la commande distante ET en `--rsh` ;
-    vide = absente) ; sinon, SSH_REPO_HOSTKEY non vide : construit comme la 117 (_pull_rsh : épinglage KnownHostsCommand,
-    HostKeyAlias=borghelper-<nick>, SSH_REPO_KEY facultative — « % » ou « ${ » : refus ; clé mal formée : refus _DIRECT_HOSTKEY_ERR) ;
-    sinon aucun (ssh du client avec sa propre config et son known_hosts — jamais de TOFU ajouté ici). SSH_REPO_KEY sans SSH_REPO_HOSTKEY :
-    ignorée. Refus de la revue 1 (décisions de l'utilisateur du 2026-11-12) : SSH_REPO sur plusieurs lignes ou à marqueur {…} (comme la
-    117) ; SSH_REPO à identifiants ou de forme non reconnue (_secret_form, « @ »/« = » dans le chemin compris : il passerait dans l'argv,
-    visible dans ps) ; BORG_RSH du rc ET
-    SSH_REPO_HOSTKEY (choisir l'un). « % » mal formé : _RcValueError."""
+    (env, refus, avertissements) : env = {'BORG_REPO': SSH_REPO[, 'BORG_RSH': construit ou du rc]} (None si refus), refus = texte ou None,
+    avertissements = liste de textes `[WARN]` sans le préfixe (backup() les imprime). BORG_RSH : si SSH_REPO_HOSTKEY est non vide, construit
+    comme la 117 (_pull_rsh : épinglage KnownHostsCommand, HostKeyAlias=borghelper-<nick>, SSH_REPO_KEY facultative — « % » ou « ${ » : refus ;
+    clé mal formée : refus _DIRECT_HOSTKEY_ERR) ; un BORG_RSH du rc non vide (section ou [DEFAULT]) est alors IGNORÉ pour ce Bkp, avec
+    avertissement ; sinon BORG_RSH du rc s'il est non vide (commande distante ET `--rsh` ; vide = absente) ; sinon aucun (ssh du client avec sa
+    propre config et son known_hosts — jamais de TOFU ajouté ici). SSH_REPO_KEY sans SSH_REPO_HOSTKEY : ignorée.
+    1.0.233 (story 134, décisions de l'utilisateur du 2026-12-15) : plus de refus pour SSH_REPO à identifiants ou de forme non ssh
+    (_secret_form non None : avertissement, jamais la valeur — schéma seul) ni pour BORG_RSH du rc + SSH_REPO_HOSTKEY (HOSTKEY gagne).
+    Refus gardés : SSH_REPO sur plusieurs lignes ou à marqueur {…} (comme la 117). « % » mal formé : _RcValueError."""
+    warns=[]
     try:
         repo=cfg['SSH_REPO']
         env={'BORG_REPO':repo}
         if '{' in repo or re.search(r'[\x00-\x1f\x7f]',repo):
-            return None,"SSH_REPO à marqueur {…} ou sur plusieurs lignes — dépôt du client inconnu"
+            return None,"SSH_REPO à marqueur {…} ou sur plusieurs lignes — dépôt du client inconnu",[]
         sf=_secret_form(repo.strip())
         if sf is not None:
-            return None,(f"SSH_REPO refusé en direct ({sf}) : identifiants possibles (« @ » ou « = » dans le chemin compris) ou forme non "
-                         "ssh — il passerait dans la commande, visible dans ps ; utiliser ssh://utilisateur@hôte/chemin et une clé ssh")
-        rsh=(cfg.get('BORG_RSH') or '').strip()
+            _repo_secret_note(repo,sf)
+            if repo.strip()!=repo: _repo_secret_note(repo.strip(),sf)
+            warns.append(f"{nick}: SSH_REPO ({sf}) : identifiants possibles ou forme non ssh — passé au borg du client dans la commande, "
+                         "visible dans ps des deux machines (ailleurs : schéma seul) ; préférer ssh://utilisateur@hôte/chemin et une clé ssh")
         raw=(cfg.get('SSH_REPO_HOSTKEY') or '').strip()
-        if rsh and raw:
-            return None,("BORG_RSH du rc et SSH_REPO_HOSTKEY : choisir l'un — retirer BORG_RSH de [DEFAULT] et le poser dans les sections "
-                         "qui en ont besoin, ou retirer SSH_REPO_HOSTKEY")   # revue 2 row 17 : jamais « vider » (un BORG_RSH vide casse les borg d'ici)
-        if rsh: return dict(env,BORG_RSH=cfg['BORG_RSH']),None
-        if not raw: return env,None
+        if not raw:
+            rsh=(cfg.get('BORG_RSH') or '').strip()
+            if rsh: return dict(env,BORG_RSH=cfg['BORG_RSH']),None,warns
+            return env,None,warns
+        if (cfg.get('BORG_RSH',raw=True) or '').strip():   # revue 1 row 9 : valeur brute — un « % » mal formé d'un BORG_RSH ignoré ne refuse rien
+            warns.append(f"{nick}: BORG_RSH du rc ignoré pour le Bkp tiré — SSH_REPO_HOSTKEY posée : BORG_RSH construit, clé d'hôte épinglée")
         key=(cfg.get('SSH_REPO_KEY') or '').strip()
         if '%' in key or '${' in key:
-            return None,"SSH_REPO_KEY contient « % » ou « ${ » (jetons de ssh : `-i` ne les accepte pas) — renommer la clé du client"
+            return None,"SSH_REPO_KEY contient « % » ou « ${ » (jetons de ssh : `-i` ne les accepte pas) — renommer la clé du client",[]
         keys=_pull_hostkeys(cfg,'')   # SSH_REPO_HOSTKEY posée : seule lue (aucune cible de tunnel)
     except configparser.InterpolationError as e: raise _RcValueError(e) from None
-    if not keys or isinstance(keys,str): return None,_DIRECT_HOSTKEY_ERR
-    return dict(env,BORG_RSH=_pull_rsh(nick,keys,key)),None
+    if not keys or isinstance(keys,str): return None,_DIRECT_HOSTKEY_ERR,[]
+    return dict(env,BORG_RSH=_pull_rsh(nick,keys,key)),None,warns
 
 def _is_pull(cfg):
     """1.0.217 (story 118) : Bkp tiré (la règle de backup()). 1.0.218 (story 119) : _bkp_pull_mode — tunnel ou direct ; BKP_PULL
@@ -4015,7 +4068,9 @@ _HELP={
               "Bkp tiré (SSH_REMFO) avec SSH_REPO_USER : BORG_REPO et BORG_RSH du client construits ici (clé d'hôte",
               "épinglée : /etc/ssh ou SSH_REPO_HOSTKEY ; OpenSSH >= 8.5 sur le client) ; vus par Status et -d.",
               "BKP_PULL = direct : Bkp tiré SANS tunnel -R, le borg du client joint SSH_REPO lui-même (SSH_REPO requis,",
-              "SSH_REMFO interdit ; BORG_RSH du rc, ou épinglé si SSH_REPO_HOSTKEY) ; BKP_PULL = tunnel : SSH_REMFO requis.",
+              "SSH_REMFO interdit ; épinglé si SSH_REPO_HOSTKEY — prioritaire sur BORG_RSH, [WARN] —, sinon BORG_RSH du rc ;",
+              "SSH_REPO à identifiants ou non ssh accepté avec [WARN] : visible dans ps des deux machines, schéma seul partout ailleurs) ;",
+              "BKP_PULL = tunnel : SSH_REMFO requis.",
               "Bkp tiré, client injoignable (ssh en échec réseau avant borg) : « [ABSENT] », code 1, ni push ni",
               "Sentry — pas un échec ; ssh du pull : BatchMode, ConnectTimeout=30, ServerAlive 30 s × 6.",
               "Chaîne -c A,B : commandes l'une après l'autre, nick par nick ; la suivante ne part que si la précédente sort",
@@ -11799,15 +11854,15 @@ class BorgHelper:
             preBorg=None
         # 1.0.216 (story 117) : Bkp tiré avec SSH_REPO_USER (ni SSH_REPO ni BORG_RSH) -> BORG_REPO et BORG_RSH du client construits, transmis
         # par forceEnv comme SSH_REPO ; refus (SSH_REMFO illisible, BORG_REPO relatif, clé d'hôte inconnue…) plus bas, rien lancé
-        # 1.0.218 (story 119) : direct -> BORG_REPO=SSH_REPO (+ BORG_RSH construit si SSH_REPO_HOSTKEY, sans BORG_RSH du rc), même chemin
-        pull=pull_err=None
+        # 1.0.218 (story 119) : direct -> BORG_REPO=SSH_REPO (+ BORG_RSH construit si SSH_REPO_HOSTKEY, qui prime sur le BORG_RSH du rc), même chemin
+        pull=pull_err=None; pull_warns=[]   # 1.0.233 (story 134) : [WARN] du Bkp tiré direct (SSH_REPO à identifiants, BORG_RSH du rc ignoré)
         if preBorg is not None:
             pr=_bkp_pull_env(cfg,nick) if pull_mode=='tunnel' else _bkp_direct_env(cfg,nick)
-            if pr is not None: pull,pull_err=pr
+            if pr is not None: pull,pull_err=pr[:2]; pull_warns=list(pr[2]) if len(pr)>2 else []
             if pull: forceEnv=dict(forceEnv or {},**pull)
         pull_rsh=(pull or {}).get('BORG_RSH')   # BORG_RSH construit (117, ou direct épinglé) ou du rc en direct (revue 1) : --rsh
-        # aide OpenSSH < 8.5 : BORG_RSH construit seulement (KnownHostsCommand), jamais celui du rc
-        pull_khc=pull_rsh if pull_rsh and not (pull_mode=='direct' and (cfg.get('BORG_RSH') or '').strip()) else None
+        # aide OpenSSH < 8.5 : BORG_RSH construit seulement (KnownHostsCommand), jamais celui du rc (1.0.233 : en direct, construit = HOSTKEY posée)
+        pull_khc=pull_rsh if pull_rsh and not (pull_mode=='direct' and not (cfg.get('SSH_REPO_HOSTKEY') or '').strip()) else None
         archive_old=None
         if not no_index and not (pull_err or ssh_env_err or mode_err):   # revue 1 row 4 : refus connu -> pas de borg list (getlastbkp) inutile
             try:
@@ -11882,7 +11937,8 @@ class BorgHelper:
                 sentry_alert('bkp_error',nick,f"Sauvegarde en échec — {nick} ({ssh_env_err})",cfg,extra={'exitcode':2})
                 sys.exit(2)
             # 1.0.218 (story 119, revue 1) : direct avec SSH_REPO chemin local (ni ssh ni scp) : le borg du CLIENT écrit sur SON disque
-            if pull_mode=='direct' and pull and _ssh_repo_host(pull['BORG_REPO'].strip()) is None:
+            for w in pull_warns: printer(f"[WARN] {w}")   # 1.0.233 (story 134) : jamais la valeur de SSH_REPO (schéma seul)
+            if pull_mode=='direct' and pull and _secret_form(pull['BORG_REPO'].strip()) is None and _ssh_repo_host(pull['BORG_REPO'].strip()) is None:
                 printer(f"[WARN] {nick}: SSH_REPO = {pull['BORG_REPO'].strip()} : chemin local — le borg du CLIENT écrit sur SON disque "
                         "(BKP_PULL = direct) ; dépôt de ce serveur : ssh://…")
             missing=[]
@@ -12029,7 +12085,7 @@ class BorgHelper:
             _space()
             if out is not None:
                 if space_done and space_done[0] is not None: out['borgHelper_storage']=space_done[0]
-                print(json.dumps(out,indent=4),file=sys.stdout,flush=True)
+                print(json.dumps(_secret_scrub(out),indent=4),file=sys.stdout,flush=True)   # 1.0.233 (story 134) : repository.location de borg
             sys.exit(newretC)
         finally:
             self.db.clear_priority_lock(nick)
@@ -14799,9 +14855,9 @@ class BorgHelper:
         None (aucune valeur lue sans SSH_REPO_USER). Valeur à « % » mal formée : {'error'} (jamais l'exception : Status du nick gardé). Aucun
         secret (passphrase jamais lue).
         1.0.218 (story 119) : BKP_PULL posée (non vide) seulement — refusée : {'error': texte du refus de backup()} ; direct :
-        {'mode': 'direct', 'BORG_REPO': SSH_REPO (forme à identifiants : refusée, _bkp_direct_env), 'BORG_RSH': construit ou None,
+        {'mode': 'direct', 'BORG_REPO': SSH_REPO (forme à identifiants ou non ssh : son schéma seul, 1.0.233), 'BORG_RSH': construit ou None,
         'rsh': 'construit' | 'rc' (BORG_RSH du rc non vide : commande distante et --rsh, valeur jamais montrée) | 'client' (aucun : config
-        ssh du client)[, 'ignored': ['SSH_REPO_KEY'] (posée sans SSH_REPO_HOSTKEY)]} ; tunnel : vue de la 117. BKP_PULL absente (ni clé
+        ssh du client)[, 'ignored': ['SSH_REPO_KEY'] (posée sans SSH_REPO_HOSTKEY) | ['BORG_RSH'] (rc, SSH_REPO_HOSTKEY posée : elle gagne)]} ; tunnel : vue de la 117. BKP_PULL absente (ni clé
         de même majuscule) : inchangé."""
         cfg=self.borg.cfgread(nick)
         if cfg is None: return None
@@ -14810,13 +14866,16 @@ class BorgHelper:
                 mode,err=_bkp_pull_mode(cfg)
                 if err: return {'error':err}
                 if mode=='direct':
-                    env,err=_bkp_direct_env(cfg,nick)
+                    env,err=_bkp_direct_env(cfg,nick)[:2]
                     if err: return {'error':err}
-                    rp=env['BORG_REPO'].strip(); sf=_secret_form(rp)   # défense : une forme à identifiants est refusée plus haut
-                    rc_rsh=bool((cfg.get('BORG_RSH') or '').strip())
+                    rp=env['BORG_REPO'].strip(); sf=_secret_form(rp)   # 1.0.233 : forme à identifiants acceptée (avertissement) -> schéma seul
+                    hk=bool((cfg.get('SSH_REPO_HOSTKEY') or '').strip())   # HOSTKEY posée : BORG_RSH construit, celui du rc ignoré
+                    rc_set=bool(((cfg.get('BORG_RSH',raw=True) if hk else cfg.get('BORG_RSH')) or '').strip())   # row 9 : brute avec HOSTKEY (valeur ignorée)
+                    rc_rsh=rc_set and not hk
                     v={'mode':'direct','BORG_REPO':rp if sf is None else sf,'BORG_RSH':None if rc_rsh else env.get('BORG_RSH'),
                        'rsh':'rc' if rc_rsh else ('construit' if env.get('BORG_RSH') else 'client')}
                     if v['rsh']!='construit' and (cfg.get('SSH_REPO_KEY') or '').strip(): v['ignored']=['SSH_REPO_KEY']   # revue 1 row 10, revue 2 row 22
+                    if hk and rc_set: v['ignored']=['BORG_RSH']   # 1.0.233 (décision 5) : le BORG_RSH du rc est ignoré, SSH_REPO_HOSTKEY gagne
                     return v
         except configparser.InterpolationError as e: return {'error':f"rc illisible ({_rc_err_text(e)})"}
         if 'SSH_REPO_USER' not in cfg.keys(): return None
@@ -14955,7 +15014,8 @@ class BorgHelper:
             elif bp.get('mode')=='direct':   # 1.0.218 (story 119)
                 rsh={'construit':f"BORG_RSH={bp.get('BORG_RSH')}",'rc':"BORG_RSH du rc (dans la commande distante et en --rsh)"}.get(
                     bp.get('rsh'),"BORG_RSH : aucun (ssh du client avec sa propre config et son known_hosts)")
-                rsh+=" — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY" if bp.get('ignored') else ''   # revue 2 row 22 : aussi avec le BORG_RSH du rc
+                ig=bp.get('ignored') or []   # revue 2 row 22 : aussi avec le BORG_RSH du rc ; 1.0.233 (décision 5) : BORG_RSH du rc ignoré (HOSTKEY gagne)
+                rsh+=(" — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY" if 'SSH_REPO_KEY' in ig else '')+(" — BORG_RSH du rc ignoré (SSH_REPO_HOSTKEY posée)" if 'BORG_RSH' in ig else '')
                 printer(f"  Bkp tiré direct (sans tunnel), borg du client : BORG_REPO={bp['BORG_REPO']}\n    {rsh}")
             else: printer(f"  Bkp tiré, borg du client : BORG_REPO={bp['BORG_REPO']}\n    BORG_RSH={bp['BORG_RSH']}")
 
@@ -31167,7 +31227,8 @@ sys.exit(0)
             réseau mesurée (118) et 255 ; `borg@depot` : `borg --version` seul (version du serveur d'un Bkp local à SSH_REPO) ; toute autre :
             255 aussitôt (revue 1 row 12 : jamais de blocage) ; borg factice (BORG_EXE) qui note argv et BORG_* (archive `*-old-*` : sortie
             d'un OpenSSH < 8.5, code 2) ; `borg` du PATH = piège (noté, 99 ; `--version` seul répond) jamais appelé (revue 2 row 23). Revue 2 :
-            refus « choisir l'un » sans conseil de vider BORG_RSH (row 17), SSH_REPO ou BKP_PULL à tabulation refusés, SSH_REPO forme scp
+            (1.0.233, story 134 : SSH_REPO à identifiants / non ssh et BORG_RSH du rc + SSH_REPO_HOSTKEY ne sont plus refusés : [WARN], Bkp lancé, HOSTKEY gagne ;
+            cas rcr, rs2, rrh, ddh, rho, échecs dits {'134': …}) SSH_REPO ou BKP_PULL à tabulation refusés, SSH_REPO forme scp
             accepté (row 24), Status `ignored` aussi avec le BORG_RSH du rc (row 22). Attentes en dur.
             direct (exemple de la story, SSH_REPO = ssh://borg@depot:22/srv/x) : sendenv -> argv ENTIER sans -R (options du pull de la 118),
             `exec env BORG_REPO=…` avant borg, BORG_REPO aussi en SendEnv, reçu par le borg du client ; commande -> `-T`, BORG_REPO dans le
@@ -31215,6 +31276,27 @@ sys.exit(subprocess.run(['sh','-c',cmd],input=data).returncode)
 import sys,os,json
 a=sys.argv[1:]
 open({blog!r},'a').write(json.dumps(dict(argv=a,env={{k:v for k,v in os.environ.items() if k.startswith('BORG_')}}))+chr(10))
+rp=os.environ.get('BORG_REPO','')
+if a[:1]==['create'] and 'p/w@' in rp:   # revue 134 row 17 : borg réécrit `sftp://u:p/w@h/p` en `sftp:/u:p/w@h/p`
+    rw=rp.replace('://',':/',1)
+    sys.stderr.write('Remote: texte citant '+rw+chr(10))
+    sys.stderr.write('Remote: mot de passe encode p%2fw'+chr(10))   # revue 134 row 31 : forme percent-encodée à hexadécimal MINUSCULE
+    print(json.dumps(dict(archive=dict(name='a1',start='2026-11-12T10:00:00.000000',duration=1,stats=dict(original_size=1,compressed_size=1,
+          deduplicated_size=1,nfiles=1)),cache=dict(stats=dict()),repository=dict(location=rw,id='r1'))))
+    sys.exit(0)
+if a[:1]==['create'] and ':123@' in rp:   # revue 134 row 16 : mot de passe numérique qui est aussi une taille
+    print(json.dumps(dict(archive=dict(name='a1',start='2026-11-12T10:00:00.000000',duration=1,stats=dict(original_size=123,compressed_size=1230,
+          deduplicated_size=1,nfiles=1)),cache=dict(stats=dict()),repository=dict(location=rp,id='r1'))))
+    sys.exit(0)
+if a[:1]==['create'] and rp.startswith("ssh://u:p'a"):   # story 134 : borg qui cite le dépôt (texte, WARNING, ERROR, repository.location)
+    sys.stderr.write(json.dumps(dict(type='log_message',levelname='INFO',name='borg.output.show-version',message='borgbackup version 1.2.6'))+chr(10))
+    sys.stderr.write('Remote: texte citant '+rp+chr(10))
+    sys.stderr.write(json.dumps(dict(type='log_message',levelname='WARNING',name='root',message='depot '+rp+' : avertissement, mot de passe '+rp.split('//u:',1)[1].rsplit('@',1)[0]+' refuse'))+chr(10))
+    if rp.endswith('/err'): sys.stderr.write(json.dumps(dict(type='log_message',levelname='ERROR',name='borg.archiver',message='Repository '+rp+' does not exist.'))+chr(10))
+    if rp.endswith('/fail') or rp.endswith('/err'): sys.exit(2)
+    print(json.dumps(dict(archive=dict(name='a1',start='2026-11-12T10:00:00.000000',duration=1,stats=dict(original_size=1,compressed_size=1,
+          deduplicated_size=1,nfiles=1)),cache=dict(stats=dict()),repository=dict(location=rp,id='r1'))))
+    sys.exit(0)
 if a[:1]==['create'] and any('-old-' in x for x in a):
     sys.stderr.write(json.dumps(dict(type='log_message',levelname='WARNING',name='root',message='Remote: command-line: line 0: Bad configuration option: knownhostscommand'))+chr(10))
     sys.stderr.write(json.dumps(dict(type='log_message',levelname='ERROR',name='borg.archiver',message='Connection closed by remote host. Is borg working on the server?'))+chr(10))
@@ -31235,6 +31317,7 @@ sys.exit(0)
             SR='ssh://borg@depot:22/srv/x'
             base=(f"SER_NAME=h\nSER_LOGIN=x\nGLOB_ARCH=*\nEXCLUDE=--exclude-caches\nDB_ENCRYPT=false\nNOIDX=1\nBORG_PASSPHRASE=pw-pull-119\n"
                   f"BORG_EXE={fb}\nBORG_REPO={repo}\n")
+            PWD="p'a$b c"; MK=f"ssh://u:{PWD}@h/p"   # story 134 : mot de passe à métacaractères du shell
             dr=f"BKP_PULL=direct\nSSH_REPO={SR}\n"; tire="SSH_REMFO=2222:localhost:22\n"; ROOTS='/nulle/part "/a b"'
             nicks={'dse':dr,'dco':dr+"SSH_ENV=commande\n",'dca':f"BKP_PULL = \tDirect \nSSH_REPO={SR}\n",'dky':dr+"SSH_REPO_KEY=/root/.ssh/id_borg\n",
                    'dsk':dr+"SSH_KEY=/root/.ssh/id_pull\n",'dbr':dr+f"BORG_ROOTBKP={ROOTS}\n",'dlo':"BKP_PULL=direct\nSSH_REPO=/srv/borg/x\n",
@@ -31244,7 +31327,17 @@ sys.exit(0)
                    'dpo':dr+f"SSH_REPO_HOSTKEY={ED}\nBORG_ARCHNAME=::x-old\n",'dro':dr+"BORG_RSH=ssh -i /k\nBORG_ARCHNAME=::y-old\n",
                    'rbad':"BKP_PULL=pull\n"+tire,'rcf':dr+tire,'rnr':"BKP_PULL=direct\n",'rnv':"BKP_PULL=direct\nSSH_REPO=\n",'rtu':"BKP_PULL=tunnel\nSSH_REPO=ssh://u@h/r\n",
                    'rtv':"BKP_PULL=tunnel\nSSH_REMFO=\n",'rhk':dr+"SSH_REPO_HOSTKEY=ssh-ed25519 AAAA\n",'rky':dr+f"SSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/k%%x\n",
-                   'rk2':dr+f"SSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/k${{x}}\n",'rrh':dr+f"BORG_RSH=ssh -i /k\nSSH_REPO_HOSTKEY={ED}\n",
+                   'rk2':dr+f"SSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/k${{x}}\n",'rrh':dr+f"BORG_RSH=ssh -i /k\nSSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/root/.ssh/id_borg\n",
+                   'rho':dr+f"BORG_RSH=ssh -i /k\nSSH_REPO_HOSTKEY={ED}\nBORG_ARCHNAME=::x-old\n",
+                   'mka':f"BKP_PULL=direct\nSSH_REPO={MK}/ok\nSENTRY_ALERTS=bkp_error\n",'mkf':f"BKP_PULL=direct\nSSH_REPO={MK}/fail\nSENTRY_ALERTS=bkp_error\n",
+                   'mkc':f"BKP_PULL=direct\nSSH_REPO={MK}/fail\nSSH_ENV=commande\nSENTRY_ALERTS=bkp_error\n",
+                   'mke':f"BKP_PULL=direct\nSSH_REPO={MK}/err\nSENTRY_ALERTS=bkp_error\n",
+                   'mkg':f"BKP_PULL=direct\nSSH_REPO={MK}/err\nSSH_ENV=commande\nSENTRY_ALERTS=bkp_error\n",
+                   'mkh':f"BKP_PULL=direct\nSSH_REPO={MK}/ok\nSSH_ENV=commande\nSENTRY_ALERTS=bkp_error\n",
+                   'sfw':"BKP_PULL=direct\nSSH_REPO=sftp://u:p/w@h/p\n",'scw':"BKP_PULL=direct\nSSH_REPO=u:p/w@h:/r\n",'sdg':"BKP_PULL=direct\nSSH_REPO=ssh://u:123@h/p\n",
+                   'rrc':dr+f"BORG_RSH=ssh -i /k\nSSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/root/.ssh/id_borg\nSSH_ENV=commande\n",
+                   'rkx':f"BKP_PULL=direct\nSSH_REPO=sftp://u:mdp@depot/srv/x\nSSH_REPO_HOSTKEY={ED}\nSSH_REPO_KEY=/k%%x\n",
+                   'rpc':dr+f"SSH_REPO_HOSTKEY={ED}\nBORG_RSH=ssh -i /k%x\n",
                    'rcr':"BKP_PULL=direct\nSSH_REPO=ssh://u:mdp@depot/srv/x\n",'rs2':"BKP_PULL=direct\nSSH_REPO=sftp://u:mdp@depot/srv/x\n",
                    'rmk':"BKP_PULL=direct\nSSH_REPO=ssh://borg@depot/srv/{fqdn}\n",'rml':f"BKP_PULL=direct\nSSH_REPO={SR}\n  suite\n",
                    'rlc':f"bkp_pull=direct\nSSH_REPO={SR}\n",'rnl':"BKP_PULL=di\n  rect\n"+tire,'rpe':"BKP_PULL=pull\nSSH_ENV=autre\n"+tire,
@@ -31276,11 +31369,29 @@ sys.exit(0)
                 bl=[json.loads(x) for x in (open(blog).read().splitlines()[n0[1]:] if os.path.exists(blog) else [])]
                 return rl,bl
             allb=[]
-            def run(nick,no_index=True,rcf=rc):
+            sent=[]   # story 134 : alertes Sentry capturées (message, niveau, extra) par run(sentry=True)
+            def _fake_sentry():
+                import types
+                class _Sc:
+                    fingerprint=None
+                    def __init__(s): s.extra={}
+                    def __enter__(s): return s
+                    def __exit__(s,*a): return False
+                    def set_tag(s,k,v): pass
+                    def set_extra(s,k,v): s.extra[k]=v
+                sc=_Sc(); fm=types.ModuleType('sentry_sdk')
+                fm.capture_message=lambda msg,level='error': sent.append((msg,level,dict(sc.extra)))
+                fm.flush=lambda timeout=0: None
+                st=contextlib.ExitStack()
+                st.enter_context(mock.patch.dict(sys.modules,{'sentry_sdk':fm}))
+                st.enter_context(mock.patch.dict(globals(),{'_sentry_dsn':lambda: 'https://k@o0.ingest.sentry.io/0','_sentry_client':lambda sdk: object(),
+                                                            '_sentry_scope':lambda sdk: sc}))
+                return st
+            def run(nick,no_index=True,rcf=rc,debug=0,sentry=False):
                 b=BorgHelper(cfgfile=rcf,cache_dir=os.path.join(d,'cache'))
-                n0=mark(); o=io.StringIO(); code=0
-                with mock.patch.dict(os.environ,PATHENV),contextlib.redirect_stdout(o),contextlib.redirect_stderr(o):
-                    try: b.backup(nick,no_index=no_index)
+                n0=mark(); o=io.StringIO(); code=0; sent.clear()
+                with mock.patch.dict(os.environ,PATHENV),contextlib.redirect_stdout(o),contextlib.redirect_stderr(o),(_fake_sentry() if sentry else contextlib.nullcontext()):
+                    try: b.backup(nick,no_index=no_index,debug=debug)
                     except SystemExit as e: code=e.code or 0
                     except Exception as e: code=f"{type(e).__name__}: {e}"
                 rl,bl=logs(n0); allb[:]=bl
@@ -31394,19 +31505,96 @@ sys.exit(0)
             res['sans BKP_PULL ltc : tunnel en commande d\'avant']=(code==0 and len(rl)==1
                 and norm(a)==FULL('ltc',[PW+f"exec env BORG_EXIT_CODES=legacy BORG_REPO={repo}"],head=['-T'],remfo='2222:localhost:22')
                 and not renv(rl[0]) and len(bc)==1 and bc[0]['env']==dict(ENV0,BORG_REPO=repo) and rows==['success'],code,a,bc,rows,out[-300:])
-            CHOIX=("BORG_RSH du rc et SSH_REPO_HOSTKEY : choisir l'un — retirer BORG_RSH de [DEFAULT] et le poser dans les sections qui en ont "
-                   "besoin, ou retirer SSH_REPO_HOSTKEY")
             KEYX="SSH_REPO_KEY contient « % » ou « ${ » (jetons de ssh : `-i` ne les accepte pas) — renommer la clé du client"
             NOREPO="BKP_PULL = direct sans SSH_REPO (dépôt joint par le borg du client) — poser SSH_REPO = ssh://…"
             TUN="BKP_PULL = tunnel sans SSH_REMFO (tunnel inverse -R) — poser SSH_REMFO, ou BKP_PULL = direct"
             MARK="SSH_REPO à marqueur {…} ou sur plusieurs lignes — dépôt du client inconnu"
-            CRED=("SSH_REPO refusé en direct ({}) : identifiants possibles (« @ » ou « = » dans le chemin compris) ou forme non ssh — il passerait "
-                  "dans la commande, visible dans ps ; utiliser ssh://utilisateur@hôte/chemin et une clé ssh")
+            # story 134 (décisions de l'utilisateur du 2026-12-15) : SSH_REPO à identifiants ou non ssh, BORG_RSH du rc + SSH_REPO_HOSTKEY : [WARN], Bkp lancé
+            res134={}
+            W1=lambda n,sf: (f"[WARN] {n}: SSH_REPO ({sf}) : identifiants possibles ou forme non ssh — passé au borg du client dans la commande, "
+                             "visible dans ps des deux machines (ailleurs : schéma seul) ; préférer ssh://utilisateur@hôte/chemin et une clé ssh")
+            W2=lambda n: f"[WARN] {n}: BORG_RSH du rc ignoré pour le Bkp tiré — SSH_REPO_HOSTKEY posée : BORG_RSH construit, clé d'hôte épinglée"
+            for nk,url,sf in (('rcr','ssh://u:mdp@depot/srv/x','ssh://…'),('rs2','sftp://u:mdp@depot/srv/x','sftp://…')):
+                code,out,rl,bc,rows=run(nk); a=one(rl)
+                res134[f'direct, SSH_REPO {sf} à identifiants : [WARN] schéma seul, Bkp lancé ({nk})']=(code==0 and len(rl)==1
+                    and norm(a)==FULL(nk,[f"exec env BORG_REPO={url}"]) and len(bc)==1 and bc[0]['env']==dict(ENV0,BORG_REPO=url)
+                    and out.count(W1(nk,sf))==1 and out.count('[WARN] '+nk+': SSH_REPO')==1 and 'chemin local' not in out and 'mdp' not in out
+                    and 'refusé' not in out and '[WARN] '+nk+': BORG_RSH' not in out and rows==['success'],code,a,bc,rows,out[-500:])
+            code,out,rl,bc,rows=run('rrh'); a=one(rl)
+            res134['direct, BORG_RSH de la section + SSH_REPO_HOSTKEY : [WARN], construit épinglé (env, commande, --rsh)']=(code==0 and len(rl)==1
+                and norm(a)==FULL('rrh',[f"exec env BORG_REPO={SR} BORG_RSH={shlex.quote(RSH('rrh'))}"],RSH('rrh'))
+                and renv(rl[0])==dict(ENV0,BORG_REPO=SR,BORG_RSH=RSH('rrh')) and len(bc)==1 and bc[0]['argv'][3:5]==['--rsh',RSH('rrh')]
+                and bc[0]['env']==dict(ENV0,BORG_REPO=SR,BORG_RSH=RSH('rrh')) and out.count(W2('rrh'))==1 and 'ssh -i /k' not in str(a)
+                and 'ssh -i /k' not in str(bc[0]['argv']) and 'HostKeyAlias=borghelper-rrh' in str(a) and 'SSH_REPO:' not in out and rows==['success'],
+                code,a,bc,rows,out[-500:])
+            code,out,rl,bc,rows=run('ddh',rcf=rcd); a=one(rl)
+            res134['direct, BORG_RSH de [DEFAULT] + SSH_REPO_HOSTKEY : [WARN], construit épinglé']=(code==0 and len(rl)==1
+                and norm(a)==FULL('ddh',[f"exec env BORG_REPO={SR} BORG_RSH={shlex.quote(RSH('ddh',False))}"],RSH('ddh',False))
+                and len(bc)==1 and bc[0]['argv'][3:5]==['--rsh',RSH('ddh',False)] and bc[0]['env']==dict(ENV0,BORG_REPO=SR,BORG_RSH=RSH('ddh',False))
+                and out.count(W2('ddh'))==1 and 'ssh -i /kd' not in str(a) and rows==['success'],code,a,bc,rows,out[-500:])
+            code,out,rl,bc,rows=run('dpi')
+            res134['direct épinglé sans BORG_RSH du rc : pas de [WARN] « ignoré »']=('BORG_RSH du rc ignoré' not in out and 'SSH_REPO (' not in out and code==0,code,out[-300:])
+            code,out,rl,bc,rows=run('dde',rcf=rcd)
+            res134['BORG_RSH vide dans la section + HOSTKEY : absente, pas de [WARN] « ignoré »']=('BORG_RSH du rc ignoré' not in out and code==0,code,out[-300:])
+            # story 134, revue 1 rows 5, 7, 8, 9 : le mot de passe d'un SSH_REPO à identifiants (« p'a$b c ») ne sort jamais de borgHelper
+            # (sorties, relais de borg, JSON, trace -d, Sentry) ; commande distante, argv du ssh et env du borg gardent la vraie valeur
+            def leak(txt): return any(x in txt for x in (PWD,"a$b c",MK))
+            QU=shlex.quote(MK+'/ok')
+            for nk,suf,head,dbg,fail in (('mka','/ok',None,0,False),('mkh','/ok',['-T'],0,False),('mkf','/fail',None,0,True),('mkc','/fail',['-T'],0,True),
+                                         ('mke','/err',None,1,True),('mkg','/err',['-T'],1,True)):
+                code,out,rl,bc,rows=run(nk,debug=dbg,sentry=fail); a=one(rl); url=MK+suf; Q=shlex.quote(url)
+                pre=[PW+f"exec env BORG_EXIT_CODES=legacy BORG_REPO={Q}"] if head else [f"exec env BORG_REPO={Q}"]
+                res134[f'identifiants à métacaractères {nk} ({"commande" if head else "sendenv"}, {"échec" if fail else "succès"}{", -d" if dbg else ""}) : valeur juste dans l\'argv et l\'env, nulle part ailleurs']=(
+                    code==(2 if fail else 0) and len(rl)==1 and norm(a)==FULL(nk,pre,head=head) and len(bc)==1 and bc[0]['env']==dict(ENV0,BORG_REPO=url)
+                    and rows==(['error'] if fail else ['success']) and not leak(out) and 'ssh://…' in out
+                    and out.count(W1(nk,'ssh://…'))==1 and 'chemin local' not in out
+                    and (not fail or (len(sent)==1 and not leak(json.dumps(sent,ensure_ascii=False)) and not leak(json.dumps(sent)) and sent[0][2].get('exitcode')==2
+                                      and (suf!='/fail' or 'ssh://…' in sent[0][0])))
+                    and (fail or ('"location": "ssh://\\u2026"' in out and not leak(json.dumps(bc[0]['argv'])+'' ) )),
+                    code,rows,len(sent),out[-1500:],list(sent))
+            for nk,url in (('sfw','sftp://u:p/w@h/p'),('scw','u:p/w@h:/r')):   # row 17 : « / » non encodé dans le mot de passe
+                code,out,rl,bc,rows=run(nk); a=one(rl)
+                res134[f'mot de passe à « / » ({url}) : jamais en clair, même cité réécrit par borg ({nk})']=(code==0 and 'p/w' not in out and 'u:p/' not in out
+                    and 'p%2fw' not in out and 'p%2Fw' not in out and 'mot de passe encode '+_secret_form(url) in out
+                    and f"exec env BORG_REPO={shlex.quote(url)}" in a and len(bc)==1 and bc[0]['env']==dict(ENV0,BORG_REPO=url) and rows==['success'],code,out[-700:],a)
+            code,out,rl,bc,rows=run('sdg')
+            m_=re.search(r'^\{$',out,re.M)
+            try: js_=json.loads(out[m_.start():]) if m_ else {}
+            except ValueError: js_={}
+            res134['mot de passe numérique (123) aussi taille : JSON du Bkp valide, tailles intactes']=(code==0 and js_.get('archive',{}).get('stats',{}).get('original_size')==123
+                and js_['archive']['stats'].get('compressed_size')==1230 and js_.get('repository',{}).get('location','').startswith('ssh://') and '123@' not in out,code,out[-700:])
+            code,out,rl,bc,rows=run('rrc'); a=one(rl)
+            res134['direct, BORG_RSH du rc + HOSTKEY, commande : préfixe construit, jamais le BORG_RSH du rc']=(code==0 and len(rl)==1 and out.count(W2('rrc'))==1
+                and norm(a)==FULL('rrc',[PW+f"exec env BORG_EXIT_CODES=legacy BORG_REPO={SR} BORG_RSH={shlex.quote(RSH('rrc'))}"],RSH('rrc'),['-T'])
+                and 'ssh -i /k' not in str(a) and len(bc)==1 and bc[0]['env']==dict(ENV0,BORG_REPO=SR,BORG_RSH=RSH('rrc')) and rows==['success'],code,a,bc,rows,out[-400:])
+            st_=_sentry_scrub_text(f"échec {MK}/ok mot de passe {PWD} ; sdg 123 ; u:p/w")
+            res134['_sentry_scrub_text : valeur entière et mot de passe seul masqués']=(PWD not in st_ and 'a$b c' not in st_ and MK not in st_ and 'p/w' not in st_,st_)
+            code,out,rl,bc,rows=run('rkx')
+            res134['identifiants + HOSTKEY + SSH_REPO_KEY mal formée : refus de la clé, mot de passe absent']=(code==2 and "SSH_REPO_KEY contient « % »" in out
+                and not rl and 'mdp' not in out and rows==['error'],code,out[-400:],rl,rows)
+            code,out,rl,bc,rows=run('rpc'); a=one(rl)
+            res134['BORG_RSH du rc à « % » mal formé + SSH_REPO_HOSTKEY : ignoré sans refus']=(code==0 and len(rl)==1 and out.count(W2('rpc'))==1
+                and 'rc illisible' not in out and norm(a)==FULL('rpc',[f"exec env BORG_REPO={SR} BORG_RSH={shlex.quote(RSH('rpc',False))}"],RSH('rpc',False))
+                and rows==['success'],code,a,rows,out[-400:])
+            def _de(dd,nick='x'):
+                c_=configparser.ConfigParser(); c_.optionxform=str; c_.read_dict({'x':dd}); return _bkp_direct_env(c_['x'],nick)
+            for v in ("u:mdp@h:/r","ssh://borg@depot/srv/root@srv1","borg@depot:/srv/a=b","s3:cle:secret@bucket/p","inconnu://h/p","sftp://u:mdp@h/p"):
+                e_,er_,w_=_de({'SSH_REPO':v}); sf_=_secret_form(v)
+                res134[f'SSH_REPO accepté avec [WARN] : {_secret_form(v)} ({v[:6]}…)']=(sf_ is not None and er_ is None and e_=={'BORG_REPO':v}
+                    and w_==[W1('x',sf_)[len('[WARN] '):]] and v not in w_[0],e_,er_,w_)
+            e_,er_,w_=_de({'SSH_REPO':'ssh://u:mdp@h/p','BORG_RSH':'ssh -i /k','SSH_REPO_HOSTKEY':ED,'SSH_REPO_KEY':'/root/.ssh/id_borg'},'n1')
+            res134['identifiants + HOSTKEY + BORG_RSH du rc : deux [WARN] dans l\'ordre, construit épinglé']=(er_ is None and w_==[W1('n1','ssh://…')[7:],W2('n1')[7:]]
+                and e_=={'BORG_REPO':'ssh://u:mdp@h/p','BORG_RSH':RSH('n1')},e_,er_,w_)
+            e_,er_,w_=_de({'SSH_REPO':'ssh://u:mdp@h/p','SSH_REPO_HOSTKEY':ED,'SSH_REPO_KEY':'/k%%x'},'n2')
+            res134['identifiants + clé mal formée : refus de la clé, [WARN] non rendu (perdu avec le refus), valeur jamais citée']=(e_ is None and er_ is not None and 'mdp' not in er_ and w_==[],e_,er_,w_)
+            code,out,rl,bc,rows=run('rho')
+            res134['direct, BORG_RSH du rc + SSH_REPO_HOSTKEY, OpenSSH < 8.5 : [WARN] et ligne d\'aide (pull_khc)']=(code==2 and "[ERREUR] rho: OpenSSH ≥ 8.5 requis sur le client (KnownHostsCommand)" in out
+                and out.count(W2('rho'))==1 and len(rl)==1 and rows==['error'],code,out[-500:],rows)
             REF={'rbad':"BKP_PULL inconnu (« pull » ; attendu : tunnel ou direct)",
                  'rcf':("BKP_PULL = direct avec SSH_REMFO : conflit (direct = sans tunnel -R) — retirer SSH_REMFO (ou la vider dans la section si elle "
                         "vient de [DEFAULT]), ou BKP_PULL = tunnel"),
-                 'rnr':NOREPO,'rnv':NOREPO,'rtu':TUN,'rtv':TUN,'rhk':"clé d'hôte du dépôt mal formée (SSH_REPO_HOSTKEY)",'rky':KEYX,'rk2':KEYX,'rrh':CHOIX,
-                 'rcr':CRED.format('ssh://…'),'rs2':CRED.format('sftp://…'),'rmk':MARK,'rml':MARK,
+                 'rnr':NOREPO,'rnv':NOREPO,'rtu':TUN,'rtv':TUN,'rhk':"clé d'hôte du dépôt mal formée (SSH_REPO_HOSTKEY)",'rky':KEYX,'rk2':KEYX,
+                 'rmk':MARK,'rml':MARK,
                  'rlc':"clé « bkp_pull » : s'écrit BKP_PULL (majuscules — sinon ignorée, Bkp local)",
                  'rnl':"BKP_PULL inconnu (« di rect » ; attendu : tunnel ou direct)",'rpe':"BKP_PULL inconnu (« pull » ; attendu : tunnel ou direct)",
                  'rse':"SSH_ENV inconnu (« autre » ; attendu : sendenv ou commande)",'rtb':MARK,
@@ -31415,7 +31603,7 @@ sys.exit(0)
                 code,out,rl,bc,rows=run(nk)
                 res[f'refus {nk}']=(code==2 and f"[ERREUR] {nk}: {msg} — rien lancé" in out and not rl and not allb and rows==['error']
                                     and 'mdp' not in out,code,out[-300:],rl,allb,rows)
-            for nk,rcf,msg in (('ddh',rcd,CHOIX),('ddn',rcd,NOREPO),('dwc',rcw,"clé « Bkp_Pull » : s'écrit BKP_PULL (majuscules — sinon ignorée, Bkp local)")):
+            for nk,rcf,msg in (('ddn',rcd,NOREPO),('dwc',rcw,"clé « Bkp_Pull » : s'écrit BKP_PULL (majuscules — sinon ignorée, Bkp local)")):
                 code,out,rl,bc,rows=run(nk,rcf=rcf)
                 res[f'refus [DEFAULT] {nk}']=(code==2 and f"[ERREUR] {nk}: {msg} — rien lancé" in out and not rl and not allb and rows==['error'],code,out[-300:],rl,allb,rows)
             code,out,rl,bc,rows=run('rbi',no_index=False)
@@ -31441,7 +31629,7 @@ sys.exit(0)
             res['direct : _borg_runs_elsewhere vrai, _repo_local_path None (BkpReconcile non vérifiable), place jamais lue ici']=(
                 _borg_runs_elsewhere(loc['x']) is True and BorgHelperDB._repo_local_path(loc['x']) is None and b.db.repo_orphan_checkable('dse') is False
                 and _storage_of(loc['x'],'x',resolve=lambda p_: (None,None,None))['target'] is None,)
-            SN='dse,dpi,drc,dky,drk,rbad,rcr,rlc,lsr,tun'
+            SN='dse,dpi,drc,dky,drk,rbad,rcr,rrh,rs2,rpc,rlc,lsr,tun'
             o=io.StringIO()
             with contextlib.redirect_stdout(o),contextlib.redirect_stderr(io.StringIO()): c1=b.status(SN,as_json=True)
             try: js={x['nick']:x for x in json.loads(o.getvalue())}
@@ -31451,7 +31639,10 @@ sys.exit(0)
                 and js.get('drc',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,'BORG_RSH':None,'rsh':'rc'}
                 and js.get('dky',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,'BORG_RSH':None,'rsh':'client','ignored':['SSH_REPO_KEY']}
                 and js.get('drk',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,'BORG_RSH':None,'rsh':'rc','ignored':['SSH_REPO_KEY']}
-                and js.get('rbad',{}).get('bkp_pull')=={'error':REF['rbad']} and js.get('rcr',{}).get('bkp_pull')=={'error':REF['rcr']}
+                and js.get('rbad',{}).get('bkp_pull')=={'error':REF['rbad']} and js.get('rcr',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':'ssh://…','BORG_RSH':None,'rsh':'client'}
+                and js.get('rrh',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,'BORG_RSH':RSH('rrh'),'rsh':'construit','ignored':['BORG_RSH']}
+                and js.get('rs2',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':'sftp://…','BORG_RSH':None,'rsh':'client'}
+                and js.get('rpc',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,'BORG_RSH':RSH('rpc',False),'rsh':'construit','ignored':['BORG_RSH']}
                 and js.get('rlc',{}).get('bkp_pull')=={'error':REF['rlc']} and 'mdp' not in o.getvalue()
                 and 'lsr' in js and 'bkp_pull' not in js['lsr'] and 'tun' in js and 'bkp_pull' not in js['tun'],c1,o.getvalue()[-800:])
             o=io.StringIO()
@@ -31461,13 +31652,27 @@ sys.exit(0)
                 and H+f"BORG_RSH={RSH('dpi')}\n" in t and H+"BORG_RSH du rc (dans la commande distante et en --rsh)\n" in t
                 and H+"BORG_RSH : aucun (ssh du client avec sa propre config et son known_hosts) — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY\n" in t
                 and H+"BORG_RSH du rc (dans la commande distante et en --rsh) — SSH_REPO_KEY ignorée sans SSH_REPO_HOSTKEY\n" in t
-                and f"  Bkp tiré : {REF['rbad']} — Bkp refusé\n" in t and f"  Bkp tiré : {REF['rcr']} — Bkp refusé\n" in t
-                and f"  Bkp tiré : {REF['rlc']} — Bkp refusé\n" in t and 'mdp' not in t and t.count('Bkp tiré')==8,t[-1200:])
+                and f"  Bkp tiré direct (sans tunnel), borg du client : BORG_REPO=ssh://…\n    BORG_RSH : aucun (ssh du client avec sa propre config et son known_hosts)\n" in t
+                and H+f"BORG_RSH={RSH('rrh')} — BORG_RSH du rc ignoré (SSH_REPO_HOSTKEY posée)\n" in t
+                and f"  Bkp tiré direct (sans tunnel), borg du client : BORG_REPO=sftp://…\n    BORG_RSH : aucun" in t and 'SSH_REPO_KEY ignorée' in t and t.count('SSH_REPO_KEY ignorée')==2 and t.count('BORG_RSH du rc ignoré (SSH_REPO_HOSTKEY posée)')==2
+                and f"  Bkp tiré : {REF['rbad']} — Bkp refusé\n" in t
+                and f"  Bkp tiré : {REF['rlc']} — Bkp refusé\n" in t and 'mdp' not in t and t.count('Bkp tiré')==11,t[-1800:])
+            o=io.StringIO()
+            with contextlib.redirect_stdout(o),contextlib.redirect_stderr(io.StringIO()): c2=BorgHelper(cfgfile=rcd,cache_dir=os.path.join(d,'cache')).status('ddh',as_json=True)
+            try: j2={x['nick']:x for x in json.loads(o.getvalue())}
+            except ValueError: j2={}
+            res134['Status -j ddh ([DEFAULT] BORG_RSH + HOSTKEY) : construit, ignored BORG_RSH']=(c2==0 and j2.get('ddh',{}).get('bkp_pull')=={'mode':'direct','BORG_REPO':SR,
+                'BORG_RSH':RSH('ddh',False),'rsh':'construit','ignored':['BORG_RSH']},c2,o.getvalue()[-500:])
             res['borg du PATH jamais appelé (BORG_EXE toujours suivi)']=(not os.path.exists(trap),)
             bad={k:v for k,v in res.items() if not v[0]}
+            bad134={k:v for k,v in res134.items() if not v[0]}
             if bad: print(f"  {bad}")
-            return not bad
-        check("BKP_PULL par le vrai backup() : direct sans -R (sendenv, commande, épinglé, BORG_RSH du rc, absent), tunnel, refus avant ssh, sans BKP_PULL = 1.0.217, Status (story 119)",_pull_bkp_119)
+            if bad134: print(f"  {{'134': {bad134}}}")
+            return not bad and not bad134
+        def _pull_bkp_119_clean():   # revue 134 row 22 : les secrets d'essai ne restent jamais dans le processus du selftest
+            try: return _pull_bkp_119()
+            finally: _REPO_SECRETS.clear()
+        check("BKP_PULL par le vrai backup() : direct sans -R (sendenv, commande, épinglé, BORG_RSH du rc, absent), tunnel, refus avant ssh, sans BKP_PULL = 1.0.217, Status (story 119)",_pull_bkp_119_clean)
         def _absent_unit_118():
             """1.0.217 (story 118, décisions de l'utilisateur des 2026-11-09 et 2026-11-11) : client absent = ssh en 255 sur une erreur
             RÉSEAU avant borg. Lignes de ssh MESURÉES (OpenSSH 8.9p1, work/s118/messages.md, LC_ALL=fr_FR.UTF-8 comme boex), en dur :
@@ -43515,6 +43720,7 @@ def _sentry_scrub_text(text):
     2026/09/27) — un chemin de sauvegarde ne doit jamais sortir du processus. 1.0.212 (story 96) : ligne de fichier recopiée par
     configparser (rc illisible : la passphrase d'une ligne sans « = » n'est pas celle de l'environnement) -> '[redacted]'."""
     if not isinstance(text,str) or not text: return text
+    text=_secret_scrub(text)   # 1.0.233 (story 134) : mot de passe d'un SSH_REPO, y compris hors d'une URL
     text=_SENTRY_RC_LINE_RE.sub(lambda m: m.group(1)+"'[redacted]'",text)
     for env in _SENTRY_SECRET_ENVS:
         v=os.environ.get(env)
@@ -43694,6 +43900,7 @@ def sentry_alert(kind,nick,message,cfg,extra=None,release=None,flush_timeout=5,l
     Ne lève jamais : une alerte ne doit pas faire échouer la sauvegarde ni le watcher. flush_timeout (1.0.209) : attente de l'envoi
     (mesure de place de fin de Bkp : le reste de son budget)."""
     if kind not in _sentry_alert_kinds(cfg): return False
+    message=_secret_scrub(message); extra=_secret_scrub(extra)   # 1.0.233 (story 134) : SSH_REPO à identifiants, schéma seul
     try:
         dsn=_sentry_dsn()
         if not dsn: return False
