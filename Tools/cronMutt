@@ -58,6 +58,7 @@ Les options et les règles d'envoi sont détaillées dans le README.md de Tools.
 
 import getopt,sys
 import configparser
+import difflib
 import io
 import re
 import os
@@ -70,8 +71,10 @@ from urllib.parse import urlsplit,unquote
 import uuid
 from datetime import datetime
 
-Version="0.26"
+Version="0.26.1"
 ### Todo intercepter le keyboard interrupt
+# 0.26.1 securite : "clef inconnue" et "valeur booleenne invalide" ne recopient plus le nom de clef inconnu ni la valeur lus
+#      (section + numero de ligne, et "voulait-on dire <clef connue> ?") ; "clef en double" sans le nom de clef
 # 0.26 ~/.cronMuttrc lu sans -C s'il existe (absent : rien ; invalide : avertissement puis on continue, rien d'applique) ;
 #      sans section demandee : [default] si le fichier en a une, sinon la 1re section
 # 0.25.2 aide : -o no documenté
@@ -234,7 +237,9 @@ class ConfigFileError(Exception):
     Levée par loadConfigFile ; l'appelant décide : fatale pour -C (configError),
     simple avertissement pour le fichier implicite. missing vaut True quand le
     fichier n'existe pas (le fichier implicite absent n'est pas une erreur).
-    Le message ne contient jamais le texte d'une ligne du fichier.
+    Le message ne contient jamais le texte d'une ligne du fichier, ni un nom de
+    clef inconnu ou en double, ni une valeur (seuls : chemin, nom de section,
+    numéro de ligne, noms de clefs connues).
     """
     def __init__(self,message,missing=False):
         super().__init__(message)
@@ -265,6 +270,64 @@ def configHasDefaultSection(configText):
     probe=configparser.ConfigParser(interpolation=None,strict=False,default_section='\x00cronMutt-sans-default')
     probe.read_string(configText)
     return(probe.has_section('default'))
+
+def findConfigKeyLine(configText,optionxform,keyName,sectionNames):
+    """Retrouve le numéro de ligne d'une clef dans le texte INI, ou None.
+
+    configparser ne garde pas les numéros de ligne : on refait un parcours simple
+    du texte, avec les mêmes règles que lui (lignes lues comme par read_string ;
+    commentaires # et ; en début de ligne ignorés ; ligne de continuation = plus
+    indentée que la clef en cours ; en-tête [...] ; clef = texte avant le premier
+    '=' ou ':', sans blancs, passée par optionxform). Renvoie (numéro,section) pour
+    la première des sectionNames (par ordre de préférence) qui contient la clef ;
+    None si elle n'est retrouvée dans aucune.
+    Le texte des lignes n'est jamais renvoyé ni affiché.
+    """
+    found={}
+    currentSection=None
+    currentKey=None
+    indentLevel=0
+    for lineno,line in enumerate(io.StringIO(configText),start=1):
+        if line.strip().startswith(('#',';')):
+            continue
+        value=line.strip()
+        if not value:
+            continue
+        indent=len(line)-len(line.lstrip())
+        if currentSection is not None and currentKey and indent>indentLevel:
+            continue                                # continuation de la valeur precedente
+        indentLevel=indent
+        header=re.match(r'\[(?P<header>.+)\]',value)
+        if header:
+            currentSection=header.group('header')
+            currentKey=None
+            continue
+        if currentSection is None:
+            continue
+        option=re.match(r'(?P<option>.*?)\s*(?P<vi>[=:])\s*(?P<value>.*)$',value)
+        if option and option.group('option'):
+            currentKey=optionxform(option.group('option').rstrip())
+            found.setdefault((currentSection,currentKey),lineno)
+        else:
+            currentKey=None
+    for sectionName in sectionNames:
+        if (sectionName,keyName) in found:
+            return(found[(sectionName,keyName)],sectionName)
+    return(None)
+
+def describeConfigKey(configText,optionxform,keyName,layerName):
+    """Dit où est une clef dans le fichier : " ligne N dans [section]" (ou " dans [section]").
+
+    La clef peut venir de [default] (héritée par la section) : on cherche d'abord
+    dans la section de la couche, puis dans [default].
+    """
+    try:
+        place=findConfigKeyLine(configText,optionxform,keyName,[layerName,'default'])
+    except Exception:
+        place=None
+    if place is None:
+        return(f" dans [{layerName}]")
+    return(f" ligne {place[0]} dans [{place[1]}]")
 
 def loadConfigFile(spec=None):
     """Lit le fichier de configuration et renvoie les réglages à appliquer.
@@ -316,7 +379,8 @@ def loadConfigFile(spec=None):
     except configparser.DuplicateSectionError as err:
         raise ConfigFileError(f"{path} ligne {err.lineno} : section [{err.section}] en double") from None
     except configparser.DuplicateOptionError as err:
-        raise ConfigFileError(f"{path} ligne {err.lineno} : clef {err.option} en double dans [{err.section}]") from None
+        # Pas err.option : le nom de la clef peut etre un secret
+        raise ConfigFileError(f"{path} ligne {err.lineno} : clef en double dans [{err.section}]") from None
     except configparser.Error as err:
         raise ConfigFileError(f"erreur de syntaxe dans {path} ({type(err).__name__})") from None
 
@@ -342,10 +406,17 @@ def loadConfigFile(spec=None):
     for layerName,layerValues in layers:
         for key,value in layerValues.items():
             if key not in CONFIG_STRING_KEYS and key not in CONFIG_BOOLEAN_KEYS:
-                raise ConfigFileError(f"clef inconnue \"{key}\" dans [{layerName}] de {path}")
+                # Jamais le nom lu : une ligne mal formee peut commencer par un secret.
+                # On donne la section et la ligne ; seule une clef CONNUE proche est citee.
+                place=describeConfigKey(configText,config.optionxform,key,layerName)
+                close=difflib.get_close_matches(key,sorted(CONFIG_STRING_KEYS|CONFIG_BOOLEAN_KEYS),n=1,cutoff=0.75)
+                hint=f" (voulait-on dire {close[0]} ?)" if close else ""
+                raise ConfigFileError(f"clef inconnue{place} de {path}{hint}")
             if key in CONFIG_BOOLEAN_KEYS:
                 if value.lower() not in config.BOOLEAN_STATES:
-                    raise ConfigFileError(f"valeur booléenne invalide \"{value}\" pour {key} dans [{layerName}] de {path} (true/false, yes/no, 1/0, on/off)")
+                    # Jamais la valeur lue : elle peut etre un secret colle au mauvais endroit
+                    place=describeConfigKey(configText,config.optionxform,key,layerName)
+                    raise ConfigFileError(f"valeur booléenne invalide pour {key}{place} de {path} (true/false, yes/no, 1/0, on/off)")
                 settings[key]=config.BOOLEAN_STATES[value.lower()]
             else:
                 settings[key]=value

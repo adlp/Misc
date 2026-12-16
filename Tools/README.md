@@ -5,7 +5,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | Outil | Langage | Version | Description |
 |---|---|---|---|
 | `checkssl` | bash | 1.5 | État d'un certificat TLS (serveur ou fichier) et jours restants avant expiration |
-| `cronMutt` | Python 3 | 0.26 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
+| `cronMutt` | Python 3 | 0.26.1 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
@@ -123,10 +123,14 @@ Un drapeau de la ligne de commande (`-E`, `-c`, `-X`, `-T`, `-D`) force `true` ;
 Booléens : `true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`. `-h`, `-V` et `-C` n'ont pas de clef.
 
 **Erreurs avec `-C`** : fichier absent ou illisible, erreur de syntaxe INI, section demandée absente (sauf `default`),
-clef inconnue dans `[default]` ou dans la section appliquée (le message donne la clef et la section ; cela attrape les
-fautes de frappe), booléen invalide. cronMutt écrit `cronMutt: …` sur stderr et sort avec le code 123 (comme l'aide) :
-**la commande n'est pas lancée et aucun mail ne part**. Les messages ne recopient jamais une ligne du fichier. Les
-sections non appliquées ne sont pas vérifiées.
+clef inconnue dans `[default]` ou dans la section appliquée, booléen invalide. cronMutt écrit `cronMutt: …` sur stderr
+et sort avec le code 123 (comme l'aide) : **la commande n'est pas lancée et aucun mail ne part**. Les messages ne
+recopient jamais une ligne du fichier, ni un nom de clef inconnu, ni une valeur (un secret peut se trouver au mauvais
+endroit) : ils donnent la section et le numéro de ligne, par exemple
+`cronMutt: clef inconnue ligne 12 dans [modeleA] de /chemin/fichier (voulait-on dire subject ?)` (la suggestion
+n'apparaît que si la clef est proche d'une clef connue, et ne cite que la clef connue) ou
+`cronMutt: valeur booléenne invalide pour even_empty ligne 5 dans [default] de /chemin/fichier (true/false, yes/no, 1/0, on/off)`.
+Les sections non appliquées ne sont pas vérifiées.
 
 **Erreurs avec le fichier implicite** : un `~/.cronMuttrc` présent mais invalide (illisible, répertoire, syntaxe, clef
 inconnue, booléen invalide, texte hors section…) ne bloque rien : cronMutt écrit

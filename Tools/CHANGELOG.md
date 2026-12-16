@@ -1,5 +1,19 @@
 # Changelog — Tools
 
+## cronMutt 0.26.1 — sécurité : plus de secret recopié dans les erreurs de configuration — 2026-12-16
+
+- **Correctif** : le message `clef inconnue "X" dans [section] de <fichier>` recopiait le nom de clef lu (en
+  minuscules). Une ligne mal formée dont le début est un secret (`MonMotDePasse:suite`, mot de passe collé seul sur une
+  ligne `p4ss=`) le faisait apparaître sur stderr, donc dans les mails de cron (`-C` fatal comme `~/.cronMuttrc`
+  implicite). Le message est désormais `clef inconnue ligne 12 dans [modeleA] de <fichier>` : section et numéro de
+  ligne, jamais le nom. Numéro retrouvé par un parcours du texte aux règles de `configparser` (en-têtes, commentaires
+  `#`/`;`, lignes de continuation, clef = texte avant le premier `=` ou `:`) ; non retrouvé : message sans numéro. Si la
+  clef est proche d'une clef connue (`difflib`, seuil 0,75) : ` (voulait-on dire subject ?)`, avec la seule clef connue.
+- **Booléen invalide** : `valeur booléenne invalide pour even_empty ligne 5 dans [default] de <fichier> (…)` ; la
+  valeur n'est plus affichée (elle pouvait être un secret collé au mauvais endroit).
+- **Clef en double** : `<fichier> ligne N : clef en double dans [section]` ; le nom de la clef n'est plus affiché.
+- Inchangés : codes de retour, noms de section, chemin du fichier, autres messages.
+
 ## cronMutt 0.26 — ~/.cronMuttrc implicite, règle de section sans section demandée — 2026-12-16
 
 - **Fichier implicite** : sans `-C`, cronMutt lit `~/.cronMuttrc` (`$HOME`) s'il existe. Absent : silence, comportement
