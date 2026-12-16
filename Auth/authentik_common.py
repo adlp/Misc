@@ -176,12 +176,13 @@ def exit_on_interrupt():
         sys.exit(130)
     signal.signal(signal.SIGINT, handler)
 
-class _MutedStdout:
-    """sys.stdout d'une commande qui modifie des choses : une sortie coupée (`| head` fermé,
-    BrokenPipeError ; toute autre erreur d'écriture de même, disque plein par exemple) ne doit
-    jamais interrompre le travail. À la première coupure la sortie
-    devient muette (écritures suivantes avalées ; le descripteur 1 est redirigé vers /dev/null,
-    donc plus d'erreur non plus à la fermeture de l'interpréteur) ; stderr n'est pas touché."""
+class _MutedStream:
+    """sys.stdout et sys.stderr d'une commande qui modifie des choses : une sortie coupée (`| head`
+    fermé, BrokenPipeError ; toute autre erreur d'écriture de même, disque plein par exemple,
+    /dev/full) ne doit jamais interrompre le travail. À la première coupure la sortie
+    devient muette (écritures suivantes avalées ; le descripteur est redirigé vers /dev/null,
+    donc plus d'erreur non plus à la fermeture de l'interpréteur). Un flux fermé au départ
+    (`2>&-`, sys.stderr None) n'est pas enveloppé : print(file=None) écrit alors sur stdout."""
     def __init__(self, real):
         self._real = real
         self._muted = False
@@ -221,13 +222,15 @@ class _MutedStdout:
 
 def mute_broken_stdout():
     """À appeler au début d'une commande qui modifie des choses (revoke, revoke-user, disable-user,
-    enable-user) : SIGPIPE ignoré (c'est le défaut de Python) et sortie standard devenant muette
-    quand son lecteur est parti (voir _MutedStdout) ; le travail va jusqu'au bout, le code de
-    sortie est celui du travail."""
+    enable-user) : SIGPIPE ignoré (c'est le défaut de Python) et sorties standard ET d'erreur
+    devenant muettes quand leur lecteur est parti ou plein (voir _MutedStream) ; le travail va
+    jusqu'au bout, le code de sortie est celui du travail."""
     if hasattr(signal, 'SIGPIPE'):
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    if sys.stdout is not None and not isinstance(sys.stdout, _MutedStdout):
-        sys.stdout = _MutedStdout(sys.stdout)
+    if sys.stdout is not None and not isinstance(sys.stdout, _MutedStream):
+        sys.stdout = _MutedStream(sys.stdout)
+    if sys.stderr is not None and not isinstance(sys.stderr, _MutedStream):
+        sys.stderr = _MutedStream(sys.stderr)
 
 @contextlib.contextmanager
 def _sigpipe_ignored():

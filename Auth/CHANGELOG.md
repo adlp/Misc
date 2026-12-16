@@ -1,5 +1,9 @@
 # Changelog — Auth
 
+## authentik-ctl 1.2.3 — sortie d'erreur coupée ou pleine (3e revue) — 2026-12-16
+
+- `revoke`, `revoke-user`, `disable-user`, `enable-user` : une sortie d'erreur coupée ou pleine (`2>&1 | head -1`, `2>/dev/full`) n'interrompt plus le travail (code 120 avant, arrêt au milieu de la boucle). Même protection que la sortie standard : écritures avalées, descripteur 2 redirigé vers /dev/null à la première erreur ; code de sortie = celui du travail. Les listes (`sessions`, `events`) sont inchangées.
+
 ## Docs — README et authentikrc.example : corrections de la 2e revue — 2026-12-16
 
 - README : `sessions` liste aussi les sessions expirées ; `revoke-user` les compte et les révoque (question « Révoquer ces N session(s) »), `disable-user` et le filet ne comptent que les non expirées.
