@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.5.2"
+__version__ = "1.6.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -79,6 +79,13 @@ p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur o
 p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
 
+# revoke-ip : toutes les sessions d'une adresse IP ou d'un réseau
+p_revi = sub.add_parser('revoke-ip', parents=[common], help='Révoquer toutes les sessions d’adresses IP ou de réseaux',
+                        description="Révoque toutes les sessions dont la dernière IP (last_ip) est l'adresse donnée ou comprise dans le réseau donné (IPv4 ou IPv6, CIDR : 192.0.2.0/24, 2001:db8::/48), après une confirmation [o/N] par argument (en interactif, liste relue avant l'argument suivant). Réseau /0 et réseau avec bits d'hôte (192.0.2.10/24) refusés (code 2) ; une adresse IPv4 mappée (::ffff:192.0.2.1) est la même que son IPv4. Sessions expirées comprises ; sessions sans IP lisible jamais visées. Aucune session : rien à faire, pas un échec. Jeton non superutilisateur : avertissement. hideuser non appliqué.")
+p_revi.add_argument('ip', nargs='+', type=ak.parse_ip_target, metavar='IP', help="adresse IP (v4 ou v6) ou réseau CIDR (192.0.2.0/24, 2001:db8::/48)")
+p_revi.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
+p_revi.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
+
 # disable-user / enable-user : PATCH is_active
 p_dis = sub.add_parser('disable-user', aliases=['kick-ban'], parents=[common], help='Désactiver des comptes et couper toutes leurs sessions',
                        description="Désactive les comptes donnés (nom, sans casse si unique, ou #pk) : connexion impossible, sessions supprimées par le serveur puis vérifiées (celles qui restent sont révoquées). Refuse le compte du jeton (et tout compte si users/me/ est illisible). Confirmation [o/N] par utilisateur ; jeton non superutilisateur : avertissement ; compte déjà désactivé : ses sessions restantes sont révoquées sans question. hideuser non appliqué.")
@@ -119,11 +126,11 @@ if args.cmd == 'sync-source' and not args.slug and not args.all_sources:
 if args.cmd == 'sync-source' and args.timeout is not None and not args.wait:
     p_sync.error("--timeout sans objet sans --wait")
 args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user', 'show': 'session'}.get(args.cmd, args.cmd)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
+if args.cmd in ('revoke', 'revoke-user', 'revoke-ip', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
 # commandes de modification : sortie coupée = sortie muette, le travail continue (code = celui du travail)
-if args.cmd in ('revoke', 'revoke-user', 'disable-user', 'enable-user', 'sync-source'):
+if args.cmd in ('revoke', 'revoke-user', 'revoke-ip', 'disable-user', 'enable-user', 'sync-source'):
     ak.mute_broken_stdout()
 
 # 🔧 Lecture du fichier INI
@@ -135,6 +142,10 @@ if args.cmd == 'revoke':
 
 if args.cmd == 'revoke-user':
     failed = ak.revoke_user_sessions(cfg, args.user, args.full, args.yes)
+    sys.exit(1 if failed else 0)
+
+if args.cmd == 'revoke-ip':
+    failed = ak.revoke_ip_sessions(cfg, args.ip, args.full, args.yes)
     sys.exit(1 if failed else 0)
 
 if args.cmd == 'disable-user':

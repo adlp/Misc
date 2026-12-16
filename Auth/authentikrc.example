@@ -28,7 +28,7 @@
 #
 # Droits du compte du jeton : le jeton a les droits de son compte.
 #   - superutilisateur (groupe avec « Superuser » coché) : RECOMMANDÉ, et nécessaire pour voir
-#     toutes les sessions (sessions, revoke-user, disable-user, « still logged in » de last-authentik) :
+#     toutes les sessions (sessions, revoke-user, revoke-ip, disable-user, « still logged in » de last-authentik) :
 #     Authentik ne renvoie, à un compte non superutilisateur, que ses propres sessions
 #     (comportement rapporté, jamais vérifié sur l'instance : les permissions ci-dessous
 #     peuvent ne pas suffire pour les sessions des autres comptes, à confirmer chez vous) ;
@@ -44,6 +44,9 @@
 #                                     « introuvable ou illisible par ce jeton », code 1. Authentik filtre les
 #                                     objets selon les droits, d'où possiblement un 404 et non un 403 :
 #                                     déduit de son code, NON mesuré sur une instance)
+#       revoke-ip                   : authentik_core.view_authenticatedsession,
+#                                     authentik_core.delete_authenticatedsession ; noms des utilisateurs des
+#                                     sessions : authentik_core.view_user (sans ce droit : affichés #pk)
 #       disable-user                : authentik_core.view_user, authentik_core.change_user,
 #                                     + view_authenticatedsession (vérification finale : sans ce droit
 #                                     le compte est désactivé mais la commande échoue, code 1)
@@ -57,7 +60,7 @@
 #                                     d'exécution des tâches (NON vérifié : compte superutilisateur
 #                                     recommandé ; sans droit : HTTP 403, code 5 à la lecture des sources, code 1 par source ensuite)
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
-#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user, disable-user, session (sur une
+#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user, revoke-ip, disable-user, session (sur une
 #   session introuvable seulement) et sync-source le détectent (champ is_superuser de users/me/, lu
 #   une fois) et écrivent sur stderr, une seule fois : « Avertissement : jeton de USER non
 #   superutilisateur : <conséquence> » — « Authentik peut ne renvoyer que ses propres sessions ;

@@ -64,6 +64,82 @@ def parse_uuid(value):
     except ValueError:
         raise argparse.ArgumentTypeError(f"uuid de session invalide : {value!r}")
 
+class IpTarget:
+    """Adresse IP ou réseau CIDR visé par `revoke-ip` (voir parse_ip_target). label : forme canonique
+    (affichée, relancée) ; kind : « adresse » ou « réseau » ; nets : réseaux comparés (l'adresse est
+    un /32 ou /128 ; une adresse ou un réseau IPv6 d'IPv4 mappées a en plus son équivalent IPv4).
+    Deux cibles de même forme canonique sont égales (un argument donné deux fois n'est traité qu'une fois)."""
+    __slots__ = ('label', 'kind', 'nets')
+
+    def __init__(self, label, kind, nets):
+        self.label, self.kind, self.nets = label, kind, nets
+
+    def __eq__(self, other):
+        return isinstance(other, IpTarget) and self.label == other.label
+
+    def __hash__(self):
+        return hash(self.label)
+
+    def __str__(self):
+        return self.label
+
+    def matches(self, value):
+        """Vrai si `value` (le last_ip d'une session) est une adresse IP lisible comprise dans la cible.
+        Absent (None), pas un texte ou illisible : faux, jamais visé. Une adresse IPv4 mappée
+        (`::ffff:192.0.2.1`) est comparée aussi sous sa forme IPv4 ; une zone IPv6 (`%eth0`) est ignorée."""
+        if not isinstance(value, str):
+            return False
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            return False
+        mapped = getattr(addr, 'ipv4_mapped', None)
+        forms = (addr, mapped) if mapped is not None else (addr,)
+        return any(form in net for form in forms for net in self.nets if form.version == net.version)
+
+def parse_ip_target(value):
+    """Adresse ou réseau visé par `revoke-ip` : adresse IPv4 ou IPv6 (toute écriture : `2001:0db8::1` =
+    `2001:db8::1`) ou réseau CIDR `adresse/N` (N en chiffres : pas de masque `255.255.255.0`).
+    Refusés (erreur argparse, code 2) : texte illisible, zone IPv6 dans l'argument (`fe80::1%eth0`), réseau /0
+    (toutes les sessions : une révocation générale n'est pas une révocation par IP) et réseau avec des bits
+    d'hôte (`192.0.2.10/24` : la commande destructrice ne devine pas entre le réseau `192.0.2.0/24` et
+    l'adresse `192.0.2.10`). IPv4 mappée (`::ffff:192.0.2.1`) : même hôte que `192.0.2.1`, les deux formes
+    se retrouvent (argument comme session) ; un réseau IPv6 qui contient `::ffff:0:0/96` en entier (`::ffff:0:0/96`,
+    `::/64`, `::/1`… : il viserait toutes les sessions IPv4 écrites sous forme mappée, soit un /0 en IPv4) est
+    refusé comme un /0."""
+    def invalid(why=''):
+        return argparse.ArgumentTypeError(f"adresse IP ou réseau CIDR invalide : {value!r}{why}")
+    if '%' in value:
+        raise invalid(" (zone IPv6 « % » non acceptée)")
+    if '/' in value:
+        base, _, bits = value.partition('/')
+        if not re.fullmatch(r'[0-9]{1,3}', bits):
+            raise invalid(" (longueur de préfixe attendue : /N)")
+        try:
+            net = ipaddress.ip_network(value, strict=False)
+            host_bits = ipaddress.ip_address(base) != net.network_address
+        except ValueError:
+            raise invalid()
+        if net.prefixlen == 0:
+            raise argparse.ArgumentTypeError(f"réseau /0 refusé : {value!r} (couvrirait toutes les sessions)")
+        if net.version == 6 and net.supernet_of(ipaddress.ip_network('::ffff:0:0/96')):
+            raise argparse.ArgumentTypeError(f"réseau /0 refusé : {value!r} (contient ::ffff:0:0/96, soit toutes les sessions IPv4 en forme mappée : équivaut à /0 en IPv4)")
+        if host_bits:
+            raise argparse.ArgumentTypeError(f"bits d'hôte dans {value!r} : le réseau serait {net} (une seule adresse : {base})")
+        label, kind = str(net), 'réseau'
+    else:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            raise invalid()
+        net = ipaddress.ip_network(str(addr))
+        mapped = getattr(addr, 'ipv4_mapped', None)
+        label, kind = (f"::ffff:{mapped}" if mapped is not None else str(addr)), 'adresse'
+    nets = [net]
+    if net.version == 6 and net.prefixlen > 96 and getattr(net.network_address, 'ipv4_mapped', None) is not None:
+        nets.append(ipaddress.ip_network((net.network_address.ipv4_mapped, net.prefixlen - 96)))
+    return IpTarget(label, kind, tuple(nets))
+
 def as_text(value):
     """Champ texte d'une réponse de l'API : tel quel si chaîne, None si absent, sinon converti
     (un nombre, une liste… à la place d'une chaîne ne doit pas faire planter l'affichage)."""
@@ -263,8 +339,8 @@ class _MutedStream:
         return getattr(self._real, name)
 
 def mute_broken_stdout():
-    """À appeler au début d'une commande qui modifie des choses (revoke, revoke-user, disable-user,
-    enable-user) : SIGPIPE ignoré (c'est le défaut de Python) et sorties standard ET d'erreur
+    """À appeler au début d'une commande qui modifie des choses (revoke, revoke-user, revoke-ip, disable-user,
+    enable-user, sync-source) : SIGPIPE ignoré (c'est le défaut de Python) et sorties standard ET d'erreur
     devenant muettes quand leur lecteur est parti ou plein (voir _MutedStream) ; le travail va
     jusqu'au bout, le code de sortie est celui du travail."""
     if hasattr(signal, 'SIGPIPE'):
@@ -721,14 +797,16 @@ def event_country(event):
     country = newGet(event, 'context,geo,country')
     return str(country) if country else ''
 
-def session_line(sess, username, ip):
+def session_line(sess, username, ip, ip_width=15):
+    """Ligne d'une session. ip_width : largeur de la colonne IP (15 : une IPv6 y est tronquée ; revoke-ip
+    l'élargit à la plus longue adresse affichée, car l'adresse est ce qui désigne les sessions visées)."""
     ua = sess.get('user_agent') or {}
     browser = newGet(ua, 'user_agent,family') or ''
     major = newGet(ua, 'user_agent,major')
     osname = newGet(ua, 'os,family') or ''
     uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
     geod = geo_text(sess.get('geo_ip'))
-    return f"{username[:20]:20} {ip[:15]:15} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
+    return f"{username[:20]:20} {ip[:ip_width]:{ip_width}} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
 
 def fetch_sessions(cfg, soft=False):
     """Toutes les sessions authentifiées (une par uuid), la plus récemment utilisée d'abord.
@@ -992,13 +1070,14 @@ def show_sessions(cfg, sids, full=False):
 
 # 🗑️ Révocation
 
-def rerun_command(cfg, cmd, args):
+def rerun_command(cfg, cmd, args, yes=True):
     """Commande à relancer, copiable telle quelle : section `-s` si ce n'est pas `authentik` (sinon elle
-    viserait une autre instance), `-y` (sauf sync-source, qui ne demande plus de confirmation), puis `--`
-    et les arguments (un nom commençant par `-` resterait pris pour une option), chacun protégé pour le shell."""
+    viserait une autre instance), `-y` (sauf sync-source, qui ne demande plus de confirmation, ou yes=False :
+    la commande reposera la question), puis `--` et les arguments (un nom commençant par `-` resterait pris
+    pour une option), chacun protégé pour le shell."""
     section = cfg.section
     opt = '' if section == 'authentik' else (f" --section={shlex.quote(section)}" if section.startswith('-') else f" -s {shlex.quote(section)}")
-    yes = '' if cmd == 'sync-source' else ' -y'
+    yes = ' -y' if yes and cmd != 'sync-source' else ''
     return f"authentik-ctl{opt} {cmd}{yes} -- {' '.join(shlex.quote(a) for a in args)}"
 
 def confirm(question, yes=False, interrupted="Interrompu : rien d'autre n'est révoqué."):
@@ -1251,6 +1330,148 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
         raise
     return failed
 
+def revoke_ip_sessions(cfg, targets, full=False, yes=False):
+    """Pour chaque cible (IpTarget : adresse IP ou réseau CIDR, voir parse_ip_target), liste les sessions
+    dont le `last_ip` y est compris, puis les révoque après une confirmation unique par argument. Jumelle
+    de revoke_user_sessions (même déroulement, mêmes phases, mêmes arrêts : à corriger ensemble) ; les
+    différences : choix par IP et non par compte, utilisateurs nommés lus en lot (prefetch_session_users),
+    pas de résolution. Comme revoke-user : toutes les sessions du `last_ip`, expirées comprises (la
+    question les compte toutes), hideuser non appliqué, DELETE par uuid (404 = déjà supprimée, succès),
+    aucune session = rien à faire (pas un échec), filet final (sweep_sessions : sessions relues, les
+    nouvelles apparues sont révoquées, sauf les refusées). Un `last_ip` absent ou illisible n'est jamais visé.
+    Une session déjà traitée pour un argument précédent (révoquée, refusée ou non confirmée : les
+    arguments peuvent se recouvrir, `192.0.2.5` et `192.0.2.0/24`) n'est ni reproposée ni retentée, filet
+    compris (une session refusée par l'utilisateur ne doit pas être révoquée par le filet de l'argument
+    suivant ; un DELETE de filet n'est jamais rejoué par le filet suivant : un seul message, un seul échec).
+    La colonne IP a la même largeur dans toutes les listes (widen). Commande à relancer : sans `-y` (et une
+    ligne qui le dit) si une session refusée par l'utilisateur est couverte par l'argument à relancer, sinon
+    avec `-y` : jamais de révocation sans question d'une session refusée. Rend le nombre d'échecs (sessions non révoquées comprises). Ctrl-C (hors confirmation, qui a
+    son propre arrêt) : `Interrompu.`, état de l'argument en cours (DELETE parti = session incertaine,
+    sessions pas encore supprimées, commande à relancer), arguments non traités, code 1. Erreur réseau
+    (code 3) : mêmes indications ; sur un DELETE, la session est relue d'abord (voir delete_session)."""
+    failed = 0
+    targets = list(dict.fromkeys(targets))
+    idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours), 'filet' (vérification finale)
+    mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
+    failed0 = 0       # échecs avant l'argument en cours
+    sweep_state = {}  # état du filet de l'argument en cours : DELETE en vol, échecs
+    asked = False     # une confirmation interactive a eu lieu depuis la dernière lecture des sessions
+    handled = set()   # uuid des sessions déjà traitées pour un argument précédent (DELETE tentés par un filet compris)
+    declined = {}     # uuid -> last_ip des sessions refusées par l'utilisateur (réponse non) : jamais révoquées sans question
+    ip_width = 15     # colonne IP, commune à toutes les listes de l'exécution (voir plus bas)
+    def rerun():
+        """Commande à relancer pour l'argument en cours. `-y` seulement si aucune session refusée n'est couverte
+        par cet argument (sinon la commande les révoquerait sans question) : sinon, sans `-y`, la question les
+        listera à nouveau, et une ligne le dit."""
+        n = sum(1 for ip in declined.values() if targets[idx].matches(ip))
+        if n:
+            print(f"{label} : sans -y : {n} session(s) refusée(s) sont couvertes par ces arguments", file=sys.stderr)
+        return rerun_command(cfg, 'revoke-ip', [label], yes=not n)
+    def stop_notice():
+        if label is not None:
+            if phase == 'filet':
+                nfail = (failed - failed0) + sweep_state.get('failed', 0)
+                if sweep_state.get('inflight'):   # DELETE du filet en vol : état incertain
+                    print(f"{label} : état incertain pour la session {sweep_state['inflight']} (la suppression a pu être appliquée)", file=sys.stderr)
+                done_txt = "sessions révoquées" if not nfail else f"{nfail} échec(s)"
+                again = rerun()
+                print(f"{label} : {done_txt}, mais vérification des sessions restantes interrompue ; relancer `{again}` pour la terminer", file=sys.stderr)
+            elif phase == 'envoi':
+                nxt = k
+                if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
+                    print(f"{label} : état incertain pour la session {mine[inflight].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
+                    nxt = inflight + 1
+                left = [str(s.get('uuid')) for s in mine[nxt:]]
+                if left:
+                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+                again = rerun()
+                print(f"{label} : relancer `{again}` pour vérifier et terminer", file=sys.stderr)
+            elif mine:
+                print(f"{label} : {len(mine)} session(s) non révoquée(s)", file=sys.stderr)
+            else:
+                print(f"{label} : non traité", file=sys.stderr)
+        rest = [t.label for t in targets[idx + 1:]]
+        if rest:
+            print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
+    try:
+        warn_not_superuser(cfg)
+        sessions = fetch_sessions(cfg)
+        def widen(snapshot):
+            """Colonne IP : la plus longue adresse de toutes les sessions visées par un des arguments (une fois
+            pour toute l'exécution : les listes successives restent alignées) ; jamais tronquée, donc élargie
+            si un instantané relu après une confirmation montre une adresse plus longue."""
+            return max([ip_width] + [len(x['last_ip']) for x in snapshot if any(t.matches(x.get('last_ip')) for t in targets)])
+        ip_width = widen(sessions)
+        for idx, target in enumerate(targets):
+            label = target.label
+            phase = 'avant'
+            mine, k, inflight = [], 0, None
+            failed0, sweep_state = failed, {}
+            if asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
+                sessions = fetch_sessions(cfg)
+                ip_width = widen(sessions)
+                asked = False
+            found = [x for x in sessions if target.matches(x.get('last_ip'))]
+            mine = [x for x in found if str(x.get('uuid')) not in handled]
+            if not mine:
+                if found:
+                    print(f"{label} : aucune session de plus ({len(found)} déjà traitée(s) pour un argument précédent)")
+                else:
+                    print(f"{label} : aucune session")
+                continue
+            prior = set(handled)
+            handled.update(str(x.get('uuid')) for x in mine)
+            prefetch_session_users(cfg, mine)   # noms des utilisateurs lus en lot avant l'affichage
+            names = [session_names(cfg, sess) for sess in mine]
+            for sess, (username, _, ip) in zip(mine, names):
+                print(session_line(sess, username, ip, ip_width))
+                if full:
+                    print(json.dumps(sess, indent=2))
+            asked = asked or not yes
+            where = "sur l'adresse" if target.kind == 'adresse' else "sur le réseau"
+            if not confirm(f"Révoquer ces {len(mine)} session(s) {where} {label} ? [o/N] ", yes):
+                print(f"{label} : {len(mine)} session(s) non révoquée(s)")
+                failed += len(mine)
+                declined.update((str(x.get('uuid')), x.get('last_ip')) for x in mine)
+                continue
+            phase = 'envoi'
+            refused = set()   # uuid refusés ici : le filet ne les retente pas (ni ne les recompte)
+            while k < len(mine):
+                sid = mine[k].get('uuid')
+                refused.add(str(sid))
+                try:
+                    sid = str(uuid.UUID(str(sid)))
+                except ValueError:
+                    print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+                    failed += 1
+                    k += 1
+                    continue
+                inflight = k
+                done = delete_session(cfg, sid, gone_ok=True)   # None : déjà supprimée, succès
+                inflight = None
+                k += 1
+                if done is not None and not done:
+                    failed += 1
+                else:
+                    refused.discard(str(mine[k - 1].get('uuid')))
+            phase = 'filet'
+            if not sweep_sessions(cfg, label, None, skip=refused | prior, state=sweep_state,
+                                  select=lambda ss, t=target: ip_sessions(ss, t)):
+                failed += 1
+            handled.update(sweep_state.get('tried', ()))   # DELETE du filet : jamais rejoués par le filet d'un argument suivant
+            phase, mine, k = 'avant', [], 0
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        stop_notice()
+        sys.exit(1)
+    except SystemExit as e:
+        if e.code == 3:   # erreur réseau (_network_error), le message est déjà affiché
+            stop_notice()
+        elif e.code == 1 and phase == 'avant':   # Ctrl-C pendant la confirmation (confirm)
+            stop_notice()
+        raise
+    return failed
+
 # 🔒 Désactivation / réactivation de comptes
 
 def active_sessions(sessions, pk):
@@ -1264,6 +1485,12 @@ def active_sessions(sessions, pk):
             continue
         mine.append(sess)
     return mine
+
+def ip_sessions(sessions, target):
+    """Sessions non expirées (ou d'expiration illisible) dont le last_ip est dans la cible IpTarget :
+    même critère d'activité que active_sessions (filet de revoke-ip)."""
+    now = datetime.now(timezone.utc)
+    return [sess for sess in sessions if target.matches(sess.get('last_ip')) and not session_expired(sess, now)]
 
 def _users_query(cfg, params):
     """Utilisateurs d'une requête de liste, toutes pages lues : (liste, None), ou (None, motif) si HTTP ≠ 200 / non JSON."""
@@ -1391,12 +1618,15 @@ def account_line(user, sessions=None):
     parts.append(f"({user.get('pk')})")
     return '  '.join(parts)
 
-def sweep_sessions(cfg, label, pk, skip=(), state=None):
+def sweep_sessions(cfg, label, pk, skip=(), state=None, select=None):
     """Filet après désactivation : relit les sessions et révoque (DELETE) celles qui restent
     pour ce pk (le serveur doit les avoir supprimées ; vérifié, pas supposé). Vrai si tout va bien
     (sessions illisibles = faux : l'absence de session n'est pas prouvée).
     skip : uuid déjà refusés par l'appelant (ni retentés ni recomptés). state (dict, facultatif) :
-    `inflight` = uuid dont le DELETE est en vol, `failed` = échecs du filet, pour la notice d'arrêt."""
+    `inflight` = uuid dont le DELETE est en vol, `failed` = échecs du filet, pour la notice d'arrêt.
+    select (facultatif, revoke-ip) : fonction qui rend, parmi les sessions lues, celles à révoquer
+    (non expirées) ; remplace le choix par pk. state['tried'] : uuid pour lesquels le filet a agi (DELETE
+    parti, ou uuid invalide signalé), pour que l'appelant ne les rejoue pas."""
     if state is None:
         state = {}
     sessions = fetch_sessions(cfg, soft=True)
@@ -1405,10 +1635,11 @@ def sweep_sessions(cfg, label, pk, skip=(), state=None):
         return False
     ok = True
     revoked = 0
-    for sess in active_sessions(sessions, pk):
+    for sess in (active_sessions(sessions, pk) if select is None else select(sessions)):
         sid = sess.get('uuid')
         if str(sid) in skip:
             continue
+        state.setdefault('tried', set()).add(str(sid))
         try:
             sid = str(uuid.UUID(str(sid)))
         except ValueError:
@@ -1416,6 +1647,7 @@ def sweep_sessions(cfg, label, pk, skip=(), state=None):
             ok = False
             state['failed'] = state.get('failed', 0) + 1
             continue
+        state.setdefault('tried', set()).add(sid)
         state['inflight'] = sid
         done = delete_session(cfg, sid, gone_ok=True)   # None : déjà partie, succès non compté
         state['inflight'] = None
