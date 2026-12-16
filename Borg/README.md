@@ -1474,8 +1474,8 @@ borgHelper -c Bkp,Prune,Stats -I -n mon-serveur   # -I va au Bkp seul (Prune et 
   caractère de contrôle, doublon, `Bkp` dans la liste, suite dont une option obligatoire manque, clé écrite `After_Bkp`) : `[ERREUR] <nick>: AFTER_BKP … — Bkp refusé,
   rien lancé`, code 2 (ce nick seul, les autres nicks d'une liste sont sauvegardés). **Sous `--sans-suite`** (donc tout Bkp de borgHelperWWW) `AFTER_BKP` n'est ni appliquée
   ni refusée : tout problème (valeur, « % » mal formé, option obligatoire manquante, Stats/Storage, précondition de Prune) = `[WARN]`, le Bkp part. Un nick sans suite garde, même si un autre nick en a une, le chemin et les messages d'un Bkp seul.
-- **borgHelperWWW** passe `--sans-suite` à tout Bkp qu'il lance (1.40.0), seulement si le programme qu'il lance (`BORGHELPER_BIN`) est >= 1.0.230 (suffixe `rc1` toléré ; version illisible : journal une fois, option passée si `-H Bkp` la cite, sinon le Bkp est refusé, code 503) : la suite n'est jamais enchaînée depuis HTTP tant que la case « puis Prune » (story 125c)
-  n'existe pas. Mélange de versions : un borgHelperWWW < 1.40.0 avec un borgHelper >= 1.0.230 appliquerait `AFTER_BKP` aux Bkp lancés par WWW (Prune invisible) ;
+- **borgHelperWWW** passe `--sans-suite` à tout Bkp qu'il lance (1.40.0), seulement si le programme qu'il lance (`BORGHELPER_BIN`) est >= 1.0.230 (suffixe `rc1` toléré ; version illisible : journal une fois, option passée si `-H Bkp` la cite, sinon le Bkp est refusé, code 503) : la suite `AFTER_BKP` n'est jamais enchaînée depuis HTTP ; depuis 1.42.0 (story 125c) la case « puis Prune » de ▶ Backup (`POST /bkp?prune=true`) lance
+  `-c Bkp,Prune` si l'appelant y a droit (voir `POST /bkp` ci-dessous), jamais une autre commande d'`AFTER_BKP`. Mélange de versions : un borgHelperWWW < 1.40.0 avec un borgHelper >= 1.0.230 appliquerait `AFTER_BKP` aux Bkp lancés par WWW (Prune invisible) ;
   un borgHelperWWW 1.40.0 avec un borgHelper < 1.0.230 n'ajoute pas l'option (inconnue des anciens : code 2) et se comporte comme avant.
 
 > `-I` désactive toute écriture de changements/snapshot et l'appel automatique à `Index` — utile si l'indexation est gérée séparément (les statistiques de l'archive et la taille du dépôt restent enregistrées).
@@ -4556,6 +4556,20 @@ push](#notifications-push)). Intervalle d'interrogation et délai avant qu'une s
 `BORGHELPERWWW_BKP_STATUS_TIMEOUT` (déf. 21600s = 6h), ou par nick la clé rc `BKP_STATUS_TIMEOUT` (1.28.4, prioritaire)
 — voir [Configuration](#configuration).
 
+**`POST /bkp?prune=true` (1.42.0, story 125c, borgHelper ≥ 1.0.230 ; case « puis Prune » de ▶ Backup)** : lance la chaîne `borgHelper -c Bkp,Prune`
+(Prune seulement si le Bkp sort en 0 ; `AFTER_BKP` du nick ignorée ; `BORGHELPER_VIA=http` : `prune-last.json` dit `via=http`) au lieu du Bkp seul
+(`--sans-suite`). Aucune autre commande d'`AFTER_BKP` n'est jamais lancée depuis WWW. Le serveur pré-valide TOUT ce que borgHelper refuserait de la chaîne
+avant de lancer le Bkp (jamais un Bkp perdu en silence) : niveau admin (groupes actifs ; `/bkp` demande le niveau écriture), `ALLOW_DESTRUCTIVE`, `EXTERNAL_OPS`
+(contrôle défensif : `POST /bkp` refuse déjà tout nick externe en `403`, `prune` ou non, avant d'arriver là), version du programme lancé ≥ 1.0.230, `KEEP_*` et `GLOB_ARCH` du rc. Au moindre refus : Bkp seul (`--sans-suite`), la raison dans
+`suite`. Réponse (champ ajouté, présent même sans `prune`) : `{"exitcode","stdout","stderr","suite"}` avec `suite` = `"Bkp puis Prune"`, `"Bkp seul"` (`prune` absent ou
+faux) ou `"Bkp seul : <raison>"` (« Prune réservé aux admins », « opérations destructives désactivées (ALLOW_DESTRUCTIVE) », « Prune non permis sur ce dépôt externe
+(EXTERNAL_OPS) », texte de `KEEP_*`/`GLOB_ARCH`, « borgHelper < 1.0.230 … »). `prune` absent ou faux : argv, codes et `stdout` d'avant. Mode dossier : `/bkp` vise un seul nick, donc un seul rc ; le regroupement par rc se fait avec la nature `bkp`
+(jamais `bkp,prune`, de nature `read`), le `-c` réel est `bkp,prune`. Le Prune de la chaîne n'est pas borné par `BORGHELPERWWW_TIMEOUT` (comme le Bkp détaché ; `POST /prune`, synchrone, l'est) ;
+un Bkp en code 1 ou 2 (client absent, échec) : Prune non lancé (pas de `--continuer`). Interface : ▶ Backup ouvre une boîte de dialogue avec la case « puis Prune » — toujours
+proposée aux ayants droit, cochée par défaut seulement si `after_bkp` du nick contient `prune`, grisée avec la raison en infobulle si Prune est impossible (le serveur refait le
+contrôle) ; le message de lancement reprend `suite` ; badge « ⏳ Prune à suivre » pendant le Bkp, puis « ⏳ Prune en cours ». L'action « Lancer un backup » de la page du serveur
+a le même paramètre `prune`.
+
 `GET /access` : protégée par `X-API-Key` (contrairement à `/version`), mais **jamais** par
 l'autorisation par groupes elle-même — son seul but est de la refléter. Renvoie, pour **chaque**
 nick connu, le niveau d'accès effectif de l'appelant (`level`) **et** ses deux périmètres de chemin
@@ -4603,6 +4617,10 @@ Depuis 1.28.0, chaque nick lisible par l'appelant porte aussi (lectures locales 
   seulement s'il y a une ligne ouverte ou un marqueur, dans une sonde bornée (1 s ; figée : dernier état lu). borgHelper
   ≥ 1.0.198 : sans marqueur vivant ni orphelin dans le roster, une ligne ouverte non périmée (dépôt local) ajoute un parcours
   de `/proc` (borg create orphelin qui ne tient pas encore le verrou : `orphelin` aussi) — ~10 ms pour 666 processus, mesuré.
+- `after_bkp` / `prune_ready` (1.42.0, borgHelper ≥ 1.0.230, story 125c) : `after_bkp` = commandes de `AFTER_BKP` du nick en minuscules (`["prune","index"]`), `[]` si
+  absente ou vide, `null` si illisible, invalide ou borgHelper plus ancien (l'UI coche « puis Prune » si la liste contient `prune`) ; `prune_ready` = `null` si le rc et
+  la version (module importé ET programme lancé `BORGHELPER_BIN`, sans sous-processus) permettent la chaîne `Bkp,Prune`, sinon toujours une raison (texte de `KEEP_*`/`GLOB_ARCH` manquants, « borgHelper < 1.0.230 : chaîne Bkp,Prune inconnue », « version de borgHelper illisible », « rc illisible : … ») ;
+  les droits (niveau, `ALLOW_DESTRUCTIVE`, `EXTERNAL_OPS`) restent à calculer par le client depuis `level`, `ops` et `/version`.
 - `prune_last` / `prune_running` (1.41.0, borgHelper ≥ 1.0.232, story 125b) : dernier `Prune` du nick, quel que soit son lanceur (CLI, cron, liste, `-n ALL`,
   chaîne `-c Bkp,Prune`, `AFTER_BKP`, `POST /prune`) — `{"nick","state","started_at","finished_at","code","via","cmd","message","gain","gain_unknown","last_ok"}` ;
   `state` ∈ `running` (processus vivant), `ok` (code 0 ou 1 de borg ; `gain` = avant − après en octets, `null` + `gain_unknown` ∈ `before` (mesure d'avant

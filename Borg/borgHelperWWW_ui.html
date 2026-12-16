@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.33.0 -->
+<!-- UI_VERSION: 1.34.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -377,6 +377,18 @@
 </div>
 <div id="downloadOverlay" style="position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:40" hidden onclick="closeDownloadModal()"></div>
 
+<!-- UI 1.34.0 (story 125c) : boîte de dialogue de ▶ Backup (remplace le confirm()) avec la case « puis Prune » -->
+<div id="bkpModal" class="card" role="dialog" aria-modal="true" aria-labelledby="bkpModalTitle" style="position:fixed;top:80px;left:50%;transform:translateX(-50%);max-width:460px;z-index:50;box-shadow:0 8px 24px rgba(0,0,0,.35)" hidden>
+  <h3 id="bkpModalTitle" style="margin-top:0"></h3>
+  <div class="field">
+    <label style="display:inline"><input type="checkbox" id="bkpModalPrune"> <span id="bkpModalPruneLbl">puis Prune</span></label>
+    <p class="hint" id="bkpModalHint" style="margin:2px 0 0"></p>
+  </div>
+  <button id="bkpModalOk">Lancer</button>
+  <button class="secondary" id="bkpModalCancel">Annuler</button>
+</div>
+<div id="bkpOverlay" style="position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:40" hidden></div>
+
 <footer><a href="/">borgHelperWWW</a><span id="footerVersions"></span> — interface web — <a href="/docs" target="_blank" rel="noopener">Swagger / API</a></footer>
 
 <!-- Chart.js : copie locale servie par borgHelperWWW (vendor/chartjs/, fonctionne sans Internet) ;
@@ -427,6 +439,44 @@ function opAllowed(nick,op){
   if(!a || !Array.isArray(a.ops)) return true;
   return a.ops.includes(op);
 }
+// UI 1.34.0 (story 125c, décisions 23-24) : la case « puis Prune » de ▶ Backup — {reason, checked}. reason (texte) : case grisée, raison en
+// infobulle ; Prune impossible = niveau < admin, ALLOW_DESTRUCTIVE désactivé, EXTERNAL_OPS sans prune, rc sans KEEP_*/GLOB_ARCH ou borgHelper
+// < 1.0.230 (prune_ready de /access, WWW 1.42.0) ; checked : AFTER_BKP du nick contient Prune (after_bkp). Le serveur refait le contrôle.
+function bkpPruneState(nick){
+  const a=myAccess && myAccess.nicks && myAccess.nicks[nick];
+  let reason=null;
+  if(a && (LEVEL_RANK[a.level]||0)<3) reason='Prune réservé aux admins';
+  else if(!allowDestructive) reason='opérations destructives désactivées (ALLOW_DESTRUCTIVE)';
+  else if(!opAllowed(nick,'prune')) reason='Prune non permis sur ce dépôt externe (EXTERNAL_OPS)';
+  else if(a && typeof a.prune_ready==='string' && a.prune_ready) reason=a.prune_ready;
+  const checked=!reason && !!a && Array.isArray(a.after_bkp) && a.after_bkp.includes('prune');
+  return {reason,checked};
+}
+// Boîte de dialogue de ▶ Backup (UI 1.34.0) : résout {prune} (OK) ou null (Annuler)
+function askBackup(nick){
+  return new Promise(resolve=>{
+    const st=bkpPruneState(nick), $=id=>document.getElementById(id);
+    $('bkpModalTitle').textContent=`Lancer un backup immédiat pour ${nick} ?`;
+    const cb=$('bkpModalPrune');
+    cb.checked=st.checked; cb.disabled=!!st.reason; cb.title=st.reason||'';
+    $('bkpModalHint').textContent=st.reason?`Prune impossible : ${st.reason}`:'Bkp, puis Prune une fois le Bkp réussi (règles de rétention du rc).';
+    const onKey=e=>{ if(e && e.key==='Escape') done(null); };
+    const done=v=>{
+      $('bkpModal').hidden=true; $('bkpOverlay').hidden=true; $('bkpModalOk').onclick=$('bkpModalCancel').onclick=$('bkpOverlay').onclick=null;
+      document.removeEventListener('keydown',onKey); askBackup.pending=null;
+      const pf=askBackup.prevFocus; if(pf && pf.focus) pf.focus();   // le focus revient à l'élément d'avant l'ouverture (le bouton ▶), quelle que soit la sortie
+      resolve(v);
+    };
+    if(!askBackup.pending) askBackup.prevFocus=document.activeElement;   // 2e appel boîte ouverte : on garde l'élément d'avant la 1re ouverture
+    if(askBackup.pending) askBackup.pending(null);   // une 2e demande pendant que la boîte est ouverte : la 1re est annulée avant de rebrancher
+    askBackup.pending=done;
+    $('bkpModalOk').onclick=()=>done({prune:!cb.disabled && !!cb.checked});
+    $('bkpModalCancel').onclick=$('bkpOverlay').onclick=()=>done(null);
+    document.addEventListener('keydown',onKey);   // Échap = Annuler
+    $('bkpOverlay').hidden=false; $('bkpModal').hidden=false;
+    $('bkpModalOk').focus();
+  });
+}
 // Badges d'état (UI 1.19.0) : dépôt externe, Bkp en cours, construction partielle, reconstruction (fichier fantôme).
 function stateBadges(nick){
   const a=myAccess && myAccess.nicks && myAccess.nicks[nick];
@@ -472,6 +522,11 @@ function stateBadges(nick){
       if(age>-300000 && age<3600000) h+=`<span class="badge" title="${escapeAttr(`Index lancé depuis l'interface le ${when(il.finished_at)} : un autre Index tournait déjà sur ce dépôt, rien n'a été lancé${msg(il.message)}`)}">⏸ Index déjà en cours — rien lancé</span> `;
     }
   }
+  // UI 1.34.0 (story 125c, décision 25) : Bkp lancé avec « puis Prune » — « Prune à suivre » pendant le Bkp, puis « Prune en cours » (125b)
+  const pf_=pendingBkp[nick];
+  // « à suivre » jusqu'à ce que le Prune de CE lancement ait démarré (prune_last.started_at postérieur au lancement, heure du navigateur) — un autre Prune en cours ne le retire pas
+  const plst=a.prune_last&&a.prune_last.started_at?Date.parse(a.prune_last.started_at):NaN;
+  if(pf_ && pf_.prune && !(plst>pf_.at)) h+='<span class="badge warn" title="Un Prune suivra la fin du Bkp (lancé avec « puis Prune »)">⏳ Prune à suivre</span> ';
   // Dernier Prune (UI 1.33.0, WWW 1.41.0, story 125b, décision 18) : en cours ; en échec / refusé (date, code, raison en infobulle, jusqu'au prochain
   // succès) ; interrompu (tué avant sa fin) ; succès : badge discret avec le gain (avant - après, « gain inconnu » sinon)
   const pl=a.prune_last;
@@ -1228,12 +1283,13 @@ function bkpRef(nick){
   const bl=a.bkp_last;
   return {prev:(bl && bl.run_id)||null, prevFin:!bl || !!bl.finished_at};
 }
-function notePendingBkp(nick,ref){
+function notePendingBkp(nick,ref,prune){
   if(ref===undefined) ref=bkpRef(nick);
   const p=pendingBkp[nick];
-  if(p){ p.left++; return; }
+  if(p){ p.left++; if(prune){ if(!p.prune) p.at=Date.now(); p.prune=true; } return; }
   pendingBkp[nick]=ref ? {prev:ref.prev,prevFin:ref.prevFin,known:true,seen:false,left:1}
                        : {prev:null,prevFin:true,known:false,seen:false,left:1};
+  if(prune){ pendingBkp[nick].prune=true; pendingBkp[nick].at=Date.now(); }   // UI 1.34.0 (story 125c) : badge « ⏳ Prune à suivre » jusqu'à la fin du Bkp suivi
 }
 async function pollAccess(){
   if(pollBusy || document.hidden || !getApiKey() || !myAccess) return;   // jamais deux relectures qui se chevauchent
@@ -1860,7 +1916,8 @@ async function runBackupNow(nick,btn){
   // du sous-processus détaché, jamais à la fin de la sauvegarde — exitcode=0 signifie « lancement
   // réussi », pas « sauvegarde réussie ». Le résultat réel (succès/échec) est capté par bkp_status
   // et journalisé côté serveur (watcher) ; pas encore affiché ici (Story 2 : notification push).
-  if(!confirm(`Lancer un backup immédiat pour ${nick} ?`)) return;
+  const ask=await askBackup(nick);   // UI 1.34.0 (story 125c) : boîte de dialogue avec la case « puis Prune » (remplace le confirm())
+  if(!ask) return;
   if(!getPassphrase(nick) && !confirm("Aucune passphrase enregistrée pour ce serveur — continuer sans (utilisera celle du .borghelperrc si présente) ?")) return;
   const orig=btn.textContent;
   btn.disabled=true; btn.textContent='Lancement…';
@@ -1868,12 +1925,14 @@ async function runBackupNow(nick,btn){
   // pas pris pour le nôtre ; illisible -> référence prise à la première relecture lisible.
   try{ await loadMyAccess(); }catch(e){}
   const ref=bkpRef(nick);
-  const r=await apiCall('POST','/bkp',{nick},true,nick);
+  const bp={nick}; if(ask.prune) bp.prune='true';   // case décochée ou grisée : appel d'avant
+  const r=await apiCall('POST','/bkp',bp,true,nick);
   btn.textContent=orig; btn.disabled=false; refreshBkpButtons();   // UI 1.28.0 : client absent -> grisé de nouveau
   if(r.httpStatus===401) return;
   if(r.exitcode===0){
-    notePendingBkp(nick,ref);   // fin repérée par pollAccess (run_id nouveau et fini), même courte ou tardive
-    alert(`Backup ${nick} démarré — sauvegarde en cours en arrière-plan (résultat non affiché ici pour l'instant).`);
+    notePendingBkp(nick,ref,r.suite==='Bkp puis Prune');   // fin repérée par pollAccess (run_id nouveau et fini), même courte ou tardive
+    // UI 1.34.0 (story 125c, décision 25) : ce qui a été lancé, dit par le serveur (« Bkp puis Prune » ou « Bkp seul : raison »)
+    alert(`Backup ${nick} démarré${r.suite?` (${r.suite})`:''} — sauvegarde en cours en arrière-plan (résultat non affiché ici pour l'instant).`);
   }else{
     alert(`Échec du lancement du backup ${nick} (HTTP ${r.httpStatus}) :\n`+(r.detail||r.stderr||r.stdout||'(pas de détail)'));
   }
@@ -1951,7 +2010,8 @@ const ACTIONS=[
     params:[{name:'ftor',label:'Chemin ou glob',type:'text',required:true},
             {name:'bid',label:'Archive (vide = dernière)',type:'text'}]},
   {id:'bkp', op:'bkp', label:'Lancer un backup (asynchrone — répond dès le lancement)', method:'POST', path:'/bkp', needsPass:true,
-    params:[{name:'no_index',label:"Désactiver l'indexation",type:'bool'}]},
+    params:[{name:'no_index',label:"Désactiver l'indexation",type:'bool'},
+            {name:'prune',label:'puis Prune (si permis : le serveur dit ce qui est lancé)',type:'bool'}]},   // UI 1.34.0 (story 125c)
   {id:'index', label:'Indexer (asynchrone — répond dès le lancement)', method:'POST', path:'/index', needsPass:true,
     params:[{name:'force',label:'Forcer la réindexation',type:'bool'},
             {name:'snapshot_only',label:'Snapshot seul',type:'bool'},
@@ -2040,6 +2100,10 @@ function selectAction(id){
       <div><strong>stderr</strong></div><pre id="resultStderr" class="stderr"></pre>
       <div id="resultCli" hidden></div>
     </div>`;
+  if(a.id==='bkp'){   // UI 1.34.0 (story 125c) : même règle que la boîte de ▶ Backup (cochée si AFTER_BKP contient Prune ; grisée avec la raison)
+    const cb=document.getElementById('p_prune'), st=bkpPruneState(currentNick);
+    if(cb){ cb.checked=st.checked; cb.disabled=!!st.reason; cb.title=st.reason||''; }
+  }
 }
 
 async function runAction(){
@@ -2061,10 +2125,13 @@ async function runAction(){
   const meta=document.getElementById('resultMeta');
   meta.textContent='Exécution…';
   const box=document.getElementById('resultBox'); box.hidden=true;
+  if(a.id==='bkp'){ try{ await loadMyAccess(); }catch(e){} }   // UI 1.34.0 : état frais avant la référence (comme ▶ Backup)
+  const ref0=a.id==='bkp'?bkpRef(currentNick):undefined;   // référence AVANT le lancement
   const r=await apiCall(a.method, a.path, params, a.needsPass, currentNick);
   if(r.httpStatus===401) return;
+  if(a.id==='bkp' && r.exitcode===0 && r.suite==='Bkp puis Prune') notePendingBkp(currentNick,ref0,true);   // badge « ⏳ Prune à suivre » ; sinon comportement d'avant
   box.hidden=false;
-  document.getElementById('resultStdout').textContent=r.stdout||'(vide)';
+  document.getElementById('resultStdout').textContent=(r.stdout||'(vide)')+(r.suite?`\n${r.suite}`:'');   // UI 1.34.0 (story 125c) : POST /bkp dit ce qui est lancé
   document.getElementById('resultStderr').textContent=r.stderr||(typeof r.detail==='string'?r.detail:'')||'(vide)';   // 403 : {detail}
   const okBadge = r.exitcode===0 ? '<span class="badge ok">exitcode 0</span>' : `<span class="badge err">exitcode ${r.exitcode}</span>`;
   meta.innerHTML=okBadge+` <span class="pill">HTTP ${r.httpStatus}</span>`;

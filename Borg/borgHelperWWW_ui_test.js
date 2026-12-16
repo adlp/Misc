@@ -39,6 +39,8 @@ const {routePath,parseRoute,pageTitle}=new Function(grab('routePath')+'\n'+grab(
   +'\nreturn {routePath,parseRoute,pageTitle};')();
 
 let fail=0;
+let step='', finished=false;   // étape dont une promesse du décor est attendue ; une promesse jamais résolue vide la boucle d'événements : voir beforeExit (aucun délai)
+process.on('beforeExit',()=>{ if(!finished){ console.log('FAIL '+(step||'(étape inconnue)')+' (promesse jamais résolue)'); process.exitCode=1; } });
 function eq(name,got,want){
   const ok=JSON.stringify(got)===JSON.stringify(want);
   if(!ok) fail++;
@@ -124,15 +126,17 @@ eq('titre explorateur archive',pageTitle({view:'view-browse',nick:'srv',path:'et
     const pendingBkp={}, bkpProbe={}, Date={now:()=>env.now(),parse:x=>env.parse(x)};
     let machinesLoading=false; const machinesReloadAfter=new Set();   // story 104 (revue 1, E-3)
     const loadMyAccess=async()=>{ myAccess=env.next(); return myAccess; };
+    let allowDestructive=env.destr; const LEVEL_RANK={none:0,read:1,write:2,admin:3};
     ${grab('opAllowed')}
+${grab('bkpPruneState')}
 ${grab('bkpAbsentTitle')}
 ${grab('stateBadges')}
 ${grab('bkpRef')}
 ${grab('notePendingBkp')}
 ${grab('requestCardReload')}
 async ${grab('pollAccess')}
-    return {opAllowed,stateBadges,pollAccess,notePendingBkp,pending:pendingBkp,probe:bkpProbe,loading:v=>{ machinesLoading=v; },after:()=>[...machinesReloadAfter],set:(a,v,n)=>{ myAccess=a; if(v) currentViewId=v; if(n!==undefined) currentNick=n; }};`)(
-    Object.assign(env,{next:()=>next,now:()=>now,parse:x=>globalThis.Date.parse(x)}));
+    return {opAllowed,bkpPruneState,setDestr:v=>{ allowDestructive=v; },stateBadges,pollAccess,notePendingBkp,pending:pendingBkp,probe:bkpProbe,loading:v=>{ machinesLoading=v; },after:()=>[...machinesReloadAfter],set:(a,v,n)=>{ myAccess=a; if(v) currentViewId=v; if(n!==undefined) currentNick=n; }};`)(
+    Object.assign(env,{destr:true,next:()=>next,now:()=>now,parse:x=>globalThis.Date.parse(x)}));
   const acc=(o)=>({groups_auth_enabled:false,nicks:o});
   ui.set(null); eq('opAllowed sans /access : tout proposé',ui.opAllowed('x','bkp'),true);
   ui.set(acc({ext:{ops:['read','restore'],external:true},old:{}}));
@@ -203,6 +207,35 @@ async ${grab('pollAccess')}
   eq('Prune réussi, gain inconnu : « gain inconnu »',ui.stateBadges('pu').includes('✂ Prune 12/12 10:05 · gain inconnu'),true);
   eq('Prune réussi, gain 0 : « 0 o », jamais de signe moins',[ui.stateBadges('pz').includes('· 0 o'),ui.stateBadges('pz').includes('−')],[true,false]);
   eq('ancien serveur (prune_last null ou absent) : aucun badge',[ui.stateBadges('pn'),ui.stateBadges('g')],['','']);
+  // UI 1.34.0 (story 125c, décisions 23-25) : case « puis Prune » — bkpPruneState (cochée si after_bkp contient prune ; grisée avec la raison : niveau,
+  // ALLOW_DESTRUCTIVE, EXTERNAL_OPS, prune_ready), badge « ⏳ Prune à suivre » (Bkp lancé avec la case) jusqu'à « ⏳ Prune en cours »
+  const ok_={level:'admin',ops:['read','restore','prune','delete','bkp'],after_bkp:['prune','index'],prune_ready:null};
+  ui.set(acc({a1:ok_,a2:{...ok_,after_bkp:['index']},a3:{...ok_,after_bkp:[]},a4:{...ok_,after_bkp:null},w:{...ok_,level:'write'},
+              ex:{...ok_,ops:['read','restore'],external:true},kr:{...ok_,prune_ready:'aucune clé KEEP_* — Prune impossible (règles de rétention requises)'},
+              old:{level:'admin'},rd:{...ok_,level:'read'}}));
+  const ps=n=>ui.bkpPruneState(n);
+  eq('case : admin, AFTER_BKP = Prune,Index -> cochée, active',ps('a1'),{reason:null,checked:true});
+  eq('case : AFTER_BKP sans Prune, vide, illisible (null) -> décochée, active (toujours proposée aux ayants droit)',[ps('a2'),ps('a3'),ps('a4')],[{reason:null,checked:false},{reason:null,checked:false},{reason:null,checked:false}]);
+  eq('case : niveau écriture -> grisée « Prune réservé aux admins », jamais cochée',[ps('w'),ps('rd').reason],[{reason:'Prune réservé aux admins',checked:false},'Prune réservé aux admins']);
+  eq('case : EXTERNAL_OPS sans prune -> grisée avec la raison',ps('ex'),{reason:'Prune non permis sur ce dépôt externe (EXTERNAL_OPS)',checked:false});
+  eq('case : prune_ready (rc sans KEEP_*, borgHelper ancien) -> grisée avec ce texte, AFTER_BKP = Prune ne la coche pas',
+     ps('kr'),{reason:'aucune clé KEEP_* — Prune impossible (règles de rétention requises)',checked:false});
+  eq('case : ancien WWW (sans after_bkp ni prune_ready) -> active, décochée ; nick inconnu : le serveur juge',[ps('old'),ps('zz')],[{reason:null,checked:false},{reason:null,checked:false}]);
+  ui.setDestr(false);
+  eq('case : ALLOW_DESTRUCTIVE désactivé -> grisée avec la raison',ps('a1'),{reason:'opérations destructives désactivées (ALLOW_DESTRUCTIVE)',checked:false});
+  ui.setDestr(true);
+  const Z=h=>globalThis.Date.UTC(2026,11,14,h,0,0);   // 2026-12-14 hh:00 Z ; started_at « 10:00+01:00 » = 09:00 Z
+  now=Z(8);   // lancement à 08:00 Z
+  ui.set(acc({a1:{...ok_,bkp_running:true},a5:{...ok_,bkp_running:true,prune_running:true,prune_last:{state:'running',started_at:'2026-12-14T10:00:00+01:00'}},
+              a6:{...ok_,bkp_running:true,prune_running:true,prune_last:{state:'running',started_at:'2026-12-14T08:00:00+01:00'}},   // 07:00 Z : un autre Prune, avant le lancement
+              a2:{...ok_}}));
+  ui.notePendingBkp('a1',null,true); ui.notePendingBkp('a5',null,true); ui.notePendingBkp('a6',null,true); ui.notePendingBkp('a2',null,false);
+  eq('badge « ⏳ Prune à suivre » : Bkp suivi lancé avec la case ; pas pour un Bkp sans la case ; retiré quand le Prune de CE lancement a démarré (postérieur au lancement)',
+     [ui.stateBadges('a1').includes('⏳ Prune à suivre'),ui.stateBadges('a5').includes('Prune à suivre'),ui.stateBadges('a5').includes('⏳ Prune en cours'),ui.stateBadges('a2').includes('Prune à suivre')],[true,false,true,false]);
+  eq('badge « Prune à suivre » : un AUTRE Prune en cours (démarré avant le lancement) ne le retire pas',[ui.stateBadges('a6').includes('⏳ Prune à suivre'),ui.stateBadges('a6').includes('⏳ Prune en cours')],[true,true]);
+  ui.notePendingBkp('a2',null,true);
+  eq('deuxième ▶ Backup avec la case : prune retenu, lancement horodaté ; fin du suivi : badge retiré',[ui.pending.a2.prune,ui.pending.a2.at===Z(8),(delete ui.pending.a1,ui.stateBadges('a1').includes('Prune à suivre'))],[true,true,false]);
+  delete ui.pending.a2; delete ui.pending.a5; delete ui.pending.a6;
   // résultat du dernier Index (UI 1.19.2) : échec/refus toujours ; « déjà en cours » seulement via HTTP, moins d'1 h
   // Heures écrites par borgHelper ≥ 1.0.149 : ISO avec décalage ; « now » absolu (Date.UTC) : juste dans tout fuseau.
   const fin='2026-09-28T10:00:05+02:00', T0=globalThis.Date.UTC(2026,8,28,8,0,5); now=T0+60000;
@@ -328,21 +361,91 @@ async ${grab('pollAccess')}
   eq('second fini : rechargé, suivi terminé',[R()-n0,'d' in ui.pending],[2,false]);
   // ▶ Backup (vraie runBackupNow) : /access relu puis dernier Bkp relevé AVANT le lancement ; réussi -> suivi ; échec -> rien
   const rb=new Function('env',`const pendingBkp={}; let myAccess=env.acc;
-    const confirm=()=>true, getPassphrase=()=>'pw', alert=()=>{}, loadMachines=()=>{ env.loads++; }, refreshBkpButtons=()=>{ env.refresh++; };
+    const confirm=()=>true, askBackup=async()=>env.ask, getPassphrase=()=>'pw', alert=m=>{ env.alerts.push(m); }, loadMachines=()=>{ env.loads++; }, refreshBkpButtons=()=>{ env.refresh++; };
     const loadMyAccess=async()=>{ env.fetched++; myAccess=env.fresh; return myAccess; };
-    const apiCall=async()=>{ myAccess=env.after; return env.resp; };
+    const apiCall=async(m,p,params)=>{ env.sent.push([m,p,params]); myAccess=env.after; return env.resp; };
     ${grab('bkpRef')}
     ${grab('notePendingBkp')}
 async ${grab('runBackupNow')}
     return {runBackupNow,pendingBkp};`);
-  const rbEnv={loads:0,fetched:0,refresh:0,resp:{exitcode:0,httpStatus:200},acc:acc({ok:B('périmé','x')}),
+  const rbEnv={ask:{prune:false},alerts:[],sent:[],loads:0,fetched:0,refresh:0,resp:{exitcode:0,httpStatus:200},acc:acc({ok:B('périmé','x')}),
                fresh:acc({ok:B('frais','x'),ko:B('frais','x')}),after:acc({ok:B('pendant',null,true)})};
   const rbUi=rb(rbEnv), btn={textContent:'▶',disabled:false};
-  await rbUi.runBackupNow('ok',btn);
-  rbEnv.resp={exitcode:1,httpStatus:403,detail:'refusé'}; await rbUi.runBackupNow('ko',btn);
+  step='runBackupNow : /access relu, prev relevé avant le lancement, réussi suivi, échec non suivi, bouton rendu'; await rbUi.runBackupNow('ok',btn);
+  step='runBackupNow : /access relu, prev relevé avant le lancement, réussi suivi, échec non suivi, bouton rendu'; rbEnv.resp={exitcode:1,httpStatus:403,detail:'refusé'}; await rbUi.runBackupNow('ko',btn);
   eq('runBackupNow : /access relu, prev relevé avant le lancement, réussi suivi, échec non suivi, bouton rendu',
      [rbEnv.fetched,rbUi.pendingBkp.ok&&rbUi.pendingBkp.ok.prev,'ko' in rbUi.pendingBkp,btn.disabled,btn.textContent,rbEnv.loads,rbEnv.refresh],
      [2,'frais',false,false,'▶',2,2]);
+  // UI 1.34.0 (story 125c) : case décochée -> appel d'avant (aucun `prune`) ; cochée -> prune=true ; `suite` du serveur dans le message ; Annuler -> rien lancé ;
+  // « Bkp puis Prune » -> badge « Prune à suivre » (suivi marqué) ; « Bkp seul : raison » -> raison dans le message, pas de badge
+  eq('runBackupNow : case décochée -> POST /bkp {nick} seul (aucun prune), message sans suite',[rbEnv.sent[0][2],rbEnv.alerts[0].includes('démarré (')],[{nick:'ok'},false]);
+  rbEnv.sent.length=0; rbEnv.alerts.length=0; rbEnv.ask={prune:true}; rbEnv.resp={exitcode:0,httpStatus:200,suite:'Bkp puis Prune'};
+  step='runBackupNow : case cochée -> prune=true, message « (Bkp puis Prune) », suivi marqué prune'; await rbUi.runBackupNow('ok',btn);
+  eq('runBackupNow : case cochée -> prune=true, message « (Bkp puis Prune) », suivi marqué prune',[rbEnv.sent[0][2],rbEnv.alerts[0].includes('démarré (Bkp puis Prune) —'),!!rbUi.pendingBkp.ok.prune],[{nick:'ok',prune:'true'},true,true]);
+  delete rbUi.pendingBkp.ok; rbEnv.sent.length=0; rbEnv.alerts.length=0; rbEnv.resp={exitcode:0,httpStatus:200,suite:'Bkp seul : Prune réservé aux admins'};
+  step='runBackupNow : serveur « Bkp seul : raison » -> raison dite, pas de badge Prune à suivre'; await rbUi.runBackupNow('ok',btn);
+  eq('runBackupNow : serveur « Bkp seul : raison » -> raison dite, pas de badge Prune à suivre',[rbEnv.alerts[0].includes('(Bkp seul : Prune réservé aux admins)'),!!rbUi.pendingBkp.ok.prune],[true,false]);
+  delete rbUi.pendingBkp.ok; rbEnv.sent.length=0; rbEnv.ask=null; const fe=rbEnv.fetched;
+  step='runBackupNow : Annuler -> rien lancé (ni /access, ni POST)'; await rbUi.runBackupNow('ok',btn);
+  eq('runBackupNow : Annuler -> rien lancé (ni /access, ni POST)',[rbEnv.sent.length,rbEnv.fetched-fe,'ok' in rbUi.pendingBkp],[0,0,false]);
+  // askBackup (vraie fonction, DOM simulé) : titre, case cochée/grisée selon bkpPruneState, OK/Annuler/fond/Échap rendent {prune}/null et ferment la boîte
+  const mkEl=()=>({textContent:'',checked:false,disabled:false,title:'',hidden:true,onclick:null,focused:0,focus(){ this.focused++; }});
+  const bdom={}; const askIds=['bkpModalTitle','bkpModalPrune','bkpModalHint','bkpModalOk','bkpModalCancel','bkpModal','bkpOverlay'];
+  askIds.forEach(i=>{ bdom[i]=mkEl(); });
+  const keyHs=new Set(); const btnFocus={focused:0,focus(){ this.focused++; }}; const fakeDoc={activeElement:btnFocus,getElementById:i=>bdom[i],addEventListener:(t,h)=>{ if(t==='keydown') keyHs.add(h); },removeEventListener:(t,h)=>{ if(t==='keydown') keyHs.delete(h); }};
+  let stState={reason:null,checked:true};
+  const ab=new Function('env',`const document=env.doc; const bkpPruneState=()=>env.st();
+${grab('askBackup')}
+    return askBackup;`)({doc:fakeDoc,st:()=>stState});
+  // les identifiants que la VRAIE fonction utilise (extraits de son source) existent tous dans la page, et la boîte est une boîte de dialogue modale
+  const usedIds=[...new Set([...grab('askBackup').matchAll(/\$\('(\w+)'\)/g)].map(m=>m[1]))].sort();
+  eq('askBackup : chaque id utilisé existe dans la page ET dans le décor des tests',[usedIds,usedIds.every(i=>src.includes(`id="${i}"`)),usedIds.every(i=>askIds.includes(i))],[[...askIds].sort(),true,true]);
+  eq('boîte « puis Prune » : role=dialog, aria-modal, aria-labelledby vers son titre',/<div id="bkpModal"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="bkpModalTitle"/.test(src),true);
+  let pr=ab('srv');
+  eq('askBackup : boîte ouverte, titre, case cochée et active, focus sur OK, Échap écouté',[bdom.bkpModal.hidden,bdom.bkpOverlay.hidden,bdom.bkpModalTitle.textContent,bdom.bkpModalPrune.checked,bdom.bkpModalPrune.disabled,bdom.bkpModalOk.focused,keyHs.size],[false,false,'Lancer un backup immédiat pour srv ?',true,false,1,1]);
+  step='askBackup : OK -> {prune:true}, boîte fermée, gestionnaires et écoute d\'Échap retirés'; bdom.bkpModalOk.onclick(); let v=await pr;
+  eq('askBackup : OK -> {prune:true}, boîte fermée, gestionnaires et écoute d\'Échap retirés',[v,bdom.bkpModal.hidden,bdom.bkpOverlay.hidden,bdom.bkpModalOk.onclick,keyHs.size],[{prune:true},true,true,null,0]);
+  step='askBackup : case décochée par l\'utilisateur -> {prune:false}'; pr=ab('srv'); bdom.bkpModalPrune.checked=false; bdom.bkpModalOk.onclick(); v=await pr;
+  eq('askBackup : case décochée par l\'utilisateur -> {prune:false}',v,{prune:false});
+  step='askBackup : Échap = Annuler (null), une autre touche ne ferme pas ; boîte fermée, écoute retirée'; pr=ab('srv'); [...keyHs][0]({key:'Enter'}); [...keyHs][0]({key:'Escape'}); v=await pr;
+  eq('askBackup : Échap = Annuler (null), une autre touche ne ferme pas ; boîte fermée, écoute retirée',[v,bdom.bkpModal.hidden,keyHs.size],[null,true,0]);
+  // 2e ▶ Backup pendant que la boîte est ouverte : la 1re promesse est résolue (annulée) avant de rebrancher ; la 2e fonctionne seule
+  step='askBackup : 2e appel boîte ouverte -> 1er résolu null, boîte ouverte pour le 2e (titre), une seule écoute d\'Échap'; let first; const p1=ab('un').then(x=>{ first=x; }); const p2=ab('deux'); await p1;
+  eq('askBackup : 2e appel boîte ouverte -> 1er résolu null, boîte ouverte pour le 2e (titre), une seule écoute d\'Échap',[first,bdom.bkpModal.hidden,bdom.bkpModalTitle.textContent,keyHs.size],[null,false,'Lancer un backup immédiat pour deux ?',1]);
+  step='askBackup : le 2e appel se résout normalement, plus rien d\'ouvert'; bdom.bkpModalOk.onclick(); v=await p2;
+  eq('askBackup : le 2e appel se résout normalement, plus rien d\'ouvert',[v,bdom.bkpModal.hidden,keyHs.size],[{prune:true},true,0]);
+  // focus rendu à l'élément d'avant l'ouverture (le bouton ▶) : OK, Annuler, Échap, fond, et 2e appel (l'élément actif est alors la boîte, jamais retenu)
+  btnFocus.focused=0; fakeDoc.activeElement=btnFocus;
+  step='askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)'; let q=ab('s'); bdom.bkpModalOk.onclick(); await q; const f1=btnFocus.focused;
+  step='askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)'; q=ab('s'); bdom.bkpModalCancel.onclick(); await q; const f2=btnFocus.focused;
+  step='askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)'; q=ab('s'); [...keyHs][0]({key:'Escape'}); await q; const f3=btnFocus.focused;
+  step='askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)'; q=ab('s'); bdom.bkpOverlay.onclick(); await q; const f4=btnFocus.focused;
+  step='askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)'; q=ab('s'); fakeDoc.activeElement=bdom.bkpModalOk; const q2=ab('s2'); await q; bdom.bkpModalOk.onclick(); await q2; const f5=btnFocus.focused;
+  fakeDoc.activeElement=btnFocus;
+  eq('askBackup : le focus revient au bouton après OK, Annuler, Échap, fond et 2e appel (jamais à la boîte)',[f1,f2,f3,f4,f5],[1,2,3,4,6]);
+  stState={reason:'Prune réservé aux admins',checked:false};
+  pr=ab('srv');
+  eq('askBackup : Prune impossible -> case grisée, raison en infobulle et dans le texte',[bdom.bkpModalPrune.disabled,bdom.bkpModalPrune.checked,bdom.bkpModalPrune.title,bdom.bkpModalHint.textContent.includes('Prune réservé aux admins')],[true,false,'Prune réservé aux admins',true]);
+  step='askBackup : case grisée -> OK rend {prune:false}'; bdom.bkpModalOk.onclick(); v=await pr;
+  eq('askBackup : case grisée -> OK rend {prune:false}',v,{prune:false});
+  step='askBackup : Annuler et clic sur le fond -> null, boîte fermée'; pr=ab('srv'); bdom.bkpModalCancel.onclick(); v=await pr;
+  step='askBackup : Annuler et clic sur le fond -> null, boîte fermée'; const pr2=ab('srv'); bdom.bkpOverlay.onclick(); const v2=await pr2;
+  eq('askBackup : Annuler et clic sur le fond -> null, boîte fermée',[v,v2,bdom.bkpModal.hidden],[null,null,true]);
+  // UI 1.34.0 (story 125c) : action générique « Lancer un backup » (vraie runAction) — suite « Bkp puis Prune » : suivi noté avec la référence d'AVANT le lancement et prune ; autre réponse : rien de plus
+  const raEnv={resp:null,noted:[],refs:[],order:[]};
+  const raUi=new Function('env',`const ACTIONS=[{id:'bkp',method:'POST',path:'/bkp',needsPass:false,params:[{name:'prune',type:'bool'}]}];
+    let currentActionId='bkp', currentNick='srv'; const els={}; const el=i=>els[i]||(els[i]={textContent:'',innerHTML:'',hidden:true,checked:true});
+    const document={getElementById:i=>el(i)}; const alert=()=>{}, confirm=()=>true, getPassphrase=()=>'p';
+    const loadMyAccess=async()=>{ env.order.push('load'); }, bkpRef=n=>{ env.order.push('ref'); return {prev:'r0',prevFin:true}; }, notePendingBkp=(n,ref,pr)=>{ env.order.push('note'); env.noted.push([n,ref,pr]); };
+    const apiCall=async()=>{ env.order.push('api'); return env.resp; }, restoreCliHtml=()=>'';
+async ${grab('runAction')}
+    return {runAction,els};`)(raEnv);
+  step='action Backup : « Bkp puis Prune » -> suivi noté (ref d\'avant le lancement, prune), suite affichée'; raEnv.resp={exitcode:0,httpStatus:200,stdout:'Sauvegarde démarrée',stderr:'',suite:'Bkp puis Prune'}; await raUi.runAction();
+  eq('action Backup : « Bkp puis Prune » -> suivi noté (ref d\'avant le lancement, prune), suite affichée',[raEnv.noted,raEnv.order,raUi.els.resultStdout.textContent],[[['srv',{prev:'r0',prevFin:true},true]],['load','ref','api','note'],'Sauvegarde démarrée\nBkp puis Prune']);
+  step='action Backup : Bkp seul, échec ou ancien serveur (sans suite) -> aucun suivi (comportement d\'avant)'; raEnv.noted.length=0; raEnv.resp={exitcode:0,httpStatus:200,stdout:'ok',stderr:'',suite:'Bkp seul : Prune réservé aux admins'}; await raUi.runAction();
+  step='action Backup : Bkp seul, échec ou ancien serveur (sans suite) -> aucun suivi (comportement d\'avant)'; raEnv.resp={exitcode:1,httpStatus:403,stdout:'',stderr:'',suite:'Bkp puis Prune'}; await raUi.runAction();
+  step='action Backup : Bkp seul, échec ou ancien serveur (sans suite) -> aucun suivi (comportement d\'avant)'; raEnv.resp={exitcode:0,httpStatus:200,stdout:'ok',stderr:''}; await raUi.runAction();
+  eq('action Backup : Bkp seul, échec ou ancien serveur (sans suite) -> aucun suivi (comportement d\'avant)',raEnv.noted,[]);
   // UI 1.28.0 (story 118) : probePullNicks — GET /bkp/probe pour les nicks tirés (bkp_pull true) dont l'appelant peut lancer un Bkp,
   // jamais les autres ; résultat gardé par nick, refus/erreur -> oublié ; badges et boutons rafraîchis ; refreshBkpButtons : boutons
   // de la page grisés/rendus (un bouton en cours de lancement laissé tel quel)
@@ -431,10 +534,12 @@ async ${grab('probePullNicks')}
     const SPINNER='…';
     const getPassphrase=()=>'', apiCall=async(m,p,q)=>{ hooks.sent.push([m,p,q]); return hooks.front(); };
     const addFrontPoll=n=>{ hooks.polled.push(n); };   // UI 1.30.0 (story 104d) : relecture des cartes en recalcul, testée à part
-    const bkpProbe=hooks.probe;
+    const bkpProbe=hooks.probe, pendingBkp={};   // UI 1.34.0 : stateBadges lit pendingBkp (« Prune à suivre »)
     ${grab('escapeHtml')}
 ${grab('escapeAttr')}
+const LEVEL_RANK={none:0,read:1,write:2,admin:3};
 ${grab('opAllowed')}
+${grab('bkpPruneState')}
 ${grab('bkpAbsentTitle')}
 ${grab('bkpButtonAttrs')}
 ${grab('stateBadges')}
@@ -478,6 +583,12 @@ async ${grab('reloadMachineCard')}
                 r.includes(' disabled title="Client absent'),!!l,!!r];
   }
   delete pageProbe.int;
+  // UI 1.34.0 (story 125c) : action générique « Lancer un backup » — case `prune` cochée si AFTER_BKP contient Prune, grisée avec la raison sinon
+  page.set(acc({int:{level:'admin',ops:['read','restore','prune','delete','bkp'],after_bkp:['prune']}}),'int'); page.renderActionList(); page.selectAction('bkp');
+  const pc1=[dom.byId('p_prune').checked,dom.byId('p_prune').disabled];
+  page.set(acc({int:{level:'write',ops:['read','restore','prune','delete','bkp'],after_bkp:['prune']}}),'int'); page.renderActionList(); page.selectAction('bkp');
+  eq('action Backup : case prune cochée (admin, AFTER_BKP = Prune) ; niveau écriture : décochée, grisée, raison en infobulle',
+     [pc1,[dom.byId('p_prune').checked,dom.byId('p_prune').disabled,dom.byId('p_prune').title]],[[true,false],[false,true,'Prune réservé aux admins']]);
   eq('page détail : « Lancer un backup » et Exécuter grisés si absent (info-bulle), actifs si inconnu ou joignable',
      [detail.absent,detail.inconnu,detail.joignable],[[true,true,true,true],[false,false,true,true],[false,false,true,true]]);
   page.set(acc({ext:{external:true,ops:['read','restore']},int:{ops:['read','restore','prune','delete','bkp']}}),'ext');
@@ -1521,7 +1632,7 @@ async ${grab('downloadViaFetch')}
     let browsePath='', browseArchive=null, browseChanges=null;
     const getPassphrases=()=>h.passes, getPassphrase=()=>'', loadHistoryInline=n=>h.hist.push(n), updateNotifAll=()=>{};
     const loadStorage=()=>{ h.storage=(h.storage||0)+1; };   // UI 1.26.0 (story 87a) : bloc Stockages, testé à part
-    const bkpProbe={}, probePullNicks=()=>{ h.probes=(h.probes||0)+1; };   // UI 1.28.0 (story 118) : sonde, testée à part
+    const bkpProbe={}, pendingBkp={}, probePullNicks=()=>{ h.probes=(h.probes||0)+1; };   // UI 1.28.0 (story 118) : sonde, testée à part
     ${['bkpAbsentTitle','bkpButtonAttrs'].filter(n=>s.includes('function '+n+'(')).map(n=>grabIn(s,n)).join('\n')}
     const openMachine=n=>h.opened.push(n), openHistory=n=>h.opened.push('hist '+n), openBrowse=()=>{}, runBackupNow=n=>h.opened.push('bkp '+n);
     ${['routePath','parseRoute','pageTitle','showMachines'].map(n=>grabIn(s,n)).join('\n')}
@@ -2217,6 +2328,7 @@ async ${grab('loadStorage')}
     eq('runAction : bloc resultCli rempli par restoreCliHtml(r.cli), masqué sans r.cli',
        [ra.includes("cliBox.hidden=!r.cli"),ra.includes("r.cli?restoreCliHtml(r.cli):''"),src.includes('<div id="resultCli" hidden></div>')],[true,true,true]);
   }catch(e){ eq('restoreCliHtml : rendu sans exception',String(e&&e.stack||e),''); }
+  finished=true;
   console.log(fail?fail+' FAIL':'TOUT OK');
   process.exit(fail?1:0);
 })();

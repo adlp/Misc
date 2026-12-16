@@ -85,10 +85,15 @@ from borgHelper import (Version as BORGHELPER_VERSION, BorgRunner, BorgHelper, _
                          _is_pull, _pull_probe, _PULL_PROBE_WAIT,   # 1.35.0 (story 118) : sonde du client d'un Bkp tiré
                          d2DateNSince, report_max_age, report_age_mark, _SHADOW_SUFFIX)   # 1.37.0 (story 104d) : « depuis », retard (une seule règle), fantôme
 
+# 1.42.0 (story 125c) : règles de borgHelper pour la case « puis Prune » — absentes d'un borgHelper < 1.0.230 (getattr : jamais un plantage)
+import borgHelper as _bhmod_125c
+_bh_after_bkp=getattr(_bhmod_125c,'_after_bkp',None)
+_bh_prune_rc_problem=getattr(_bhmod_125c,'_prune_rc_problem',None)
+
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.41.0"
+WWW_VERSION="1.42.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -2304,6 +2309,10 @@ class CommandResult(BaseModel):
     stdout: str
     stderr: str
 
+class BkpResult(CommandResult):
+    """1.42.0 (story 125c) : réponse de POST /bkp — `suite` dit ce qui a été lancé (« Bkp puis Prune » ou « Bkp seul[ : raison] »)."""
+    suite: Optional[str]=None
+
 # ── Cache de réponses (commandes de lecture pure base SQLite) ──────────────────
 # Certaines commandes (LstBkp, LstBkpFls, TreeHist, FileHist, Search, DuIdx, IdxTop, DiffTop,
 # CacheInfo, DiffBkp, Report -o) ne lisent (ou n'écrivent, pour DiffBkp la première fois) que
@@ -3601,7 +3610,7 @@ def _nice_prefix():
 _SANS_SUITE_CACHE={}   # (chemin, mtime_ns, taille) -> True (option à passer) | False (borgHelper trop ancien : rien à passer) ; jamais un refus
 _SANS_SUITE_WARNED=set()   # clés dont la version illisible est déjà dite au journal
 
-def _bh_bin_sans_suite():
+def _bh_bin_sans_suite(probe=True):
     """1.40.0 (story 125a, revues 2 n et 3) : faut-il passer --sans-suite à un Bkp ? Lu sur le programme LANCÉ (BORGHELPER_BIN) : `Version="…"` dont
     le début n'est pas n.n.n -> ancien (non) ; sinon >= 1.0.230 -> oui (un suffixe `rc1`/`-dev` est toléré), plus ancien -> non (il ne connaît ni
     l'option ni AFTER_BKP). Aucune ligne `Version=` : une ligne de journal (une fois par fichier), puis l'option si l'aide du programme la cite
@@ -3621,6 +3630,7 @@ def _bh_bin_sans_suite():
     if found:
         _SANS_SUITE_CACHE[key]=v>=(1,0,230)
         return _SANS_SUITE_CACHE[key]
+    if not probe: return f"borgHelper {BORGHELPER_BIN} : version illisible"   # 1.42.0 : /access ne lance jamais `-H Bkp` (un sous-processus par relecture) et ne journalise rien
     if key not in _SANS_SUITE_WARNED:
         _SANS_SUITE_WARNED.add(key)
         print(f"[WARN] borgHelper {BORGHELPER_BIN} : version illisible — option --sans-suite testée par son aide",file=sys.stderr)
@@ -3633,6 +3643,8 @@ def _bh_bin_sans_suite():
         _SANS_SUITE_CACHE[key]=True; return True
     return (f"borgHelper {BORGHELPER_BIN} : version illisible et option --sans-suite non annoncée — Bkp refusé "
             "(une suite AFTER_BKP pourrait s'enchaîner sans contrôle de droits)")
+
+_CHAIN_BKP_PRUNE='bkp,prune'   # 1.42.0 (story 125c) : valeur de -c de la chaîne lancée par la case « puis Prune »
 
 def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passphrase: Optional[str]=None, cfgfile: Optional[str]=None):
     """argv/env communs à tout lancement de borgHelper en sous-processus — factorisé pour être
@@ -3657,8 +3669,14 @@ def _build_borghelper_argv_env(cmd: str, nick: Optional[str], extra_args, passph
         _ss=_bh_bin_sans_suite()
         if isinstance(_ss,str): raise HTTPException(503,detail=_ss)
         if _ss: argv.append('--sans-suite')
+    # 1.42.0 (story 125c) : chaîne explicite `-c Bkp,Prune` (case « puis Prune ») — AFTER_BKP ignorée par borgHelper, pas de --sans-suite ; un borgHelper
+    # < 1.0.230 ne connaît pas la chaîne (code 2 invisible) : jamais lancée (la route l'a déjà écartée, ceci est le dernier garde-fou)
+    if cmd.lower()==_CHAIN_BKP_PRUNE:
+        _ss=_bh_bin_sans_suite()
+        if isinstance(_ss,str): raise HTTPException(503,detail=_ss)
+        if not _ss: raise HTTPException(503,detail="borgHelper < 1.0.230 : chaîne Bkp,Prune inconnue — Bkp refusé")
     env=os.environ.copy()
-    if cmd.lower()=='prune': env['BORGHELPER_VIA']='http'   # 1.41.0 (story 125b) : prune-last.json dit via=http
+    if cmd.lower() in ('prune',_CHAIN_BKP_PRUNE): env['BORGHELPER_VIA']='http'   # 1.41.0 (story 125b) : prune-last.json dit via=http (1.42.0 : aussi le Prune de la chaîne)
     if passphrase: env['BORGHELPERC_RUNTIME_PASSPHRASE']=passphrase
     # 1.28.5 (story 23) : jamais la notice de nettoyage dans /report ou /status texte (état de la machine) — elle ne
     # passe que par /access borg_cleanup, réservé aux admins quand les groupes sont actifs
@@ -4029,19 +4047,24 @@ class _PartialLaunch(Exception):
     `failed` « préfixe : erreur ; … »."""
     def __init__(self,done,failed): super().__init__(failed); self.done=done; self.failed=failed
 
-def _partial_launch_response(what,nick,x):
+def _partial_launch_response(what,nick,x,suite=None):
     """Réponse d'un lancement partiel : 500, code 1, ce qui est lancé dans stdout (jamais perdu : ne pas relancer ces rc), les
     refus dans stderr."""
-    return JSONResponse(status_code=500,content={'exitcode':1,'stdout':f"{what} lancé pour {nick} sur une partie des rc : {x.done}",
-                                                 'stderr':f"[ERREUR] lancement refusé : {x.failed}"})
+    c={'exitcode':1,'stdout':f"{what} lancé pour {nick} sur une partie des rc : {x.done}",
+       'stderr':f"[ERREUR] lancement refusé : {x.failed}"}
+    if suite is not None: c['suite']=suite   # 1.42.0 (story 125c)
+    return JSONResponse(status_code=500,content=c)
 
-def _launch_bkp_detached(nick: str, extra_args, passphrase: Optional[str]=None, cmd: str='bkp') -> int:
+def _launch_bkp_detached(nick: str, extra_args, passphrase: Optional[str]=None, cmd: str='bkp', argv_cmd: Optional[str]=None) -> int:
     """Lance `borgHelper -c Bkp` (ou `cmd`, 'index' pour POST /index depuis 1.28.0 : aucun suivi de résultat, seul
     l'avancement se lit dans /access) en sous-processus détaché (AD-2) : jamais attendu par la requête
     HTTP — le résultat réel est capté par `bkp_status` (borgHelper) et réclamé par le watcher, pas
     par le stdout/stderr/exitcode de ce sous-processus (jamais lus ici, `DEVNULL`).
     `start_new_session=True` : le sous-processus survit à un redémarrage de borgHelperWWW pendant la
-    sauvegarde (AD-2) — sans ça, un redémarrage pendant un Bkp le tuerait avec le worker parent."""
+    sauvegarde (AD-2) — sans ça, un redémarrage pendant un Bkp le tuerait avec le worker parent.
+    1.42.0 (story 125c) : `argv_cmd` = valeur de `-c` quand elle diffère de `cmd` (chaîne `bkp,prune` : `cmd` reste `bkp` pour le regroupement
+    par rc et la nature d'opération)."""
+    ac=argv_cmd or cmd
     if DIR_MODE:   # 1.32.0 (story 86) : un détaché par rc (-C de ce rc, nicks nus) ; pids joints
         done=[]; failed=[]; groups=_rc_groups(nick,cmd,extra_args)
         if len(groups)>1 and passphrase:   # revue 2 (row 27)
@@ -4049,7 +4072,7 @@ def _launch_bkp_detached(nick: str, extra_args, passphrase: Optional[str]=None, 
         if not groups: return 'aucun nick'
         for e,_nv,_mp in groups: _rc_launch_check(e)   # revue 2 (row 24)
         for e,nv,_mp in groups:
-            argv,env=_build_borghelper_argv_env(cmd,nv,extra_args,passphrase,cfgfile=e.path)
+            argv,env=_build_borghelper_argv_env(ac,nv,extra_args,passphrase,cfgfile=e.path)
             if cmd=='index': env['BORGHELPER_VIA']='http'
             try: done.append((e.prefix,subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,
                                                         env=env,start_new_session=True).pid))
@@ -4057,7 +4080,7 @@ def _launch_bkp_detached(nick: str, extra_args, passphrase: Optional[str]=None, 
         if failed and not done: raise OSError('; '.join(failed))
         if failed: raise _PartialLaunch(', '.join(f"{p} {pid}" for p,pid in done),'; '.join(failed))
         return done[0][1] if len(groups)==1 else ', '.join(f"{p} {pid}" for p,pid in done)
-    argv,env=_build_borghelper_argv_env(cmd,nick,extra_args,passphrase)   # cmd='index' : POST /index (1.28.0)
+    argv,env=_build_borghelper_argv_env(ac,nick,extra_args,passphrase)   # cmd='index' : POST /index (1.28.0)
     if cmd=='index': env['BORGHELPER_VIA']='http'   # 1.28.2 : résultat marqué « lancé par HTTP » (index_last)
     proc=subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,
                            env=env,start_new_session=True)
@@ -6132,12 +6155,16 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
         permises, Bkp tiré, état de construction et de reconstruction, dernier Index, dernier Bkp) -> (valeurs, propre) ; propre : aucune
         lecture n'a échoué (une erreur passagère n'est jamais gardée). Même corps qu'avant, hors l'état VIVANT du Bkp (_bkp_state), relu
         à chaque appel."""
-        c={'external':False,'ops':None,'build':None,'rebuild':None,'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None}; clean=True
+        c={'external':False,'ops':None,'build':None,'rebuild':None,'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None,'after_bkp':None,'prune_ready':None}; clean=True
+        cfg=None   # 1.42.0 : si _cfgread lève, _after_bkp_prune_ready(None) dit « rc illisible » ; `clean` garde sa valeur d'avant
         try:
             cfg=_cfgread(n)
             if cfg is not None: c.update(external=is_external(cfg),ops=allowed_ops(cfg,n))
         except SystemExit: c.update(external=None,ops=['read'])   # EXTERNAL invalide : les routes d'action refusent
         except Exception: clean=False
+        # 1.42.0 (story 125c) : AFTER_BKP du nick et Prune faisable côté rc/version (voir _after_bkp_prune_ready) — l'UI coche et grise la case « puis Prune »
+        try: c['after_bkp'],c['prune_ready']=_after_bkp_prune_ready(cfg)   # cfg déjà lu ci-dessus (None : rc inconnu ou illisible -> raison)
+        except (Exception,SystemExit): c['prune_ready']="rc illisible : préconditions du Prune non vérifiables"; clean=False
         # 1.35.0 (story 118) : Bkp tiré (SSH_REMFO non vide ; 1.36.0 : ou BKP_PULL = direct, borgHelper >= 1.0.218) — l'UI ne sonde
         # (GET /bkp/probe) que ces nicks ; None : rc illisible
         try:
@@ -6167,7 +6194,7 @@ def access(request: Request, x_api_key: Optional[str]=Header(default=None)):
         construction et Bkp en cours — lectures locales comme Status (jamais borg, rien créé). 1.37.0 (story 104d) : les parties
         coûteuses (_cold) sont gardées par empreinte du nick et du rc (_access_cached) ; l'état du Bkp reste vivant."""
         out={'external':False,'ops':None,'build':None,'rebuild':None,'bkp_running':None,'bkp_detail':None,'bkp_interrupted':None,
-         'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None,'prune_running':None}
+         'index_last':None,'bkp_last':None,'bkp_pull':None,'prune_last':None,'prune_running':None,'after_bkp':None,'prune_ready':None}
         out.update(_access_cached(n,'state',lambda: _cold(n)))
         # 1.41.0 (story 125b) : Prune en cours VIVANT, relu à chaque appel hors mémo (un « running » gardé ne voit pas la mort de son processus :
         # relu, il devient `interrupted`) ; None = lecture impossible ou borgHelper < 1.0.232
@@ -6381,14 +6408,54 @@ def init(nick: str, x_api_key: Optional[str]=Header(default=None), x_borg_passph
     require_api_key(x_api_key)
     return run_borghelper('init',nick=nick,passphrase=x_borg_passphrase)
 
-@router.post("/bkp",response_model=CommandResult,tags=["mutation"],
+def _after_bkp_prune_ready(cfg):
+    """1.42.0 (story 125c) : (after_bkp, prune_ready) d'un nick pour /access. after_bkp : commandes d'AFTER_BKP en minuscules, `[]` si absente ou vide,
+    None si illisible, invalide ou borgHelper < 1.0.230 (fonction absente) ; prune_ready : None = Prune faisable côté rc/version, sinon TOUJOURS une
+    raison (module importé ou programme LANCÉ — BORGHELPER_BIN, `_bh_bin_sans_suite(probe=False)`, jamais un sous-processus — < 1.0.230 ou version
+    illisible ; rc inconnu ou illisible ; KEEP_*/GLOB_ARCH manquants : texte de _prune_rc_problem). Droits (niveau, destructif, EXTERNAL_OPS) : à l'UI
+    et à POST /bkp. Mémorisé par l'empreinte du nick (_access_fp -> _facet_fp : rc ET version/date/taille de BORGHELPER_BIN)."""
+    old="borgHelper < 1.0.230 : chaîne Bkp,Prune inconnue"
+    if _bh_after_bkp is None or _bh_prune_rc_problem is None: return None,old
+    ss=_bh_bin_sans_suite(probe=False)
+    if isinstance(ss,str): return None,"version de borgHelper illisible"
+    if not ss: return None,old
+    if cfg is None: return None,"rc illisible : préconditions du Prune non vérifiables"
+    try:
+        lst,err=_bh_after_bkp(cfg); ab=lst if err is None else None
+    except (Exception,SystemExit): ab=None
+    try: pr=_bh_prune_rc_problem(cfg) or None
+    except (Exception,SystemExit): pr="rc illisible : préconditions du Prune non vérifiables"
+    return ab,pr
+
+def _prune_chain_refusal(request: Request, nick: str, cfg):
+    """1.42.0 (story 125c, décisions 22-24) : la suite « puis Prune » d'un Bkp lancé par WWW est-elle permise ? -> None (oui) ou la raison (texte
+    court : le Bkp part seul, `--sans-suite`). Mêmes droits que POST /prune : niveau admin (si groupes actifs), ALLOW_DESTRUCTIVE, op_allowed
+    prune ; plus tout ce que borgHelper refuserait de la chaîne AVANT de lancer le Bkp (jamais un Bkp perdu en silence) : version >= 1.0.230
+    du programme lancé, KEEP_*/GLOB_ARCH du rc (_prune_rc_problem). Version illisible : 503 comme un Bkp seul (_bh_bin_sans_suite)."""
+    if GROUPS_HEADER:
+        if _effective_level(_parse_groups(request.headers.get(GROUPS_HEADER)),cfg)<3: return "Prune réservé aux admins"
+    if not ALLOW_DESTRUCTIVE: return "opérations destructives désactivées (ALLOW_DESTRUCTIVE)"
+    # défensif : par /bkp, un nick externe est déjà refusé en 403 (_check_external_ops : jamais de Bkp sur un externe) — cette branche n'est atteinte que si le
+    # contrôle amont change ; elle garde le Prune aux mêmes règles que POST /prune
+    try: ok=op_allowed(cfg,'prune',nick)
+    except SystemExit: ok=False
+    if not ok: return "Prune non permis sur ce dépôt externe (EXTERNAL_OPS)"
+    ss=_bh_bin_sans_suite()
+    if isinstance(ss,str): raise HTTPException(503,detail=ss)
+    if not ss or _bh_prune_rc_problem is None: return "borgHelper < 1.0.230 : chaîne Bkp,Prune inconnue"
+    try: pb=_bh_prune_rc_problem(cfg)
+    except (Exception,SystemExit): return "rc illisible : préconditions du Prune non vérifiables"
+    return pb or None
+
+@router.post("/bkp",response_model=BkpResult,tags=["mutation"],
     summary="Lance un backup en tâche de fond (+ indexation automatique) — répond dès le lancement",
     description="⚠️ Asynchrone (rupture de compatibilité, AD-2) : détache le sous-processus et "
         "répond dès son lancement confirmé, jamais à la fin de la sauvegarde. `exitcode=0` "
         "signifie « lancement réussi », pas « sauvegarde réussie » — le résultat réel (succès/"
         "échec) est capté par `bkp_status` et journalisé par le watcher (Story 2 : notification "
-        "push). Voir CHANGELOG.md.")
-def bkp(nick: str, no_index: bool=False, x_api_key: Optional[str]=Header(default=None),
+        "push). Voir CHANGELOG.md. 1.42.0 : `prune=true` chaîne un Prune après le Bkp (`-c Bkp,Prune`) si l'appelant y a droit "
+        "(admin, ALLOW_DESTRUCTIVE, EXTERNAL_OPS) et si le rc le permet (KEEP_*, GLOB_ARCH) ; sinon Bkp seul — `suite` le dit.")
+def bkp(request: Request, nick: str, no_index: bool=False, prune: bool=False, x_api_key: Optional[str]=Header(default=None),
         x_borg_passphrase: Optional[str]=Header(default=None)):
     require_api_key(x_api_key)
     # Le sous-processus détaché ne fera remonter aucune erreur de lancement (cfgreaded()/EXCLUDE
@@ -6400,14 +6467,19 @@ def bkp(nick: str, no_index: bool=False, x_api_key: Optional[str]=Header(default
     if 'EXCLUDE' not in cfg.keys():
         raise HTTPException(400,detail=f"EXCLUDE non configuré pour {nick} dans ~/.borghelperrc")
     extra=['-I'] if no_index else []
+    suite="Bkp seul"; chain=False
+    if prune:   # 1.42.0 (story 125c) : jamais un refus de la chaîne par borgHelper (Bkp perdu en silence) : tout est pré-validé ici
+        why=_prune_chain_refusal(request,nick,cfg)
+        if why is None: chain=True; suite="Bkp puis Prune"
+        else: suite=f"Bkp seul : {why}"
     try:
-        pid=_launch_bkp_detached(nick,extra,x_borg_passphrase)
-    except _PartialLaunch as e: return _partial_launch_response('Bkp',nick,e)
+        pid=_launch_bkp_detached(nick,extra,x_borg_passphrase,**({'argv_cmd':_CHAIN_BKP_PRUNE} if chain else {}))   # sans chaîne : l'appel d'avant, à l'identique
+    except _PartialLaunch as e: return _partial_launch_response('Bkp',nick,e,suite)
     except OSError as e:
         raise HTTPException(500,detail=f"Échec du lancement de Bkp pour {nick} : {e}")
-    return CommandResult(exitcode=0,
+    return BkpResult(exitcode=0,
         stdout=f"Sauvegarde démarrée pour {nick} (pid {pid}) — asynchrone, résultat via bkp_status/watcher",
-        stderr="")
+        stderr="",suite=suite)
 
 # 1.35.0 (story 118, décisions de l'utilisateur des 2026-11-09 et 2026-11-11, Q4) : sonde du client d'un Bkp tiré pour le bouton
 # ▶ Backup — ssh rapide (même destination, clé et options que le Bkp, BatchMode, ConnectTimeout 3 s, commande `true` : _pull_probe de
@@ -9118,6 +9190,148 @@ def push_selftest():
                 if bad: print(f"  {{'125b': {bad}}}")
                 return not bad
             check("Prune visible (125b) : _check_prune_fail — une notification par Prune en échec, refusé ou interrompu, Sentry du watcher pour interrompu, VIA=http, SW",_prune_fail_flow)
+            def _bkp_prune_125c():
+                """1.42.0 (story 125c, décisions 22-25) : POST /bkp `prune` — chaque ligne de la matrice par la VRAIE route. Seuls sont doublés : le lancement détaché
+                (`_launch_bkp_detached`), `_cfgread` (rc de test), `ALLOW_DESTRUCTIVE`, `GROUPS_HEADER` et la version du programme lancé ; niveau (`_effective_level` réel,
+                groupes du rc), `op_allowed` réel (nick externe : 403 amont), `_prune_rc_problem` réel (rc sans KEEP_*). Puis argv réel, regroupement par rc (DIR_MODE simulé :
+                joué aussi en mode -C), `suite` du 500 d'un lancement partiel, `_prune_chain_refusal` direct (exceptions), /access (valeurs)."""
+                from fastapi.testclient import TestClient as _T
+                import types
+                c=_T(app,raise_server_exceptions=False); res={}
+                n1=_nick_list('ALL')[0]
+                GW,GA=_LEVEL_KEYS[2],_LEVEL_KEYS[3]
+                cfg_ok={'EXCLUDE':'x','GLOB_ARCH':'a*','KEEP_DAILY':'7',GW:'gw',GA:'ga'}
+                launched=[]
+                def fake(*a,**k): launched.append((a,k)); return 4242
+                def post(params,group=None,destr=True,ver=True,cfg=None,pbf=None,launch=fake):
+                    launched.clear()
+                    hdr={'X-API-Key':API_KEY}
+                    if group: hdr['X-Groups']=group
+                    with contextlib.ExitStack() as st:
+                        st.enter_context(mock.patch(f"{__name__}._launch_bkp_detached",launch)); st.enter_context(mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups' if group else None))
+                        st.enter_context(mock.patch(f"{__name__}.ALLOW_DESTRUCTIVE",destr)); st.enter_context(mock.patch(f"{__name__}._bh_bin_sans_suite",lambda *a,**k: ver))
+                        st.enter_context(mock.patch(f"{__name__}._cfgread",lambda n: cfg if cfg is not None else cfg_ok)); st.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                        if pbf is not None: st.enter_context(mock.patch(f"{__name__}._bh_prune_rc_problem",pbf))
+                        r=c.post(API_PREFIX+'/bkp',params={'nick':n1,**params},headers=hdr)
+                    return r,list(launched)
+                chain=lambda l: len(l)==1 and l[0][1].get('argv_cmd')=='bkp,prune'
+                alone=lambda l: len(l)==1 and l[0][1]=={}
+                r,l=post({'prune':'true'})
+                res['case cochée, droits OK, rc réel complet : enfant -c bkp,prune (argv_cmd), suite « Bkp puis Prune »']=(r.status_code==200 and r.json()['suite']=='Bkp puis Prune' and chain(l) and l[0][0][0]==n1,r.text,l)
+                r,l=post({'prune':'true','no_index':'true'})
+                res['chaîne + -I : -I passé, argv_cmd chaîne']=(r.status_code==200 and l[0][0][1]==['-I'] and chain(l),l)
+                r,l=post({'prune':'true'},group='gw')
+                res['groupe écriture du rc (_effective_level réel) : Bkp seul, « Prune réservé aux admins »']=(
+                    r.status_code==200 and r.json()['suite']=='Bkp seul : Prune réservé aux admins' and alone(l),r.text,l)
+                r,l=post({'prune':'true'},group='ga')
+                res['groupe admin du rc (_effective_level réel) : chaîne']=(r.status_code==200 and r.json()['suite']=='Bkp puis Prune' and chain(l),r.text,l)
+                r,l=post({'prune':'true'},destr=False)
+                res['ALLOW_DESTRUCTIVE faux : Bkp seul, raison dite']=(r.status_code==200 and r.json()['suite'].startswith('Bkp seul : ') and 'ALLOW_DESTRUCTIVE' in r.json()['suite'] and alone(l),r.text)
+                r,l=post({'prune':'true'},cfg={**cfg_ok,'EXTERNAL':'true','EXTERNAL_OPS':'restore'})
+                res['nick externe (op_allowed réel, EXTERNAL_OPS sans prune) : 403 amont, rien lancé — la branche de _prune_chain_refusal est défensive']=(r.status_code==403 and l==[],r.status_code,r.text,l)
+                r,l=post({'prune':'true'},cfg={**cfg_ok,'EXTERNAL':'true','EXTERNAL_OPS':'restore,prune'})
+                res['nick externe, même avec prune permis : 403 (jamais de Bkp sur un externe), rien lancé']=(r.status_code==403 and l==[],r.status_code,l)
+                nokeep={'EXCLUDE':'x','GLOB_ARCH':'a*'}
+                r,l=post({'prune':'true'},cfg=nokeep)
+                res['rc sans KEEP_* (_prune_rc_problem réel) : Bkp seul, raison = son texte']=(r.json()['suite']=="Bkp seul : aucune clé KEEP_* — Prune impossible (règles de rétention requises)" and alone(l),r.text)
+                r,l=post({'prune':'true'},cfg={'EXCLUDE':'x','KEEP_DAILY':'7'})
+                res['rc sans GLOB_ARCH (réel) : Bkp seul, raison GLOB_ARCH']=('GLOB_ARCH' in r.json()['suite'] and r.json()['suite'].startswith('Bkp seul : ') and alone(l),r.text)
+                r,l=post({'prune':'true'},ver=False)
+                res['borgHelper lancé ancien (version < 1.0.230) : Bkp seul, raison dite']=(r.json()['suite'].startswith('Bkp seul : borgHelper < 1.0.230') and alone(l),r.text)
+                with mock.patch(f"{__name__}._bh_prune_rc_problem",None): r,l=post({'prune':'true'})
+                res['_prune_rc_problem absente (borgHelper ancien) : Bkp seul']=(r.json()['suite'].startswith('Bkp seul : borgHelper < 1.0.230') and alone(l),r.text)
+                r,l=post({'prune':'true'},ver="version illisible et aide muette")
+                res['version illisible et aide muette : 503 inchangé, rien lancé']=(r.status_code==503 and l==[],r.status_code,l)
+                def boom(cf): raise RuntimeError('rc cassé')
+                r,l=post({'prune':'true'},pbf=boom)
+                res['_prune_rc_problem lève : Bkp seul, « rc illisible … »']=(r.json()['suite'].startswith('Bkp seul : rc illisible') and alone(l),r.text)
+                for lab,pa in (('prune absent',{}),('prune faux',{'prune':'false'})):
+                    r,l=post(pa,cfg=nokeep)
+                    res[f"{lab} : appel d'avant (aucun argument de plus), suite « Bkp seul », même rc sans KEEP_*"]=(
+                        r.status_code==200 and r.json()['suite']=='Bkp seul' and l[0][0]==(n1,[],None) and l[0][1]=={} and r.json()['exitcode']==0
+                        and r.json()['stdout'].startswith(f"Sauvegarde démarrée pour {n1} (pid 4242)"),r.text,l)
+                r,l=post({'prune':'true'},cfg={'GLOB_ARCH':'a'})
+                res['EXCLUDE absente : 400 comme avant, rien lancé, même avec prune']=(r.status_code==400 and l==[],r.status_code)
+                def partial(*a,**k): raise _PartialLaunch('p 1','q : refusé')
+                r,l=post({'prune':'true'},launch=partial)
+                res['lancement partiel (500) : `suite` dans le corps']=(r.status_code==500 and r.json().get('suite')=='Bkp puis Prune' and r.json()['exitcode']==1,r.status_code,r.text)
+                r,l=post({},launch=partial)
+                res['lancement partiel sans prune : `suite` « Bkp seul »']=(r.status_code==500 and r.json().get('suite')=='Bkp seul',r.text)
+                # _prune_chain_refusal direct : exceptions de op_allowed / de _prune_rc_problem
+                rq=types.SimpleNamespace(headers={})
+                with mock.patch(f"{__name__}.GROUPS_HEADER",None), mock.patch(f"{__name__}.ALLOW_DESTRUCTIVE",True), mock.patch(f"{__name__}._bh_bin_sans_suite",lambda *a,**k: True):
+                    with mock.patch(f"{__name__}.op_allowed",side_effect=SystemExit(2)): w1=_prune_chain_refusal(rq,n1,cfg_ok)
+                    with mock.patch(f"{__name__}._bh_prune_rc_problem",side_effect=SystemExit(2)): w2=_prune_chain_refusal(rq,n1,cfg_ok)
+                    w3=_prune_chain_refusal(rq,n1,cfg_ok)
+                res['op_allowed lève SystemExit (EXTERNAL invalide) : refus « EXTERNAL_OPS » ; _prune_rc_problem lève SystemExit : « rc illisible » ; témoin : permis']=(
+                    'EXTERNAL_OPS' in (w1 or '') and (w2 or '').startswith('rc illisible') and w3 is None,w1,w2,w3)
+                # argv réel de la chaîne
+                with tempfile.TemporaryDirectory() as d:
+                    fake_bh=os.path.join(d,'bh'); open(fake_bh,'w').write('Version="1.0.232"\n')
+                    with mock.patch(f"{__name__}.BORGHELPER_BIN",Path(fake_bh)), mock.patch(f"{__name__}._launcher_path",lambda: None):
+                        a_c,e_c=_build_borghelper_argv_env('bkp,prune','nk',['-I'],cfgfile='/rc'); a_b,e_b=_build_borghelper_argv_env('bkp','nk',['-I'],cfgfile='/rc')
+                        with mock.patch(f"{__name__}._bh_bin_sans_suite",lambda *a,**k: False):
+                            try: _build_borghelper_argv_env('bkp,prune','nk',[],cfgfile='/rc'); code=None
+                            except HTTPException as x: code=x.status_code
+                    res['argv réel : -c bkp,prune, sans --sans-suite, VIA=http ; Bkp seul : --sans-suite, sans VIA ; chaîne vers borgHelper ancien : 503']=(
+                        a_c[a_c.index('-c')+1]=='bkp,prune' and '--sans-suite' not in a_c and a_c[-1]=='-I' and e_c.get('BORGHELPER_VIA')=='http'
+                        and a_b[-1]=='--sans-suite' and 'BORGHELPER_VIA' not in e_b and code==503,a_c,a_b,code)
+                # lanceur réel : sans puis avec regroupement par rc (DIR_MODE simulé : joué aussi en mode -C ; _rc_groups espionné)
+                pops=[]
+                class _P:
+                    def __init__(s,argv,**k): pops.append((argv,k.get('env',{}))); s.pid=77+len(pops)
+                seen=[]
+                ent=types.SimpleNamespace(path='/x.rc',prefix='pf')
+                def rcg(nick,cmd=None,args=(),skipped=None): seen.append(cmd); return [(ent,'nk',{})]
+                with tempfile.TemporaryDirectory() as d:
+                    fake_bh=os.path.join(d,'bh'); open(fake_bh,'w').write('Version="1.0.232"\n')
+                    with mock.patch(f"{__name__}.BORGHELPER_BIN",Path(fake_bh)), mock.patch(f"{__name__}._launcher_path",lambda: None), mock.patch.object(subprocess,'Popen',_P):
+                        with mock.patch(f"{__name__}.DIR_MODE",False):
+                            _launch_bkp_detached(n1,[],None,argv_cmd='bkp,prune'); _launch_bkp_detached(n1,[],None)
+                        res['_launch_bkp_detached : argv_cmd = valeur de -c ; sans argv_cmd : -c bkp et --sans-suite']=(
+                            len(pops)==2 and pops[0][0][pops[0][0].index('-c')+1]=='bkp,prune' and pops[0][1].get('BORGHELPER_VIA')=='http'
+                            and pops[1][0][pops[1][0].index('-c')+1]=='bkp' and pops[1][0][-1]=='--sans-suite',pops)
+                        pops.clear()
+                        with mock.patch(f"{__name__}.DIR_MODE",True), mock.patch(f"{__name__}._rc_groups",rcg), mock.patch(f"{__name__}._rc_launch_check",lambda e: None):
+                            _launch_bkp_detached(n1,[],None,argv_cmd='bkp,prune')
+                res['regroupement par rc (/bkp = un nick, son rc) : _rc_groups reçoit cmd=bkp (bkp,prune -> « read » sinon), l\'argv porte -c bkp,prune, -C du rc, nick nu']=(
+                    seen==['bkp'] and len(pops)==1 and pops[0][0][pops[0][0].index('-c')+1]=='bkp,prune' and pops[0][0][pops[0][0].index('-C')+1]=='/x.rc'
+                    and pops[0][0][pops[0][0].index('-n')+1]=='nk',seen,pops)
+                # /access par la route : VALEURS pour un nick du rc du bac à sable (rc réel, AFTER_BKP absente), puis version du programme lancé ancienne / illisible
+                H={'X-API-Key':API_KEY}
+                def acc_nick(**patches):
+                    _ACCESS_MEMO.clear()
+                    with contextlib.ExitStack() as st:
+                        for k,v in patches.items(): st.enter_context(mock.patch(f"{__name__}.{k}",v))
+                        r_=c.get(API_PREFIX+'/access',headers=H)
+                    _ACCESS_MEMO.clear()
+                    return r_.status_code,r_.json()['nicks'].get(n1,{})
+                rc_real=_cfgread(n1); exp_pr=(_bh_prune_rc_problem(rc_real) or None); exp_ab,_e=_bh_after_bkp(rc_real)
+                sc,nk=acc_nick()
+                res['/access (route, rc réel du bac) : after_bkp et prune_ready = valeurs de borgHelper pour ce nick']=(sc==200 and nk.get('after_bkp')==exp_ab and nk.get('prune_ready')==exp_pr and isinstance(nk.get('after_bkp'),list),sc,nk.get('after_bkp'),nk.get('prune_ready'),exp_ab,exp_pr)
+                sc,nk=acc_nick(_bh_bin_sans_suite=lambda *a,**k: False)
+                res['/access (route) : programme lancé ancien -> after_bkp null, prune_ready = « borgHelper < 1.0.230 … » (jamais null)']=(nk.get('after_bkp') is None and (nk.get('prune_ready') or '').startswith('borgHelper < 1.0.230'),nk.get('after_bkp'),nk.get('prune_ready'))
+                sc,nk=acc_nick(_bh_bin_sans_suite=lambda *a,**k: "borgHelper x : version illisible")
+                res['/access (route) : version illisible -> prune_ready = « version de borgHelper illisible »']=(nk.get('prune_ready')=='version de borgHelper illisible' and nk.get('after_bkp') is None,nk.get('prune_ready'))
+                def _cf_none(n_): return None
+                def _cf_exit(n_): raise SystemExit(2)
+                def _cf_boom(n_): raise OSError('rc illisible')
+                for lab_,fn_ in (('None (rc inconnu)',_cf_none),('SystemExit',_cf_exit),('exception',_cf_boom)):
+                    sc,nk=acc_nick(_cfgread=fn_)
+                    res[f'/access (route) : _cfgread rend {lab_} -> le nick est dans la réponse, prune_ready = « rc illisible … » (jamais null), after_bkp null']=(
+                        sc==200 and bool(nk) and (nk.get('prune_ready') or '').startswith('rc illisible') and nk.get('after_bkp') is None,sc,nk.get('prune_ready'),nk.get('after_bkp'))
+                # _after_bkp_prune_ready direct
+                with mock.patch(f"{__name__}._bh_bin_sans_suite",lambda *a,**k: True):
+                    r_none=_after_bkp_prune_ready(None); r_ab=_after_bkp_prune_ready({'AFTER_BKP':'Prune,Index','GLOB_ARCH':'a','KEEP_DAILY':'7'}); r_bad=_after_bkp_prune_ready({'AFTER_BKP':'Inconnue','GLOB_ARCH':'a'})
+                    r_emp=_after_bkp_prune_ready({'GLOB_ARCH':'a','KEEP_DAILY':'7'})
+                    with mock.patch(f"{__name__}._bh_after_bkp",None): r_old=_after_bkp_prune_ready({'GLOB_ARCH':'a','KEEP_DAILY':'7'})
+                res['_after_bkp_prune_ready : None -> raison ; AFTER_BKP en minuscules ; invalide -> null + raison KEEP_* ; absente -> [] ; fonction absente -> raison']=(
+                    r_none[0] is None and (r_none[1] or '').startswith('rc illisible') and r_ab==(['prune','index'],None) and r_bad[0] is None and 'KEEP_' in (r_bad[1] or '')
+                    and r_emp==([],None) and r_old[0] is None and 'borgHelper' in (r_old[1] or ''),r_none,r_ab,r_bad,r_emp,r_old)
+                bad={k:v for k,v in res.items() if not v[0]}
+                if bad: print(f"  {{'125c': {bad}}}")
+                return not bad
+            check("Case « puis Prune » (125c) : POST /bkp prune par la vraie route — chaîne ou Bkp seul + raison (niveau réel, destructif, externe 403, rc réel, version), prune absent = appel d'avant, lancement partiel, argv réel, regroupement par rc (aussi en -C), /access (valeurs)",_bkp_prune_125c)
             def _push_mute_flow():
                 """1.27.2 : PUSH_MUTE=true (rc, relu à chaque envoi) -> rien envoyé, alerte de retard NON consommée
                 (part à la reprise) ; BORGHELPERWWW_PUSH_DISABLED -> rien envoyé (fin de sauvegarde comprise)."""
@@ -11207,7 +11421,7 @@ def push_selftest():
                     """/access : external, ops (allowed_ops de borgHelper), build, rebuild, bkp_running, index_last, bkp_last par nick lisible ; nick
                     sans droit : rien de plus."""
                     r=client.get(f"{P}/access",headers=H); nk=r.json()['nicks']
-                    keys={'external','ops','build','rebuild','bkp_running','index_last','bkp_last','prune_last','prune_running'}
+                    keys={'external','ops','build','rebuild','bkp_running','index_last','bkp_last','prune_last','prune_running','after_bkp','prune_ready'}
                     ok=r.status_code==200 and all(keys<=set(v) for v in nk.values())
                     if _internal: ok=ok and nk[_internal]['external'] is False and nk[_internal]['ops']==list(sys.modules['borgHelper'].ALL_OPS)
                     if 'demo-externe' in nk:

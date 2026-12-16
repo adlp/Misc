@@ -47,6 +47,13 @@ extrait avant getopt (`_cli_flag_name` : nom complet ou abréviation qui ne touc
 ajoute `--sans-suite` à tout `-c Bkp` selon `_bh_bin_sans_suite` : `Version=` lue dans `BORGHELPER_BIN` (le programme lancé ; suffixe `rc1`/`-dev` toléré ; pas trois nombres =
 ancien ; >= 1.0.230 : option passée, plus ancien : rien) ; aucune ligne `Version=` : journal une fois, option passée si `-H Bkp` la cite, sinon HTTP 503 (jamais gardé en cache,
 seuls les booléens le sont, par chemin/mtime/taille) ; binaire absent : 503. Liste blanche AST de borgHelper (`_FOG_WL`) : `_bh_bin_sans_suite|open` ajoutée.
+borgHelperWWW 1.42.0 (story 125c, case « puis Prune ») : `POST /bkp?prune=true` -> `_prune_chain_refusal(request,nick,cfg)` (None = chaîne permise, sinon la raison ; ordre : niveau
+`_effective_level >= 3` si `GROUPS_HEADER`, `ALLOW_DESTRUCTIVE`, `op_allowed(cfg,'prune',nick)`, `_bh_bin_sans_suite` (503 si illisible, comme un Bkp seul) puis `_prune_rc_problem(cfg)` de
+borgHelper, importé par `getattr` : absent d'un borgHelper < 1.0.230) ; chaîne : `_launch_bkp_detached(nick,extra,pass,argv_cmd='bkp,prune')` — `cmd` reste `bkp` (regroupement par rc
+`_rc_groups`, nature d'opération `bkp` : `command_op('bkp,prune')` rendrait `read`), `argv_cmd` est la valeur de `-c` ; `_build_borghelper_argv_env('bkp,prune')` : pas de `--sans-suite`,
+`BORGHELPER_VIA=http`, 503 si la version est ancienne (dernier garde-fou). `/access` juge la version du programme lancé avec `_bh_bin_sans_suite(probe=False)` (jamais de sous-processus) : un binaire sans `Version=` dont l'aide cite `--sans-suite` est grisé (« version de borgHelper illisible ») alors que la route (`probe=True`, qui lit l'aide) l'accepterait — le sens sûr. Réponse `BkpResult` (= `CommandResult` + `suite`, `/bkp` seule). `/access` : `after_bkp` et `prune_ready`
+(`_after_bkp_prune_ready`, dans `_cold`, donc gardés par l'empreinte du rc). Aucune table commande -> niveau générale : seul Prune est jugé (`/prune` = niveau 3). Côté UI :
+`bkpPruneState(nick)` (raison de grisage, case cochée), `askBackup(nick)` (boîte `#bkpModal`), `pendingBkp[nick].prune` (badge « ⏳ Prune à suivre »).
 
 Analyse des arguments, sortie de `_cli_main` (règles des options inchangées ; ajouts 1.0.206 dits ci-dessous) : `_CLI_SHORTOPTS`/`_CLI_LONGOPTS` (getopt),
 `_CLI_OPTAB` (options par commande, seule source), `_CLI_LONG_OWNER` (`--rebuild` : Index ; `--keys`/`--history` :
