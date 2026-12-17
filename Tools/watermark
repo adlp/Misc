@@ -45,6 +45,8 @@ Dépendances : Pillow, et pour le PDF qpdf et pdfinfo (poppler-utils).
 """
 
 import argparse
+import contextlib
+import errno
 import math
 import os
 import re
@@ -56,7 +58,7 @@ import sys
 import tempfile
 import zlib
 
-Version = "1.0"
+Version = "1.0.1"
 
 # Historique : voir CHANGELOG.md (section watermark)
 
@@ -70,6 +72,7 @@ FONT_CANDIDATES = (
     "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
 )
+CAUGHT = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)   # signaux qui annulent proprement
 PDF_MAX_PIXELS = 4000   # plus grand côté de l'image de filigrane d'une page PDF
 
 
@@ -296,11 +299,114 @@ def blend_text(img, mask, color):
 TIFF_NS = "http://ns.adobe.com/tiff/1.0/"
 
 
-def strip_xmp_orientation(xmp):
-    """XMP sans tiff:Orientation (forme attribut ou élément) : l'image écrite est à l'endroit.
+# Balises d'un document XML : commentaire, CDATA, instruction de traitement, déclaration
+# (reconnus pour être sautés) ou balise ouvrante / fermante / vide (groupes close, name, attrs, empty).
+_MARKUP = re.compile(r"""<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<![^>]*>
+    |<(?P<close>/)?(?P<name>[^\s/>]+)(?P<attrs>(?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(?P<empty>/)?>""",
+                     re.S | re.X)
+_ATTRIBUTE = re.compile(r"""(\s+)([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')""")
 
-    Fait ici, sans dépendre de Pillow (selon sa version, exif_transpose laisse
-    l'orientation du XMP : l'image serait tournée une seconde fois à la lecture)."""
+
+def _well_formed(xml):
+    """Vrai si xml est un document XML bien formé (validation seule : rien n'est réécrit).
+
+    Bien formé au sens XML 1.0, sans contrôle des espaces de noms (un préfixe non déclaré
+    passe : il ne sera simplement pas reconnu comme TIFF). Un document à déclaration
+    (DOCTYPE, entités) n'est pas analysé, faute de vouloir laisser un parseur développer
+    les entités d'un fichier non fiable."""
+    if re.search(r"<!(?!--|\[CDATA\[)", xml):
+        return False
+    from xml.parsers import expat
+    try:
+        expat.ParserCreate().Parse(xml.lstrip("\ufeff \t\r\n"), True)
+    except (expat.ExpatError, ValueError):
+        return False
+    return True
+
+
+_XML_REFERENCE = re.compile(r"&(?:#([0-9]+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));")
+_XML_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+
+
+def _xml_unescape(value):
+    """value (valeur d'attribut XML) avec ses références de caractères et ses cinq entités
+    prédéfinies décodées (pas les entités HTML : html.unescape en connaît bien d'autres)."""
+    def decode(m):
+        if m.group(3):
+            return _XML_ENTITIES[m.group(3)]
+        try:
+            return chr(int(m.group(1) or m.group(2), 10 if m.group(1) else 16))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    return _XML_REFERENCE.sub(decode, value) if "&" in value else value
+
+
+def _drop_orientation(xmp):
+    """xmp (XML bien formé) sans tiff:Orientation, par un parcours des balises.
+
+    Un nom est tiff:Orientation si son préfixe est lié à TIFF_NS à cet endroit (liaisons
+    xmlns de l'élément et de ses ancêtres ; un attribut sans préfixe n'a pas d'espace de
+    noms) : attribut d'une balise ouvrante, élément vide ou élément avec son contenu
+    (rdf:parseType="Resource" compris). Le texte, les commentaires et les CDATA ne sont
+    pas touchés, et tout le reste du document est repris tel quel (pas de re-sérialisation :
+    ElementTree renommerait les préfixes). Temps linéaire : une liaison n'est empilée qu'une
+    fois et dépilée à la fermeture de son élément (pas de copie des liaisons à chaque balise)."""
+    out = []          # morceaux conservés
+    last = 0          # début du morceau en cours
+    skip = 0          # profondeur dans un élément retiré
+    bound = {}        # préfixe -> pile de ses espaces de noms (le dernier est en vigueur)
+    opened = []       # pour chaque élément ouvert : préfixes qu'il a déclarés
+    for m in _MARKUP.finditer(xmp):
+        name = m.group("name")
+        if name is None:
+            continue
+        closing, empty = m.group("close"), m.group("empty")
+        if skip:
+            skip += -1 if closing else 0 if empty else 1
+            if not skip:
+                last = m.end()
+            continue
+        if closing:
+            for prefix in opened.pop() if opened else ():
+                bound[prefix].pop()
+            continue
+        attrs = list(_ATTRIBUTE.finditer(m.group("attrs")))
+        declared = []
+        for att in attrs:
+            if att.group(2) == "xmlns" or att.group(2).startswith("xmlns:"):
+                bound.setdefault(att.group(2)[6:], []).append(_xml_unescape(att.group(3)[1:-1]))
+                declared.append(att.group(2)[6:])
+
+        def is_tiff(prefix):
+            return bool(bound.get(prefix)) and bound[prefix][-1] == TIFF_NS
+
+        prefix, _, local = name.rpartition(":")
+        if local == "Orientation" and is_tiff(prefix):
+            out.append(xmp[last:m.start()])
+            if empty:
+                last = m.end()
+            else:
+                skip = 1
+        else:
+            for att in attrs:
+                prefix, _, local = att.group(2).rpartition(":")
+                if prefix and local == "Orientation" and is_tiff(prefix):
+                    out.append(xmp[last:m.start("attrs") + att.start()])
+                    last = m.start("attrs") + att.end()
+            if not empty:
+                opened.append(declared)
+                continue
+        # Élément vide ou retiré : ses liaisons ne valent que pour lui, il n'a pas de fermeture à suivre.
+        for prefix in declared:
+            bound[prefix].pop()
+    out.append(xmp[last:])
+    return "".join(out)
+
+
+def _drop_orientation_text(xmp):
+    """Retrait textuel de tiff:Orientation (attribut, élément simple, élément vide) : repli
+    quand le XMP n'est pas du XML bien formé. Moins précis (préfixe tiff supposé, texte
+    et commentaires non distingués) mais sans parseur."""
     prefixes = {"tiff"} | set(re.findall(
         r"""xmlns:([\w.-]+)\s*=\s*["']""" + re.escape(TIFF_NS) + r"""["']""", xmp))
     for prefix in prefixes:
@@ -309,6 +415,25 @@ def strip_xmp_orientation(xmp):
         xmp = re.sub(r"<" + name + r"(?:\s[^>]*)?>[^<]*</" + name + r"\s*>", "", xmp)
         xmp = re.sub(r"<" + name + r"(?:\s[^>]*)?/>", "", xmp)
     return xmp
+
+
+def strip_xmp_orientation(xmp):
+    """XMP sans tiff:Orientation (forme attribut ou élément) : l'image écrite est à l'endroit.
+
+    Fait ici, sans dépendre de Pillow (selon sa version, exif_transpose laisse
+    l'orientation du XMP : l'image serait tournée une seconde fois à la lecture).
+
+    Traitement précis (_drop_orientation) si le XMP est du XML bien formé et le reste
+    après retrait ; sinon (XMP déjà abîmé, ou résultat invalide) repli sur le retrait
+    textuel d'origine : une orientation oubliée tournerait l'image deux fois, un XMP
+    abîmé le reste."""
+    if "Orientation" not in xmp:
+        return xmp
+    if _well_formed(xmp):
+        new = _drop_orientation(xmp)
+        if new == xmp or _well_formed(new):
+            return new
+    return _drop_orientation_text(xmp)
 
 
 def png_info(text):
@@ -528,7 +653,7 @@ def stream(data, dictionary=""):
 
 def watermark_pdf(src, dst, text, opts):
     pages = pdf_pages(src)
-    with tempfile.TemporaryDirectory(prefix="watermark.") as work:
+    with private_tempdir("watermark.") as work:
         overlay = os.path.join(os.path.abspath(work), "overlay.pdf")
         overlay_pdf(pages, text, opts, overlay)
         # Chemins absolus : un nom commençant par « - » ne doit pas passer pour une option.
@@ -599,22 +724,95 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def block_signals():
+    """Met SIGTERM, SIGHUP et SIGINT en attente (masque du processus) ; renvoie l'ancien masque."""
+    return signal.pthread_sigmask(signal.SIG_BLOCK, CAUGHT)
+
+
+def cancel_if_signalled():
+    """Annule (SystemExit 128 + signal) si un signal capté est déjà arrivé, en attente
+    sous le masque : à appeler, signaux masqués, juste avant d'écrire la destination."""
+    pending = signal.sigpending()
+    for sig in CAUGHT:
+        if sig in pending and signal.getsignal(sig) != signal.SIG_IGN:
+            raise SystemExit(128 + int(sig))
+
+
+@contextlib.contextmanager
+def private_tempdir(prefix):
+    """Répertoire temporaire, supprimé à la sortie, sans fenêtre de signal.
+
+    Comme tempfile.TemporaryDirectory, mais un signal reçu pendant la création ou le
+    nettoyage reste en attente (masque) : il est livré, donc la sortie en 128 + signal,
+    une fois le répertoire créé et protégé par le try, ou une fois supprimé. Le corps du
+    with reste interruptible."""
+    old = block_signals()
+    try:
+        work = tempfile.mkdtemp(prefix=prefix)
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)   # livre un signal en attente, ici
+            yield work
+        finally:
+            try:
+                block_signals()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def install_signal_handlers():
     """SIGTERM, SIGHUP, SIGINT : sortie par SystemExit(128 + signal), donc les `finally`
     (fichier et répertoire temporaires) s'exécutent. Un signal déjà ignoré au lancement
-    (nohup, tâche de fond) le reste."""
+    (nohup, tâche de fond) le reste. Renvoie les gestionnaires remplacés (signal -> ancien)."""
     def handler(signum, _frame):
-        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        for sig in CAUGHT:
             signal.signal(sig, signal.SIG_IGN)   # un second signal n'interrompt pas le nettoyage
         raise SystemExit(128 + signum)
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        if signal.getsignal(sig) != signal.SIG_IGN:
+    previous = {}
+    for sig in CAUGHT:
+        old = signal.getsignal(sig)
+        if old != signal.SIG_IGN:
+            previous[sig] = old
             signal.signal(sig, handler)
+    return previous
 
 
-def main(argv=None):
+def restore_signals(mask, previous):
+    """Rend à l'appelant son masque de signaux et ses gestionnaires (main importé comme module).
+
+    Un signal arrivé depuis la fin du travail est en attente sous le masque : le livrer
+    donnerait 128 + signal alors que la destination est déjà remplacée (sortie 0). Les
+    signaux captés sont donc ignorés, ce qui écarte les signaux en attente, le temps de lever
+    le masque, puis l'ancien gestionnaire revient : aucune fenêtre où un signal tuerait main.
+    Un signal que l'appelant masquait lui-même reste en attente pour lui (il n'est pas écarté)."""
+    block_signals()
+    free = [sig for sig in previous if sig not in mask]
+    for sig in free:
+        signal.signal(sig, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    for sig, old in previous.items():
+        if old is not None:   # gestionnaire posé hors de Python : non restituable
+            signal.signal(sig, old)
+
+
+def main(argv=None, keep_signals=False):
+    """Exécute watermark ; renvoie le code de sortie (ou lève SystemExit sur erreur / signal).
+
+    Masque et gestionnaires de signaux de l'appelant sont rétablis au retour, sauf
+    keep_signals (lancement comme programme : le processus se termine aussitôt, et un signal
+    arrivé après le remplacement ne doit pas changer sa sortie 0 en 128 + signal)."""
     opts = parse_args(sys.argv[1:] if argv is None else argv)
-    install_signal_handlers()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    previous = install_signal_handlers()
+    try:
+        return run(opts)
+    finally:
+        if not keep_signals:
+            restore_signals(mask, previous)
+
+
+def run(opts):
     text = opts.text.replace("\\n", "\n")
     try:
         if not text.strip():
@@ -634,6 +832,12 @@ def main(argv=None):
             if not opts.force:
                 raise WatermarkError(f"{dst} existe déjà (-f pour l'écraser)")
             # Lien symbolique : comme cp, on écrit vers sa cible, le lien reste un lien.
+            # Boucle de liens : refus comme cp (un lien cassé, lui, crée sa cible).
+            try:
+                os.stat(dst)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise WatermarkError(f"{dst} : trop de niveaux de liens symboliques")
             target = os.path.realpath(dst)
             if os.path.exists(target) and not os.path.isfile(target):
                 raise WatermarkError(f"{dst} n'est pas un fichier ordinaire")
@@ -649,15 +853,20 @@ def main(argv=None):
             raise WatermarkError(f"police illisible : {opts.font}")
 
         # Écriture dans un fichier temporaire du même répertoire puis os.replace :
-        # jamais de destination à moitié écrite.
+        # jamais de destination à moitié écrite. Signaux masqués (en attente) de la création
+        # du temporaire à son entrée dans le try, puis du remplacement au nettoyage : aucun
+        # signal ne laisse de temporaire, et un signal arrivé avant le remplacement l'annule.
         dst_dir = os.path.dirname(target)
+        block_signals()
         fd, tmp = tempfile.mkstemp(prefix=".watermark.", suffix=os.path.splitext(dst)[1], dir=dst_dir)
         try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, CAUGHT)   # livre un signal en attente, ici
             os.close(fd)
             if fmt == "pdf":
                 watermark_pdf(src, tmp, text, opts)
             else:
                 watermark_image(src, tmp, text, opts, fmt)
+            block_signals()
             if os.path.exists(target):
                 mode = stat.S_IMODE(os.stat(target).st_mode)   # -f : droits du fichier écrasé conservés
             else:
@@ -665,10 +874,16 @@ def main(argv=None):
                 os.umask(umask)
                 mode = 0o666 & ~umask
             os.chmod(tmp, mode)
+            cancel_if_signalled()
             os.replace(tmp, target)
+            # Destination remplacée : un signal arrivé depuis reste en attente, masqué jusqu'à la
+            # fin du processus (aussitôt) ; le travail est fait, la sortie est 0, pas 128 + signal.
         finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            try:
+                block_signals()   # (l'entrée dans le finally peut suivre une erreur, masque levé)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     except WatermarkError as exc:
         die(str(exc))
     except OSError as exc:
@@ -681,4 +896,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(keep_signals=True))

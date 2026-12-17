@@ -1,5 +1,12 @@
 # Changelog — Tools
 
+## watermark 1.0.1 — signaux sans temporaire oublié, boucle de liens refusée, XMP des PNG plus précis — 2026-12-17
+
+- **Corrigé** : fenêtres de signal. Un `SIGTERM`/`SIGHUP`/`SIGINT` reçu entre la création du fichier temporaire et l'entrée dans le `try`, pendant le nettoyage (entre le test d'existence et la suppression) ou pendant la suppression du répertoire temporaire d'un PDF laissait un `.watermark.*` ou un `/tmp/watermark.*`. Les signaux sont maintenant masqués (laissés en attente) pendant ces instants et livrés juste après, le calcul restant interruptible. Un signal arrivé avant le renommage annule toujours l'opération (destination intacte, code `128` + signal) ; un signal arrivé après `os.replace` est ignoré : la destination est complète, code retour `0` (et non plus `143`).
+- **Corrigé** : une boucle de liens symboliques en destination (`a → b → a`, avec `-f`) était remplacée par un fichier ordinaire, code `0`. Elle est refusée comme `cp` (« trop de niveaux de liens symboliques », code `1`, rien de modifié) ; un lien cassé avec `-f` crée toujours sa cible.
+- **Corrigé** : retrait de `tiff:Orientation` dans le XMP des PNG. Seuls les préfixes réellement liés à l'espace de noms TIFF sont traités (un `tiff:` lié à un autre espace n'est plus touché), le texte, les commentaires et les CDATA qui contiennent `tiff:Orientation="6"` ne sont plus altérés, et l'élément à contenu structuré (`<tiff:Orientation rdf:parseType="Resource">…</tiff:Orientation>`, ou avec attributs quelconques) est retiré. Traitement par parcours des balises, sans re-sérialisation (préfixes inchangés) ; le XMP obtenu est validé bien formé, sinon (ou si le XMP d'origine ne l'était pas) repli sur l'ancien retrait textuel.
+- Doc : avec `-f` sur un lien symbolique, c'est le répertoire de la cible (et non celui du lien) qui doit être accessible en écriture.
+
 ## watermark 1.0 — création — 2026-12-17
 
 - **Nouveau** : pose un filigrane texte sur un JPEG, un PNG ou un PDF (`watermark [options] source "texte" destination`).

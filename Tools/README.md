@@ -8,7 +8,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | `cronMutt` | Python 3 | 0.27 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
-| `watermark` | Python 3 | 1.0 | Pose un filigrane texte (diagonal ou en mosaïque) sur un JPEG, un PNG ou un PDF |
+| `watermark` | Python 3 | 1.0.1 | Pose un filigrane texte (diagonal ou en mosaïque) sur un JPEG, un PNG ou un PDF |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
 
 Voir `CHANGELOG.md` pour l'historique des versions.
@@ -367,9 +367,13 @@ reconnu au contenu de la source, pas à son extension ; la destination a le mêm
 l'inverse. Refus si la destination existe déjà (sauf `-f`, lien symbolique cassé compris) ou si elle est la source.
 L'écriture se fait dans un fichier temporaire, renommé à la fin : pas de fichier partiel en cas d'erreur, et le
 temporaire est supprimé aussi sur `SIGTERM`, `SIGHUP` ou `SIGINT` (code retour `128` + numéro du signal, `143` pour
-`SIGTERM`). Avec `-f`, la destination écrasée garde ses droits (un fichier `0600` reste `0600`) ; une destination neuve
+`SIGTERM`, sans jamais laisser de temporaire, quel que soit l'instant du signal). Un signal reçu avant le renommage
+annule l'opération et laisse la destination intacte ; reçu après, il est ignoré : la destination est complète, code
+retour `0`. Avec `-f`, la destination écrasée garde ses droits (un fichier `0600` reste `0600`) ; une destination neuve
 reçoit `0666` moins l'umask. Si la destination est un lien symbolique, `-f` écrit vers sa cible, comme `cp` : le lien
-reste un lien (même un lien cassé : la cible est créée). `\n` dans le texte donne un retour à la ligne ; un texte vide
+reste un lien (même un lien cassé : la cible est créée), et c'est le répertoire de la cible qui doit être accessible en
+écriture (le remplacement atomique y crée le fichier temporaire), pas celui du lien. Une boucle de liens symboliques
+est refusée (« trop de niveaux de liens symboliques », code `1`, rien de modifié). `\n` dans le texte donne un retour à la ligne ; un texte vide
 (ou fait d'espaces) est refusé. Un texte ou un nom de fichier qui commence par `-` se passe après `--` :
 `watermark -- doc.pdf "-50 %" out.pdf`.
 
@@ -397,7 +401,7 @@ reste un lien (même un lien cassé : la cible est créée). `\n` dans le texte 
   opaque), un PNG 1 bit du gris, un PNG 16 bits est ramené à 8 bits. La transparence `tRNS` d'un PNG 16 bits est
   gardée : en gris elle est exacte (calculée sur les 16 bits, résultat en `LA`) ; en RGB la couleur transparente est
   comparée sur l'octet haut de chaque composante (approximation : des couleurs 16 bits voisines de la clé peuvent
-  devenir transparentes). Dans le XMP, `tiff:Orientation` est retiré (l'image écrite est toujours à l'endroit). Les autres chunks (gamma, sRGB…) ne sont pas
+  devenir transparentes). Dans le XMP, `tiff:Orientation` est retiré (l'image écrite est toujours à l'endroit) : attribut, élément simple ou vide, ou élément à contenu structuré (`rdf:parseType="Resource"`), pour tout préfixe lié à l'espace de noms TIFF (`http://ns.adobe.com/tiff/1.0/`) ; un préfixe `tiff` lié à un autre espace de noms, un texte ou un commentaire qui contient `tiff:Orientation="6"` ne sont pas touchés, et le reste du XMP est repris tel quel (préfixes compris). Si le XMP n'est pas du XML bien formé, repli sur un retrait textuel plus grossier. Les autres chunks (gamma, sRGB…) ne sont pas
   repris, et un PNG animé (APNG) est réduit à sa première image. `-q` est sans effet.
 - **PDF** : le filigrane est une image transparente posée par-dessus chaque page avec `qpdf --overlay`. Les pages ne
   sont pas rastérisées (le texte reste sélectionnable). Les pages de tailles différentes, la rotation (`/Rotate` 90, 180,
