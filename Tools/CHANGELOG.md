@@ -1,5 +1,18 @@
 # Changelog — Tools
 
+## watermark 1.0 — création — 2026-12-17
+
+- **Nouveau** : pose un filigrane texte sur un JPEG, un PNG ou un PDF (`watermark [options] source "texte" destination`).
+- Format reconnu au contenu de la source ; destination de même format, avec extension correspondante (`.jpg`/`.jpeg`/`.jpe`/`.jfif`, `.png` ou `.pdf`, casse indifférente).
+- Refus si la destination existe sans `-f` (lien symbolique cassé compris), ou si elle est la source. Écriture atomique (fichier temporaire puis renommage, supprimé aussi sur SIGTERM/SIGHUP/SIGINT : code `128` + signal, `143` pour SIGTERM). Avec `-f`, la destination écrasée garde ses droits (`0600` reste `0600`) et un lien symbolique est suivi comme `cp` (le lien reste un lien). Un texte ou un nom de fichier commençant par `-` se passe après `--`.
+- Diagonale montante bas-gauche → haut-droite par défaut (propre à chaque page ou image), mosaïque avec `-t` (PDF : sur la TrimBox) ; angle (`-a`), couleur (`-c`), opacité (`-o`), police (`-p`), `\n` = retour à la ligne.
+- JPEG : orientation EXIF appliquée, profil ICC, EXIF et DPI conservés ; niveaux de gris conservés (couleur convertie en gris), CMYK converti en RGB sans profil ICC ; qualité `-q`.
+- PNG : même traitement que le JPEG, transparence conservée (le texte se pose aussi sur les zones transparentes, composition alpha sans halo ; RGBA et LA gardés, palette ou `tRNS` convertis en RGBA, 16 bits ramené à 8 bits, `tRNS` conservé : exact en gris, sur l'octet haut en RGB donc approximatif ; `tiff:Orientation` retiré du XMP) ; profil ICC, EXIF, DPI et textes (`tEXt`/`zTXt`/`iTXt`) conservés ; autres chunks non repris, APNG réduit à sa première image ; `-q` sans effet.
+- PDF : filigrane en image transparente superposée par qpdf (`--overlay`), pages non rastérisées (texte sélectionnable) ; résolution `-r`. Pages de tailles différentes, rotation (`/Rotate`), CropBox et TrimBox gérées (lues par `pdfinfo`) : filigrane centré sur la zone visible, à l'endroit dans le sens d'affichage, jamais hors de la TrimBox (limite de `qpdf --overlay`) ; une CropBox ou une TrimBox qui dépasse la MediaBox décale le centrage (non corrigé). Nombre de pages lu par `qpdf --show-npages`, sortie refusée si `qpdf` n'écrit pas autant de pages.
+- PDF protégé par mot de passe refusé (« PDF illisible ») ; PDF chiffré à mot de passe utilisateur vide accepté, sortie toujours chiffrée ; avertissements de qpdf affichés sur stderr, code 0.
+- Codes de sortie : `0` succès, `1` erreur (message sur stderr), `2` option invalide. Texte vide refusé. `-q` ignoré hors JPEG, `-r` ignoré hors PDF.
+- Dépendances : Pillow ; pour le PDF, `qpdf` et `pdfinfo` (poppler-utils). Police par défaut DejaVu Sans Bold.
+
 ## cronMutt 0.27 — clef nextcloud_prefix (chemins Nextcloud relatifs) — 2026-12-16
 
 - **Nouveau** : clef `nextcloud_prefix`, dans le fichier de configuration seulement (pas d'option de ligne de

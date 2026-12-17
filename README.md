@@ -129,6 +129,9 @@ Script Python pour piloter un serveur OpenVPN par son interface de management (e
 ### sleepUntil
 Script bash similaire à `at` mais bloquant : suspend le processus jusqu'à une heure précise, utilisable dans un script.
 
+### watermark
+Script Python pour poser un filigrane texte (diagonal ou en mosaïque) sur un JPEG, un PNG (transparence conservée) ou un PDF, sans rastériser le PDF.
+
 ### whosshkey
 Script bash similaire à `last` mais pour les clefs SSH.
 

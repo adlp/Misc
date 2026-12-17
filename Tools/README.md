@@ -8,6 +8,7 @@ Petits outils d'administration indépendants, sous licence GPL v3.
 | `cronMutt` | Python 3 | 0.27 | Lance une commande (ou lit un pipe) et envoie sa sortie par mail (mutt) et/ou sur Nextcloud, selon le résultat |
 | `ovpnMgmt` | Python 3 | 1.4 | Pilote un ou plusieurs serveurs OpenVPN par leur management, en direct ou via ssh : connexions, coupure, log, signaux |
 | `sleepUntil` | bash | 1.1 | Comme `at`, mais bloquant : attend une heure donnée puis lance une commande |
+| `watermark` | Python 3 | 1.0 | Pose un filigrane texte (diagonal ou en mosaïque) sur un JPEG, un PNG ou un PDF |
 | `whosshkey` | bash | 1.4 | Comme `last`, avec en plus la clef SSH utilisée pour chaque connexion |
 
 Voir `CHANGELOG.md` pour l'historique des versions.
@@ -353,6 +354,70 @@ passée ou invalide : message sur stderr et code retour `1`, la commande n'est p
 - Un seul argument : ligne de commande passée à `/bin/sh -c` (`sleepUntil 10:00 "backup && rapport > log"`).
 - L'horloge est relue au moins toutes les 60 s : le réveil se fait à la bonne heure même après une mise en veille ou un
   changement d'heure système.
+
+## watermark
+
+```bash
+watermark [options] source "texte" destination
+```
+
+Pose un texte en filigrane sur un JPEG, un PNG ou un PDF, en diagonale (défaut) ou en mosaïque (`-t`). Le format est
+reconnu au contenu de la source, pas à son extension ; la destination a le même format et une extension correspondante
+(`.jpg`, `.jpeg`, `.jpe`, `.jfif`, `.png` ou `.pdf`, casse indifférente) : un PNG ne peut pas être écrit en `.jpg`, ni
+l'inverse. Refus si la destination existe déjà (sauf `-f`, lien symbolique cassé compris) ou si elle est la source.
+L'écriture se fait dans un fichier temporaire, renommé à la fin : pas de fichier partiel en cas d'erreur, et le
+temporaire est supprimé aussi sur `SIGTERM`, `SIGHUP` ou `SIGINT` (code retour `128` + numéro du signal, `143` pour
+`SIGTERM`). Avec `-f`, la destination écrasée garde ses droits (un fichier `0600` reste `0600`) ; une destination neuve
+reçoit `0666` moins l'umask. Si la destination est un lien symbolique, `-f` écrit vers sa cible, comme `cp` : le lien
+reste un lien (même un lien cassé : la cible est créée). `\n` dans le texte donne un retour à la ligne ; un texte vide
+(ou fait d'espaces) est refusé. Un texte ou un nom de fichier qui commence par `-` se passe après `--` :
+`watermark -- doc.pdf "-50 %" out.pdf`.
+
+| Option | Rôle | Défaut |
+|---|---|---|
+| `-o`, `--opacity` | Opacité du texte, de 0 (exclu) à 1 | `0.3` |
+| `-c`, `--color` | Couleur : nom (`red`) ou `#rrggbb` | `#808080` (gris) |
+| `-a`, `--angle` | Angle en degrés, sens anti-horaire | diagonale montante bas-gauche → haut-droite, propre à chaque page ou image |
+| `-t`, `--tile` | Mosaïque : texte répété sur toute la page (PDF : sur la TrimBox) | — |
+| `-p`, `--font` | Police TrueType/OpenType | DejaVu Sans Bold |
+| `-q`, `--quality` | Qualité JPEG de sortie, 1-100 (ignorée hors JPEG) | `92` |
+| `-r`, `--dpi` | Résolution du filigrane sur un PDF, 36-600 (ignorée hors PDF) | `200` |
+| `-f`, `--force` | Écrase la destination si elle existe | — |
+| `-V`, `--version` | Version | — |
+| `-h`, `--help` | Aide | — |
+
+- **JPEG** : le texte est fondu dans l'image ; l'orientation EXIF est appliquée (pixels remis à l'endroit, tag
+  Orientation absent en sortie), le profil ICC, l'EXIF et la résolution sont conservés. Un JPEG en niveaux de gris reste
+  en niveaux de gris (la couleur est convertie en gris) ; un JPEG CMYK est converti en RGB, sans profil ICC.
+- **PNG** : même traitement que le JPEG (orientation EXIF appliquée, tag Orientation absent en sortie), et la
+  transparence est conservée : le texte se pose aussi sur les zones transparentes (composition alpha, sans halo), un
+  pixel transparent loin du texte reste transparent. Profil ICC, EXIF, résolution et textes (`tEXt`, `zTXt`, `iTXt`,
+  dont le XMP) sont conservés ; le fichier est écrit avec `optimize`. RGB et niveaux de gris (`L`, `LA`) sont gardés,
+  RGBA aussi ; une palette, une couleur transparente (`tRNS`) ou un autre mode donnent du RGBA (du RGB si l'image est
+  opaque), un PNG 1 bit du gris, un PNG 16 bits est ramené à 8 bits. La transparence `tRNS` d'un PNG 16 bits est
+  gardée : en gris elle est exacte (calculée sur les 16 bits, résultat en `LA`) ; en RGB la couleur transparente est
+  comparée sur l'octet haut de chaque composante (approximation : des couleurs 16 bits voisines de la clé peuvent
+  devenir transparentes). Dans le XMP, `tiff:Orientation` est retiré (l'image écrite est toujours à l'endroit). Les autres chunks (gamma, sRGB…) ne sont pas
+  repris, et un PNG animé (APNG) est réduit à sa première image. `-q` est sans effet.
+- **PDF** : le filigrane est une image transparente posée par-dessus chaque page avec `qpdf --overlay`. Les pages ne
+  sont pas rastérisées (le texte reste sélectionnable). Les pages de tailles différentes, la rotation (`/Rotate` 90, 180,
+  270), la CropBox et la TrimBox sont gérées (lues par `pdfinfo`) : le filigrane est centré sur la zone visible, à
+  l'endroit dans le sens d'affichage. Il ne déborde jamais de la TrimBox : si elle est plus petite que la zone
+  affichée, la marge reste sans filigrane (limite de `qpdf --overlay`). Une CropBox, ou une TrimBox, qui dépasse la
+  MediaBox décale le centrage (non corrigé : `pdfinfo` ne donne pas la valeur brute). Le nombre de pages est lu par
+  `qpdf --show-npages`, et la sortie est refusée si `qpdf` n'écrit pas autant de pages que la source. Un PDF protégé par un mot de passe est refusé (« PDF illisible ») ; un PDF chiffré dont le mot de passe
+  utilisateur est vide est accepté, et la sortie est toujours chiffrée. Les avertissements de `qpdf` (PDF abîmé mais
+  réparable) sont affichés sur stderr, le code retour reste `0`. `-r` est sans effet.
+- **Codes retour** : `0` succès, `1` erreur (message sur stderr), `2` option invalide, `128` + numéro d'un signal reçu.
+- Dépendances : Python 3 avec Pillow ; pour le PDF, `qpdf` et `pdfinfo` (paquet poppler-utils).
+
+```bash
+watermark scan.jpg "Copie pour l'agence X" scan-filigrane.jpg
+watermark logo.png "Brouillon" logo-brouillon.png
+watermark -o 0.2 -c red -t photo.jpeg "CONFIDENTIEL\nNe pas diffuser" photo-marquee.jpeg
+watermark -a 0 -f contrat.pdf "Copie 12/2026" contrat-copie.pdf
+watermark -- contrat.pdf "-50 %" contrat-solde.pdf
+```
 
 ## whosshkey
 

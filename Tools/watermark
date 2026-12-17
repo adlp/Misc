@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+
+#/*
+#* watermark : pose un filigrane texte sur un document JPEG, PNG ou PDF
+#* Copyright (C) 2026 Antoine DELAPORTE
+#*
+#* This program is free software: you can redistribute it and/or modify
+#* it under the terms of the GNU General Public License as published by
+#* the Free Software Foundation, either version 3 of the License, or
+#* (at your option) any later version.
+#*
+#* This program is distributed in the hope that it will be useful,
+#* but WITHOUT ANY WARRANTY; without even the implied warranty of
+#* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#* GNU General Public License for more details.
+#*
+#* You should have received a copy of the GNU General Public License
+#* along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#*/
+
+"""Pose un filigrane texte sur un JPEG, un PNG ou un PDF.
+
+    watermark [options] source "texte du filigrane" destination
+
+Le format est reconnu au contenu du fichier source (pas à son extension) ; la
+destination a le même format que la source et son extension doit y correspondre.
+
+JPEG : le texte est fondu dans l'image (orientation EXIF appliquée, profil ICC,
+EXIF et résolution conservés). Niveaux de gris conservés, CMYK converti en RGB.
+
+PNG : même traitement que le JPEG (orientation EXIF appliquée), et la
+transparence est conservée : le texte se pose aussi sur les zones transparentes
+(composition alpha, sans halo). Profil ICC, EXIF, résolution et textes (tEXt,
+zTXt, iTXt) conservés ; -q sans effet. Un PNG en palette ou à transparence par
+couleur devient RGBA (RGB s'il est opaque), un PNG 16 bits est ramené à 8 bits (tRNS
+conservé : exact en gris, sur l'octet haut en RGB, donc approximatif).
+
+PDF : le filigrane est une image transparente posée par-dessus chaque page avec
+qpdf (--overlay) ; le contenu des pages n'est pas rastérisé (texte toujours
+sélectionnable). Taille et rotation de chaque page sont lues par pdfinfo. qpdf
+aligne la superposition sur la TrimBox de la page : le filigrane est centré (ou
+répété) sur la TrimBox visible et ne déborde jamais de la TrimBox, même si la
+CropBox (zone affichée) est plus grande.
+Dépendances : Pillow, et pour le PDF qpdf et pdfinfo (poppler-utils).
+"""
+
+import argparse
+import math
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import zlib
+
+Version = "1.0"
+
+# Historique : voir CHANGELOG.md (section watermark)
+
+JPEG_EXT = (".jpg", ".jpeg", ".jpe", ".jfif")
+PNG_EXT = (".png",)
+PDF_EXT = (".pdf",)
+EXTENSIONS = {"jpeg": JPEG_EXT, "png": PNG_EXT, "pdf": PDF_EXT}
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+)
+PDF_MAX_PIXELS = 4000   # plus grand côté de l'image de filigrane d'une page PDF
+
+
+class WatermarkError(Exception):
+    """Erreur affichée telle quelle, code de sortie 1."""
+
+
+def die(message):
+    print(f"watermark: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def import_pil():
+    try:
+        from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+    except ImportError:
+        raise WatermarkError("Pillow est requis (apt install python3-pil, ou pip install Pillow)")
+    return Image, ImageColor, ImageDraw, ImageFont, ImageOps
+
+
+def bicubic(Image):
+    return getattr(getattr(Image, "Resampling", Image), "BICUBIC")
+
+
+def detect_format(path):
+    """Renvoie 'jpeg', 'png' ou 'pdf' d'après les premiers octets du fichier."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(1024)
+    except OSError as exc:
+        raise WatermarkError(f"lecture de {path} impossible : {exc.strerror}")
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith(PNG_MAGIC):
+        return "png"
+    if b"%PDF-" in head:
+        return "pdf"
+    raise WatermarkError(f"{path} n'est ni un JPEG, ni un PNG, ni un PDF")
+
+
+def find_font(path):
+    if path:
+        if not os.path.isfile(path):
+            raise WatermarkError(f"police introuvable : {path}")
+        return path
+    for candidate in FONT_CANDIDATES:
+        if os.path.isfile(candidate):
+            return candidate
+    if shutil.which("fc-match"):
+        res = subprocess.run(["fc-match", "-f", "%{file}", "sans:bold"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.isfile(res.stdout.strip()):
+            return res.stdout.strip()
+    raise WatermarkError("aucune police TrueType trouvée, donnez-en une avec -p")
+
+
+def text_mask(size, text, font_path, angle, tile, opacity):
+    """Masque L (0-255) de taille size portant le texte, opacité appliquée.
+
+    angle None : diagonale montante bas-gauche -> haut-droite du cadre.
+    """
+    Image, _, ImageDraw, ImageFont, _ = import_pil()
+    width, height = size
+    if angle is None:
+        angle = math.degrees(math.atan2(height, width))
+    rad = math.radians(angle)
+    cos, sin = abs(math.cos(rad)), abs(math.sin(rad))
+    scratch = ImageDraw.Draw(Image.new("L", (1, 1)))
+
+    def measure(font_size):
+        font = ImageFont.truetype(font_path, font_size)
+        left, top, right, bottom = scratch.multiline_textbbox((0, 0), text, font=font, align="center")
+        # Pillow récent renvoie des flottants : boîte arrondie vers l'extérieur.
+        box = (math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom))
+        return font, box, box[2] - box[0], box[3] - box[1]
+
+    def render(font, box, tw, th):
+        pad = 2
+        img = Image.new("L", (tw + 2 * pad, th + 2 * pad), 0)
+        ImageDraw.Draw(img).multiline_text((pad - box[0], pad - box[1]), text,
+                                           font=font, fill=255, align="center")
+        return img
+
+    mask = Image.new("L", (width, height), 0)
+    if not tile:
+        # Plus grande taille dont le texte tourné tient dans 85 % du cadre.
+        _, _, tw, th = measure(100)
+        bw, bh = tw * cos + th * sin, tw * sin + th * cos
+        font_size = max(1, int(100 * min(0.85 * width / bw, 0.85 * height / bh)))
+        font, box, tw, th = measure(font_size)
+        stamp = render(font, box, tw, th).rotate(angle, resample=bicubic(Image), expand=True)
+        # Recadrage centré si le texte tourné dépasse le cadre (arrondi du bord).
+        if stamp.width > width or stamp.height > height:
+            left = max(0, (stamp.width - width) // 2)
+            top = max(0, (stamp.height - height) // 2)
+            stamp = stamp.crop((left, top, left + min(width, stamp.width), top + min(height, stamp.height)))
+        mask.paste(stamp, ((width - stamp.width) // 2, (height - stamp.height) // 2))
+    else:
+        # Mosaïque : lignes de texte répétées sur une toile qui couvre le cadre
+        # quel que soit l'angle, puis rotation et recadrage au centre.
+        font_size = max(6, int(min(width, height) / 22))
+        font, box, tw, th = measure(font_size)
+        if tw > 0.9 * max(width, height):
+            font_size = max(6, int(font_size * 0.9 * max(width, height) / tw))
+            font, box, tw, th = measure(font_size)
+        stamp = render(font, box, tw, th)
+        # Côté de la toile : la diagonale du cadre (le cadre recadré reste dans le cercle
+        # inscrit de la toile, quel que soit l'angle) + 2 px de marge d'arrondi.
+        side = math.ceil(math.hypot(width, height)) + 2
+        canvas = Image.new("L", (side, side), 0)
+        step_x = stamp.width + font_size * 3
+        step_y = stamp.height + font_size * 3
+        # Pas > taille du tampon : le motif est périodique, aucun tampon qui commence
+        # avant 0 (ligne paire) ou avant -step_x // 2 (ligne décalée) n'entre dans la toile.
+        for row, y in enumerate(range(0, side, step_y)):
+            for x in range(-(step_x // 2) * (row % 2), side, step_x):
+                canvas.paste(stamp, (x, y))
+        canvas = canvas.rotate(angle, resample=bicubic(Image))
+        left, top = (side - width) // 2, (side - height) // 2
+        mask = canvas.crop((left, top, left + width, top + height))
+    lut = [int(v * opacity + 0.5) for v in range(256)]
+    return mask.point(lut)
+
+
+# --------------------------------------------------------------- JPEG et PNG
+
+def png_bit_depth(path):
+    """Profondeur de bits déclarée par l'en-tête IHDR d'un PNG (0 si illisible)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(26)
+    except OSError:
+        return 0
+    return head[24] if len(head) == 26 and head[12:16] == b"IHDR" else 0
+
+
+def gray16_key_alpha(img, key):
+    """Alpha (L) d'un gris 16 bits : 0 où le pixel vaut la clé tRNS, 255 ailleurs.
+
+    Calculé sur les 16 bits d'origine, avant la réduction à 8 bits (sinon des
+    gris voisins de la clé deviendraient transparents) : octets bas et haut des
+    pixels comparés chacun par une table de 256 entrées, sans boucle Python."""
+    Image, _, _, _, _ = import_pil()
+    from PIL import ImageChops
+    raw = img.tobytes()
+    if img.mode == "I":   # entiers 32 bits natifs
+        width, little = 4, sys.byteorder == "little"
+    else:                 # I;16 (petit-boutiste), I;16L, I;16B, I;16N
+        width = 2
+        little = img.mode != "I;16B" and (img.mode != "I;16N" or sys.byteorder == "little")
+    if little:
+        low, high = raw[0::width], raw[1::width]
+    else:
+        low, high = raw[width - 1::width], raw[width - 2::width]
+    same = []
+    for data, part in ((low, key & 255), (high, key >> 8 & 255)):
+        band = Image.frombytes("L", img.size, data)
+        same.append(band.point([255 if v == part else 0 for v in range(256)]))
+    return ImageChops.invert(ImageChops.darker(same[0], same[1]))
+
+
+def normalize_png(img, depth=8):
+    """Ramène une image PNG à L, LA, RGB ou RGBA (8 bits). depth : profondeur du fichier."""
+    Image = import_pil()[0]
+    mode = img.mode
+    if mode.startswith("I"):   # 16 bits (I;16) ou entiers (I) : ramené à 8 bits
+        key = img.info.pop("transparency", None)   # tRNS : valeur 16 bits du gris transparent
+        alpha = gray16_key_alpha(img, key) if isinstance(key, int) else None
+        img = img.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+        if alpha is not None:
+            img.putalpha(alpha)
+        return img
+    trans = img.info.get("transparency")
+    if depth == 16 and isinstance(trans, tuple) and mode == "RGB":
+        # Pillow ramène les pixels à 8 bits mais garde la couleur tRNS sur 16 bits : elle
+        # ne serait jamais égale à un pixel. Octet haut (approximation : deux couleurs 16 bits
+        # proches de la clé deviennent aussi transparentes).
+        img.info["transparency"] = tuple(v >> 8 for v in trans)
+    colorkey = trans is not None   # tRNS : palette ou couleur transparente
+    if mode in ("L", "RGB") and not colorkey or mode in ("LA", "RGBA"):
+        return img
+    if mode == "1" and not colorkey:
+        return img.convert("L")
+    return img.convert("RGBA" if colorkey or "A" in mode or "a" in mode else "RGB")
+
+
+def blend_weight(mask, alpha, out_alpha):
+    """Part du texte dans la couleur du résultat : mask / out_alpha (0-255)."""
+    Image = import_pil()[0]
+    if alpha.point([0] + [255] * 254 + [0]).getbbox() is None:
+        # alpha 0 ou 255 seulement : poids = masque sur l'opaque, tout ou rien sur le transparent
+        return Image.composite(mask.point([0] + [255] * 255), mask, alpha.point([255] + [0] * 255))
+    table = bytes(0 if oa == 0 else min(255, (255 * m + oa // 2) // oa)
+                  for m in range(256) for oa in range(256))
+    weight = Image.new("L", mask.size, 0)
+    box = mask.getbbox()
+    if box:
+        pairs = zip(mask.crop(box).tobytes(), out_alpha.crop(box).tobytes())
+        weight.paste(Image.frombytes("L", (box[2] - box[0], box[3] - box[1]),
+                                     bytes(table[(m << 8) | oa] for m, oa in pairs)), box)
+    return weight
+
+
+def blend_text(img, mask, color):
+    """Pose la couleur (nom ou #rrggbb) sur img selon mask, alpha de img conservé.
+
+    Image sans alpha : mélange ordinaire. Image avec alpha (RGBA, LA) : composition
+    « over » : alpha du résultat = alpha + masque - alpha * masque, couleur
+    pondérée par la part du texte dans ce alpha (donc texte pur sur le transparent,
+    sans halo de la couleur cachée sous un pixel transparent)."""
+    Image, ImageColor, _, _, _ = import_pil()
+    from PIL import ImageChops
+    if img.mode not in ("RGBA", "LA"):
+        return Image.composite(Image.new(img.mode, img.size, ImageColor.getcolor(color, img.mode)), img, mask)
+    alpha = img.getchannel("A")
+    base = img.convert("RGB" if img.mode == "RGBA" else "L")
+    out_alpha = ImageChops.screen(alpha, mask)
+    weight = blend_weight(mask, alpha, out_alpha)
+    out = Image.composite(Image.new(base.mode, img.size, ImageColor.getcolor(color, base.mode)), base, weight)
+    out.putalpha(out_alpha)
+    return out
+
+
+TIFF_NS = "http://ns.adobe.com/tiff/1.0/"
+
+
+def strip_xmp_orientation(xmp):
+    """XMP sans tiff:Orientation (forme attribut ou élément) : l'image écrite est à l'endroit.
+
+    Fait ici, sans dépendre de Pillow (selon sa version, exif_transpose laisse
+    l'orientation du XMP : l'image serait tournée une seconde fois à la lecture)."""
+    prefixes = {"tiff"} | set(re.findall(
+        r"""xmlns:([\w.-]+)\s*=\s*["']""" + re.escape(TIFF_NS) + r"""["']""", xmp))
+    for prefix in prefixes:
+        name = re.escape(prefix) + ":Orientation"
+        xmp = re.sub(r"""\s+""" + name + r"""\s*=\s*(?:"[^"]*"|'[^']*')""", "", xmp)
+        xmp = re.sub(r"<" + name + r"(?:\s[^>]*)?>[^<]*</" + name + r"\s*>", "", xmp)
+        xmp = re.sub(r"<" + name + r"(?:\s[^>]*)?/>", "", xmp)
+    return xmp
+
+
+def png_info(text):
+    """PngInfo des textes d'origine (tEXt/zTXt/iTXt), XMP sans orientation."""
+    from PIL import PngImagePlugin
+    info = PngImagePlugin.PngInfo()
+    for key, value in text.items():
+        if key == "Raw profile type exif":
+            continue   # repris par le chunk eXIf écrit à part
+        if key == "XML:com.adobe.xmp" and isinstance(value, str):
+            new = strip_xmp_orientation(value)
+            if new != value:
+                if isinstance(value, PngImagePlugin.iTXt):
+                    new = PngImagePlugin.iTXt(new, value.lang, value.tkey)
+                value = new
+        info.add_text(key, value)
+    return info
+
+
+def watermark_image(src, dst, text, opts, fmt):
+    """JPEG ('jpeg') ou PNG ('png') : texte fondu dans l'image."""
+    Image, _, _, _, ImageOps = import_pil()
+    png = fmt == "png"
+    try:
+        img = Image.open(src)
+        img.load()
+    except (OSError, SyntaxError, EOFError, ValueError, zlib.error) as exc:
+        raise WatermarkError(f"{fmt.upper()} illisible ({src}) : {exc}")
+    texts = dict(img.text) if png else {}
+    img = ImageOps.exif_transpose(img)   # pixels remis à l'endroit, tag Orientation retiré
+    icc = img.info.get("icc_profile")
+    dpi = img.info.get("dpi")
+    exif = img.getexif()
+    exif.pop(0x0112, None)
+    if png:
+        img = normalize_png(img, png_bit_depth(src))
+    elif img.mode not in ("RGB", "L"):
+        if img.mode == "CMYK":
+            icc = None   # profil CMYK faux une fois l'image en RGB
+        img = img.convert("RGB")
+    mask = text_mask(img.size, text, opts.font, opts.angle, opts.tile, opts.opacity)
+    out = blend_text(img, mask, opts.color)
+    kwargs = {"optimize": True}
+    if icc:
+        kwargs["icc_profile"] = icc
+    if dpi:
+        kwargs["dpi"] = dpi
+    if png:
+        if len(exif):
+            raw = exif.tobytes()
+            kwargs["exif"] = raw[6:] if raw.startswith(b"Exif\x00\x00") else raw   # eXIf : sans l'en-tête
+        kwargs["pnginfo"] = png_info(texts)
+        out.save(dst, "PNG", **kwargs)
+    else:
+        kwargs["quality"] = opts.quality
+        if len(exif):
+            kwargs["exif"] = exif.tobytes()
+        out.save(dst, "JPEG", **kwargs)
+
+
+# ---------------------------------------------------------------------- PDF
+
+def run_tool(cmd, what):
+    if not shutil.which(cmd[0]):
+        paquet = {"qpdf": "qpdf", "pdfinfo": "poppler-utils"}[cmd[0]]
+        raise WatermarkError(f"{cmd[0]} est requis pour les PDF (apt install {paquet})")
+    res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return res
+
+
+def pdf_page_count(path):
+    """Nombre de pages d'un PDF, lu par qpdf (et non dans le texte de pdfinfo, où un
+    Title contenant « \\nPages: 1 » ferait passer un faux nombre)."""
+    res = run_tool(["qpdf", "--show-npages", os.path.abspath(path)], "qpdf")
+    out = res.stdout.strip()
+    # qpdf : 0 succès, 3 succès avec avertissements (PDF réparé), 2 erreur.
+    if res.returncode not in (0, 3) or not out.isdigit():
+        raise WatermarkError(f"PDF illisible ({path}) : {res.stderr.strip() or 'qpdf sans nombre de pages'}")
+    return int(out)
+
+
+def pdf_pages(src):
+    """Liste de (largeur, hauteur, rotation, zone) par page, en points.
+
+    largeur, hauteur : TrimBox de la page, non tournée (qpdf aligne la page de
+    superposition sur la TrimBox de la page de destination, et la réduit si elle
+    dépasse : le filigrane ne peut donc pas sortir de la TrimBox).
+    rotation : /Rotate (0, 90, 180, 270).
+    zone : (x0, y0, x1, y1), partie de la TrimBox qui est dans la zone visible
+    (CropBox), exprimée dans le repère de la page affichée (rotation appliquée,
+    origine en bas à gauche de la TrimBox tournée) : c'est là que le filigrane
+    est centré / répété. Sans TrimBox propre, TrimBox = CropBox et zone = page."""
+    count = pdf_page_count(src)
+    if count == 0:
+        raise WatermarkError(f"{src} : aucune page")
+    res = run_tool(["pdfinfo", "-box", "-f", "1", "-l", str(count), os.path.abspath(src)], "pdfinfo")
+    if res.returncode != 0:
+        raise WatermarkError(f"PDF illisible ({src}) : {res.stderr.strip()}")
+    rot, boxes = {}, {"TrimBox": {}, "CropBox": {}}
+    for line in res.stdout.splitlines():
+        m = re.match(r"Page\s+(\d+)\s+rot:\s+(-?\d+)", line)
+        if m:
+            rot[int(m.group(1))] = int(m.group(2)) % 360
+            continue
+        m = re.match(r"Page\s+(\d+)\s+(TrimBox|CropBox):\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", line)
+        if m:
+            x0, y0, x1, y1 = map(float, m.group(3, 4, 5, 6))
+            boxes[m.group(2)][int(m.group(1))] = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    pages = []
+    for num in range(1, count + 1):
+        if num not in boxes["TrimBox"]:
+            raise WatermarkError(f"{src} : dimensions de la page {num} introuvables")
+        tx0, ty0, tx1, ty1 = trim = boxes["TrimBox"][num]
+        crop = boxes["CropBox"].get(num, trim)
+        # Partie visible de la TrimBox ; TrimBox hors de la zone visible : TrimBox entière.
+        ix0, iy0 = max(tx0, crop[0]), max(ty0, crop[1])
+        ix1, iy1 = min(tx1, crop[2]), min(ty1, crop[3])
+        if ix1 - ix0 < 1 or iy1 - iy0 < 1:
+            ix0, iy0, ix1, iy1 = trim
+        angle = rot.get(num, 0)
+        # Repère de la page affichée : rotation horaire de /Rotate, origine en bas à gauche.
+        if angle == 90:
+            zone = (iy0 - ty0, tx1 - ix1, iy1 - ty0, tx1 - ix0)
+        elif angle == 180:
+            zone = (tx1 - ix1, ty1 - iy1, tx1 - ix0, ty1 - iy0)
+        elif angle == 270:
+            zone = (ty1 - iy1, ix0 - tx0, ty1 - iy0, ix1 - tx0)
+        else:
+            zone = (ix0 - tx0, iy0 - ty0, ix1 - tx0, iy1 - ty0)
+        pages.append((tx1 - tx0, ty1 - ty0, angle, zone))
+    return pages
+
+
+def flate_rows(row, height):
+    comp = zlib.compressobj(9)
+    chunks = [comp.compress(row) for _ in range(height)]
+    chunks.append(comp.flush())
+    return b"".join(chunks)
+
+
+def overlay_pdf(pages, text, opts, path):
+    """Écrit un PDF d'une page de superposition par page du document.
+
+    Chaque page de superposition a les dimensions d'affichage de la TrimBox de
+    sa page (rotation /Rotate appliquée : qpdf compense lui-même celle de la page
+    de destination) ; le filigrane n'occupe que sa zone visible (voir pdf_pages)."""
+    Image, ImageColor, _, _, _ = import_pil()
+    rgb = bytes(ImageColor.getcolor(opts.color, "RGB"))
+    objects = {}       # numéro -> octets du corps de l'objet
+    kids = []
+    next_num = 3
+    cache = {}         # (w, h, rot, zone) -> numéros (contenu, image) déjà écrits
+    for width, height, rot, zone in pages:
+        key = (round(width, 2), round(height, 2), rot, tuple(round(v, 2) for v in zone))
+        # Page de superposition au format d'affichage (/Rotate échangé) : qpdf
+        # compense lui-même la rotation de la page de destination.
+        disp_w, disp_h = (height, width) if rot in (90, 270) else (width, height)
+        if key not in cache:
+            zone_w, zone_h = zone[2] - zone[0], zone[3] - zone[1]
+            scale = min(opts.dpi / 72.0, PDF_MAX_PIXELS / max(zone_w, zone_h))
+            px = (max(1, round(zone_w * scale)), max(1, round(zone_h * scale)))
+            mask = text_mask(px, text, opts.font, opts.angle, opts.tile, opts.opacity)
+            bbox = mask.getbbox()
+            content_num = next_num
+            next_num += 1
+            if bbox is None:
+                objects[content_num] = stream(b"")
+                cache[key] = (content_num, None)
+            else:
+                smask_num, image_num = next_num, next_num + 1
+                next_num += 2
+                crop = mask.crop(bbox)
+                cw, ch = crop.size
+                objects[smask_num] = stream(
+                    zlib.compress(crop.tobytes(), 9),
+                    f"/Type /XObject /Subtype /Image /Width {cw} /Height {ch} "
+                    f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode")
+                objects[image_num] = stream(
+                    flate_rows(rgb * cw, ch),
+                    f"/Type /XObject /Subtype /Image /Width {cw} /Height {ch} "
+                    f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+                    f"/SMask {smask_num} 0 R")
+                full_w, full_h = mask.size
+                x = zone[0] + bbox[0] * zone_w / full_w
+                y = zone[1] + (full_h - bbox[3]) * zone_h / full_h
+                w = cw * zone_w / full_w
+                h = ch * zone_h / full_h
+                objects[content_num] = stream(
+                    f"q {w:.4f} 0 0 {h:.4f} {x:.4f} {y:.4f} cm /Im0 Do Q".encode())
+                cache[key] = (content_num, image_num)
+        content_num, image_num = cache[key]
+        resources = f"/Resources << /XObject << /Im0 {image_num} 0 R >> >>" if image_num else "/Resources << >>"
+        page_num = next_num
+        next_num += 1
+        objects[page_num] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {disp_w:.4f} {disp_h:.4f}] "
+                             f"{resources} /Contents {content_num} 0 R >>").encode()
+        kids.append(page_num)
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[2] = (f"<< /Type /Pages /Count {len(kids)} /Kids ["
+                  + " ".join(f"{k} 0 R" for k in kids) + "] >>").encode()
+    with open(path, "wb") as fh:
+        fh.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets = {}
+        for num in range(1, next_num):
+            offsets[num] = fh.tell()
+            fh.write(f"{num} 0 obj\n".encode() + objects[num] + b"\nendobj\n")
+        xref = fh.tell()
+        fh.write(f"xref\n0 {next_num}\n0000000000 65535 f \n".encode())
+        for num in range(1, next_num):
+            fh.write(f"{offsets[num]:010d} 00000 n \n".encode())
+        fh.write(f"trailer\n<< /Size {next_num} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+
+
+def stream(data, dictionary=""):
+    return f"<< {dictionary} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def watermark_pdf(src, dst, text, opts):
+    pages = pdf_pages(src)
+    with tempfile.TemporaryDirectory(prefix="watermark.") as work:
+        overlay = os.path.join(os.path.abspath(work), "overlay.pdf")
+        overlay_pdf(pages, text, opts, overlay)
+        # Chemins absolus : un nom commençant par « - » ne doit pas passer pour une option.
+        res = run_tool(["qpdf", "--overlay", overlay, "--to=1-z", "--from=1-z", "--",
+                        os.path.abspath(src), os.path.abspath(dst)], "qpdf")
+        # qpdf : 0 succès, 3 succès avec avertissements, 2 erreur.
+        if res.returncode == 3:
+            print(f"watermark: avertissements de qpdf :\n{res.stderr.strip()}", file=sys.stderr)
+        elif res.returncode != 0:
+            raise WatermarkError(f"qpdf a échoué : {res.stderr.strip()}")
+        written = pdf_page_count(dst)
+        if written != len(pages):
+            raise WatermarkError(f"qpdf a produit {written} page(s) au lieu de {len(pages)} : sortie refusée")
+
+
+# --------------------------------------------------------------------- main
+
+def opacity_arg(value):
+    try:
+        val = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"opacité invalide : {value}")
+    if not 0 < val <= 1:
+        raise argparse.ArgumentTypeError("l'opacité doit être dans ]0, 1]")
+    return val
+
+
+def int_range(low, high):
+    def check(value):
+        try:
+            val = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"entier attendu : {value}")
+        if not low <= val <= high:
+            raise argparse.ArgumentTypeError(f"valeur hors de [{low}, {high}] : {val}")
+        return val
+    return check
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="watermark",
+        description="Pose un filigrane texte sur un document JPEG, PNG ou PDF.",
+        epilog="Le format est reconnu au contenu de la source ; la destination garde ce format. "
+               "\\n dans le texte = retour à la ligne. Exemple : "
+               "watermark scan.pdf 'Copie pour l\\'agence X - 12/2026' scan-filigrane.pdf. "
+               "Un texte ou un nom de fichier qui commence par '-' se passe après '--' : "
+               "watermark -- doc.pdf \"-50 %%\" out.pdf")
+    parser.add_argument("source", help="fichier JPEG, PNG ou PDF à filigraner")
+    parser.add_argument("text", metavar="texte", help="contenu du filigrane")
+    parser.add_argument("destination", help="fichier produit (même format que la source)")
+    parser.add_argument("-o", "--opacity", type=opacity_arg, default=0.3,
+                        help="opacité du texte, de 0 (exclu) à 1 (défaut 0.3)")
+    parser.add_argument("-c", "--color", default="#808080",
+                        help="couleur : nom (red) ou #rrggbb (défaut #808080, gris)")
+    parser.add_argument("-a", "--angle", type=float, default=None,
+                        help="angle en degrés, sens anti-horaire (défaut : diagonale montante de la page ou de l'image)")
+    parser.add_argument("-t", "--tile", action="store_true",
+                        help="mosaïque : texte répété sur toute la page (PDF : sur la TrimBox)")
+    parser.add_argument("-p", "--font", help="police TrueType/OpenType (défaut DejaVu Sans Bold)")
+    parser.add_argument("-q", "--quality", type=int_range(1, 100), default=92,
+                        help="qualité JPEG de sortie, 1-100 (défaut 92) ; sans effet sur PNG et PDF")
+    parser.add_argument("-r", "--dpi", type=int_range(36, 600), default=200,
+                        help="résolution du filigrane sur un PDF (défaut 200) ; sans effet sur JPEG et PNG")
+    parser.add_argument("-f", "--force", action="store_true",
+                        help="écrase la destination si elle existe")
+    parser.add_argument("-V", "--version", action="version", version=f"Version {Version}")
+    return parser.parse_args(argv)
+
+
+def install_signal_handlers():
+    """SIGTERM, SIGHUP, SIGINT : sortie par SystemExit(128 + signal), donc les `finally`
+    (fichier et répertoire temporaires) s'exécutent. Un signal déjà ignoré au lancement
+    (nohup, tâche de fond) le reste."""
+    def handler(signum, _frame):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)   # un second signal n'interrompt pas le nettoyage
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, handler)
+
+
+def main(argv=None):
+    opts = parse_args(sys.argv[1:] if argv is None else argv)
+    install_signal_handlers()
+    text = opts.text.replace("\\n", "\n")
+    try:
+        if not text.strip():
+            raise WatermarkError("le texte du filigrane est vide")
+        src, dst = opts.source, opts.destination
+        if not os.path.isfile(src):
+            raise WatermarkError(f"source introuvable : {src}")
+        fmt = detect_format(src)
+        exts = EXTENSIONS[fmt]
+        if not dst.lower().endswith(exts):
+            raise WatermarkError(f"la source est un {fmt.upper()} : la destination doit finir par "
+                                 + " ou ".join(exts))
+        target = os.path.abspath(dst)   # fichier réellement écrit
+        if os.path.lexists(dst):   # un lien cassé existe aussi
+            if os.path.exists(dst) and os.path.samefile(src, dst):
+                raise WatermarkError("la destination est la source elle-même")
+            if not opts.force:
+                raise WatermarkError(f"{dst} existe déjà (-f pour l'écraser)")
+            # Lien symbolique : comme cp, on écrit vers sa cible, le lien reste un lien.
+            target = os.path.realpath(dst)
+            if os.path.exists(target) and not os.path.isfile(target):
+                raise WatermarkError(f"{dst} n'est pas un fichier ordinaire")
+        _, ImageColor, _, ImageFont, _ = import_pil()
+        try:
+            ImageColor.getrgb(opts.color)
+        except ValueError:
+            raise WatermarkError(f"couleur inconnue : {opts.color}")
+        opts.font = find_font(opts.font)
+        try:
+            ImageFont.truetype(opts.font, 10)
+        except OSError:
+            raise WatermarkError(f"police illisible : {opts.font}")
+
+        # Écriture dans un fichier temporaire du même répertoire puis os.replace :
+        # jamais de destination à moitié écrite.
+        dst_dir = os.path.dirname(target)
+        fd, tmp = tempfile.mkstemp(prefix=".watermark.", suffix=os.path.splitext(dst)[1], dir=dst_dir)
+        try:
+            os.close(fd)
+            if fmt == "pdf":
+                watermark_pdf(src, tmp, text, opts)
+            else:
+                watermark_image(src, tmp, text, opts, fmt)
+            if os.path.exists(target):
+                mode = stat.S_IMODE(os.stat(target).st_mode)   # -f : droits du fichier écrasé conservés
+            else:
+                umask = os.umask(0)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            os.chmod(tmp, mode)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except WatermarkError as exc:
+        die(str(exc))
+    except OSError as exc:
+        die(f"{exc.filename or ''}: {exc.strerror or exc}")
+    except Exception as exc:
+        if os.environ.get("WATERMARK_DEBUG") == "1":
+            raise
+        die(f"erreur inattendue : {type(exc).__name__}: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
