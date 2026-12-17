@@ -80,7 +80,7 @@ Script shell pour activer ou désactiver une règle de pare-feu en ligne de comm
 Connexions à Authentik à la manière de `last` (durée de session, `still logged in`), échecs comme `lastb` (`--failed`) ou mêlés aux connexions (`--with-failed`), regroupement par utilisateur (`--group`), localisation de l'IP, événements bruts (`-a`/`-A`) ; filtres et exclusions configurables.
 
 ### authentik-ctl
-Gestion des connexions Authentik en sous-commandes : `sessions` (sessions actives, `--expired` pour les expirées, regroupement par utilisateur ou IP), `session` (détail d'une session), `revoke` / `revoke-user` (révocation), `disable-user` / `enable-user` (alias `kick-ban` / `unban` : bloquer le compte et couper ses sessions, débloquer), `events` (tous les événements, filtres), `sources` / `sync-source` (sources de fédération, synchro LDAP/Kerberos forcée).
+Gestion des connexions Authentik en sous-commandes : `sessions` (sessions actives, `--expired` pour les expirées, regroupement par utilisateur ou IP), `session` (détail d'une session et applications pour lesquelles elle a été ouverte, liées ou probables ; `sessions --apps` en colonne), `revoke` / `revoke-user` / `revoke-ip` (révocation, par IP ou réseau CIDR), `users` (recherche de comptes par nom, e-mail ou login partiel), `user` / `whois` (fiche complète d'un compte : sessions, derniers logins/logouts, applications), `disable-user` / `enable-user` (alias `kick-ban` / `unban` : bloquer le compte et couper ses sessions, débloquer), `events` (tous les événements, filtres), `sources` / `sync-source` (sources de fédération, synchro LDAP/Kerberos forcée).
 
 ## Borg
 ### borgHelper
