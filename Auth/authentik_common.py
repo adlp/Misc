@@ -273,6 +273,8 @@ def load_config(section, script, version):
 
     cfg.event_limit = _config_number(config, cfgfile, section, 'event_limit', int, 20, "entier ≥ 0",
                                      lambda v: v >= 0)
+    cfg.delete_workers = _config_number(config, cfgfile, section, 'delete_workers', int, DELETE_WORKERS, "entier ≥ 1",
+                                        lambda v: v >= 1)   # DELETE de sessions simultanés (authentik-ctl revoke-user, revoke-ip, disable-user) ; 1 = en série
     cfg.headers = {
         'Authorization': f'Bearer {cfg.token}',
         'Accept': 'application/json'
@@ -868,12 +870,18 @@ def session_line(sess, username, ip, ip_width=15, apps=None, apps_incomplete=Fal
     return (f"{cols(username, 20)} {cols(ip, ip_width)} {cols(as_text(sess.get('last_used')) or '', 19)} → {cols(as_text(sess.get('expires')) or '', 19)}  "
             f"{cols(uad, 25)} {cols(geod, 20)} {column}({safe_text(sess.get('uuid',''))})")
 
-def fetch_sessions(cfg, soft=False):
+def fetch_sessions(cfg, soft=False, username=None):
     """Toutes les sessions authentifiées (une par uuid), la plus récemment utilisée d'abord.
-    soft : None si une page est illisible (HTTP ≠ 200, non JSON, forme inattendue) au lieu du code 5."""
+    soft : None si une page est illisible (HTTP ≠ 200, non JSON, forme inattendue) au lieu du code 5.
+    username : filtre serveur `user__username` (égalité, sensible à la casse : passer le login RENDU PAR
+    LE SERVEUR, jamais l'argument tapé) ; il ne fait que réduire la lecture. L'appelant choisit toujours
+    les sessions par pk, sur ce qui est lu : un serveur qui ignorerait le filtre rend un résultat juste,
+    seulement plus lent."""
     sessions = []
     spage = 1
     sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    if username is not None:
+        sparams['user__username'] = username
     while spage:
         data = api_get(cfg, cfg.query_authsess, params={**sparams, 'page': spage}, soft=soft, step="lecture des sessions")
         if data is None:
@@ -899,6 +907,17 @@ def fetch_sessions(cfg, soft=False):
     sessions = unique
     sessions.sort(key=lambda x: x.get('last_used') or '', reverse=True)
     return sessions
+
+def session_login(user):
+    """Login d'un compte tel que le serveur l'a rendu (valeur du filtre `user__username` de fetch_sessions),
+    ou None s'il est absent, illisible (compte `#pk` en 404, droits du jeton), vide ou à espaces en tête ou en fin :
+    lecture complète alors. Le filtre `user__username` du serveur (django-filter, CharField) rogne la valeur
+    reçue et ignore une valeur vide : un login `eve ` filtrerait `eve` (un autre compte, ou aucun), et non un
+    sur-ensemble des sessions du compte."""
+    username = user.get('username')
+    if not isinstance(username, str) or not username or username != username.strip():
+        return None
+    return username
 
 def hidden_users(cfg):
     """Utilisateurs masqués par la clé hideuser : partie avant `%` de chaque entrée, en minuscules."""
@@ -1679,31 +1698,201 @@ def _session_gone(cfg, sid):
         return True
     return False if r.status_code == 200 else None
 
+DELETE_WORKERS = 8   # défaut de la clé delete_workers : DELETE de sessions simultanés (revoke-user, revoke-ip, disable-user)
+UNREADABLE = 'illisible'   # résultat d'un DELETE : erreur réseau, puis session illisible à la relecture (état incertain, code 3)
+INVALID = 'invalide'       # résultat d'une session dont l'uuid est invalide : aucun DELETE
+_FAULT = 'exception'       # résultat d'une tâche qui a levé une exception (rendue à l'appelant)
+
+def _say(stream, text):
+    print(text, file=sys.stderr if stream == 'err' else sys.stdout)
+
+def _delete_outcome(cfg, sid, gone_ok, say):
+    """DELETE d'une session : (résultat, erreur réseau). Résultat : True (révoquée), None (404 avec
+    gone_ok : déjà supprimée), False (refusée, ou non supprimée après une erreur réseau), UNREADABLE
+    (erreur réseau puis session illisible à la relecture : état incertain ; l'arrêt, code 3, est à
+    l'appelant). Les messages passent par say(flux, texte) (flux `out` ou `err`) : n'écrit rien lui-même et
+    n'arrête jamais le programme, donc utilisable dans un fil de travail."""
+    r, neterr = api_try(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
+    if r is None:
+        say('err', f"{sid} : erreur réseau pendant l'envoi ({describe_network_error(neterr, cfg, '')}) : relecture de la session")
+        gone = _session_gone(cfg, sid)
+        if gone is None:
+            return UNREADABLE, neterr
+        if not gone:
+            say('err', f"{sid} : non révoquée (suppression non appliquée)")
+            return False, None
+        say('out', f"{sid} : révoquée (vérifié après l'erreur réseau)")
+        return True, None
+    if r.status_code in (200, 202, 204):
+        say('out', f"{sid} : révoquée")
+        return True, None
+    if gone_ok and r.status_code == 404:
+        say('out', f"{sid} : déjà supprimée")
+        return None, None
+    say('err', f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}")
+    return False, None
+
 def delete_session(cfg, sid, gone_ok=False):
     """DELETE d'une session ; vrai si révoquée. gone_ok : un 404 (déjà supprimée par le serveur)
     est un succès, rendu None (distinct de « révoquée » par nous).
     Erreur réseau : la session est relue ; 404 = supprimée (succès, `vérifié après l'erreur réseau`),
     200 = non supprimée (échec, l'appelant continue), illisible = arrêt, code 3 (l'état de la
-    session est alors incertain : l'appelant le dit)."""
-    r, neterr = api_try(cfg, 'DELETE', f"{cfg.query_authsess}{sid}/")
-    if r is None:
-        print(f"{sid} : erreur réseau pendant l'envoi ({describe_network_error(neterr, cfg, '')}) : relecture de la session", file=sys.stderr)
-        gone = _session_gone(cfg, sid)
-        if gone is None:
-            _network_error(cfg, neterr, "suppression de session")   # code 3
-        if not gone:
-            print(f"{sid} : non révoquée (suppression non appliquée)", file=sys.stderr)
-            return False
-        print(f"{sid} : révoquée (vérifié après l'erreur réseau)")
-        return True
-    if r.status_code in (200, 202, 204):
-        print(f"{sid} : révoquée")
-        return True
-    if gone_ok and r.status_code == 404:
-        print(f"{sid} : déjà supprimée")
-        return None
-    print(f"{sid} : révocation refusée : HTTP {r.status_code} {r.reason} : {r.text[:300]}", file=sys.stderr)
-    return False
+    session est alors incertain : l'appelant le dit). Un seul DELETE, en série (`revoke`) ; les
+    révocations en masse passent par _DeleteBatch."""
+    done, neterr = _delete_outcome(cfg, sid, gone_ok, _say)
+    if done == UNREADABLE:
+        _network_error(cfg, neterr, "suppression de session")   # code 3
+    return done
+
+def _drop_session(cfg):
+    """Ferme la requests.Session du fil courant et la retire de la liste fermée à la sortie : un fil de
+    travail qui finit n'en a plus besoin, sa connexion resterait ouverte jusqu'à la fin du programme."""
+    local = cfg.__dict__.get('http_local')
+    session = getattr(local, 'session', None)
+    if session is None:
+        return
+    local.session = None
+    with _session_lock:
+        opened = cfg.__dict__.get('http_sessions') or []
+        if session in opened:
+            opened.remove(session)
+    try:
+        session.close()
+    except Exception:
+        pass
+
+class _DeleteBatch:
+    """DELETE de sessions envoyés cfg.delete_workers à la fois (clé rc delete_workers, défaut DELETE_WORKERS), un fil de travail par DELETE en cours (une
+    requests.Session par fil, voir _session). sids : les uuid à supprimer, dans l'ordre d'affichage ; None =
+    uuid invalide (aucun DELETE, résultat INVALID). Chaque tâche rend son résultat et ses messages
+    (_delete_outcome) : aucun fil n'écrit ni n'appelle sys.exit ; l'appelant lit les résultats DANS L'ORDRE
+    avec take(i) et écrit lui-même (_settle_delete). Un DELETE n'est jamais rejoué. Arrêt (Ctrl-C, code 3) :
+    halt() ne laisse plus partir aucun DELETE et dit l'état de chacun ; une erreur réseau illisible (code 3
+    certain) ou une exception arrête déjà les envois.
+    Construit SANS rien envoyer : l'appelant l'affecte à sa variable d'état (lue par sa notice d'arrêt), puis
+    appelle start() (qui ne démarre rien si halt() a déjà été appelé). Un Ctrl-C à tout instant tombe donc
+    soit avant l'affectation (aucun DELETE n'est parti), soit après (halt() dit l'état de chacun)."""
+    def __init__(self, cfg, sids, gone_ok=True, workers=None):
+        self.cfg, self.sids, self.gone_ok = cfg, sids, gone_ok
+        self.workers = cfg.delete_workers if workers is None else workers
+        self.lock = threading.Lock()
+        self.todo = collections.deque(i for i, sid in enumerate(sids) if sid is not None)
+        self.started = [False] * len(sids)   # DELETE parti, ou sur le point de partir (décidé sous le verrou)
+        self.results = [None] * len(sids)    # (résultat, messages, erreur) quand la tâche est finie
+        self.ready = [threading.Event() for _ in sids]
+        self.shown = set()                   # indices dont l'appelant a lu le résultat
+        self.stopped = False
+        for i, sid in enumerate(sids):
+            if sid is None:
+                self.results[i] = (INVALID, [], None)
+                self.ready[i].set()
+
+    def start(self):
+        """Démarre les fils de travail (aucun si halt() a déjà été appelé : la décision se prend sous le verrou)."""
+        with self.lock:
+            if self.stopped:
+                return
+            count = min(self.workers, len(self.todo))
+        for _ in range(count):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        try:
+            while True:
+                with self.lock:   # arrêt et départ décidés ensemble : une tâche non marquée `started` ne partira jamais
+                    if self.stopped or not self.todo:
+                        return
+                    i = self.todo.popleft()
+                    self.started[i] = True
+                msgs = []
+                try:
+                    done, err = _delete_outcome(self.cfg, self.sids[i], self.gone_ok, lambda stream, text: msgs.append((stream, text)))
+                    res = (done, msgs, err)
+                except BaseException as e:   # rien ne doit rester sans réponse : l'appelant attend chaque élément
+                    res = (_FAULT, msgs, e)
+                with self.lock:
+                    self.results[i] = res
+                    if res[0] in (UNREADABLE, _FAULT):   # l'exécution s'arrêtera (code 3, exception) : plus aucun DELETE
+                        self.stopped = True
+                self.ready[i].set()
+        finally:
+            _drop_session(self.cfg)
+
+    def take(self, i):
+        """(résultat, messages, erreur) du DELETE i, attendu s'il n'est pas fini ; une exception de la tâche est relevée ici."""
+        self.ready[i].wait()
+        res = self.results[i]
+        self.shown.add(i)
+        if res[0] == _FAULT:
+            raise res[2]
+        return res
+
+    def halt(self):
+        """Plus aucun DELETE ne partira. État de chaque élément, instantané cohérent : ('recu', résultat)
+        (tâche finie), ('vol', None) (DELETE parti, sans réponse) ou ('attente', None) (jamais envoyé,
+        uuid invalides compris)."""
+        with self.lock:
+            self.stopped = True
+            return [('recu', self.results[i]) if self.results[i] is not None and self.results[i][0] != INVALID
+                    else ('vol', None) if self.started[i] else ('attente', None) for i in range(len(self.sids))]
+
+def _emit(msgs):
+    """Écrit les messages d'une tâche (flux, texte), dans l'ordre ; toujours depuis le fil principal."""
+    for stream, text in msgs:
+        _say(stream, text)
+
+def _settle_delete(cfg, batch, i, raw):
+    """Résultat du DELETE i (voir _DeleteBatch) : ses messages sont écrits ici ; rend True, None, False ou
+    INVALID (uuid invalide : signalé ici, rien n'est parti). Erreur réseau illisible : code 3."""
+    done, msgs, neterr = batch.take(i)
+    if done == INVALID:
+        print(f"{raw!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+        return INVALID
+    _emit(msgs)
+    if done == UNREADABLE:
+        _network_error(cfg, neterr, "suppression de session")   # code 3
+    return done
+
+def _halt_report(label, batch, raws):
+    """Arrêt (Ctrl-C, code 3) avec des DELETE possiblement en cours : plus aucun n'est envoyé ; écrit les
+    résultats déjà reçus mais pas encore lus (dans l'ordre de la liste), `état incertain` pour CHAQUE
+    session dont le DELETE est parti sans réponse (ou dont l'erreur réseau n'a pu être levée), puis
+    `non révoquées : …` pour celles jamais envoyées (raws : leurs uuid tels que le serveur les a donnés).
+    Rend le nombre d'échecs des résultats ainsi écrits."""
+    if batch is None:   # aucun DELETE n'est parti (arrêt avant la construction du lot)
+        if raws:
+            print(f"{label} : non révoquées : {' '.join(str(r) for r in raws)}", file=sys.stderr)
+        return 0
+    failed, uncertain, left = 0, [], []
+    for i, (kind, res) in enumerate(batch.halt()):
+        if kind == 'recu':
+            if i not in batch.shown:
+                _emit(res[1])
+                if res[0] is False:
+                    failed += 1
+            if res[0] in (UNREADABLE, _FAULT):
+                uncertain.append(i)
+        elif kind == 'vol':
+            uncertain.append(i)
+        elif i not in batch.shown:
+            left.append(str(raws[i]))
+    for i in uncertain:
+        print(f"{label} : état incertain pour la session {batch.sids[i]} (la suppression a pu être appliquée)", file=sys.stderr)
+    if left:
+        print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+    return failed
+
+def _session_plan(mine):
+    """(uuid bruts, uuid normalisés) des sessions `mine` : None pour un uuid invalide (ni DELETE ni retentative)."""
+    raws, sids = [], []
+    for sess in mine:
+        raw = sess.get('uuid')
+        raws.append(raw)
+        try:
+            sids.append(str(uuid.UUID(str(raw))))
+        except ValueError:
+            sids.append(None)
+    return raws, sids
 
 def revoke_sessions(cfg, sids, full=False, yes=False):
     """Révoque chaque session donnée (DELETE), après l'avoir lue et affichée.
@@ -1776,34 +1965,35 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
     Un même compte (même pk) n'est traité qu'une fois. Rend le nombre d'échecs (sessions non
     révoquées comprises).
     Ctrl-C (hors confirmation, qui a son propre arrêt) : `Interrompu.`, état de l'utilisateur en
-    cours (DELETE parti = session incertaine, sessions pas encore supprimées), arguments non
-    traités, code 1. Un DELETE en 404 (session déjà supprimée) est un succès (`déjà supprimée`).
+    cours (DELETE parti sans réponse = session incertaine, une ligne par session ; sessions jamais
+    envoyées ; résultats déjà reçus écrits), arguments non traités, code 1. Un DELETE en 404 (session
+    déjà supprimée) est un succès (`déjà supprimée`).
+    Lecture : les sessions du compte (filtre serveur `user__username` = login rendu par le serveur,
+    voir fetch_sessions ; lecture complète si le login est illisible), lues pour chaque compte au moment
+    de son tour ; le choix des sessions reste par pk. Lecture refusée ou inattendue (HTTP ≠ 200, non JSON,
+    forme inattendue : message déjà écrit, code 5 de fetch_sessions) : échec de CE compte (« sessions
+    illisibles, non traité »), les suivants sont traités ; une erreur réseau reste l'arrêt, code 3.
+    DELETE : cfg.delete_workers à la fois (_DeleteBatch), résultats écrits dans l'ordre de la liste.
     Chaque utilisateur traité se termine par le filet de disable-user (sweep_sessions) : sessions
     relues, celles qui restent sont révoquées. Erreur réseau (code 3) : mêmes indications ; sur un DELETE, la session est
-    relue d'abord (voir delete_session) et l'arrêt n'a lieu que si elle est illisible."""
+    relue d'abord (voir _delete_outcome) et l'arrêt n'a lieu que si elle est illisible.
+    Jumelle de revoke_ip_sessions (même déroulement, à corriger ensemble)."""
     failed = 0
     labels = list(dict.fromkeys(users))
     idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours), 'filet' (vérification finale)
-    mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
+    mine, batch, raws = [], None, []   # batch : DELETE en cours (_DeleteBatch) ; raws : uuid de `mine` tels que le serveur les a donnés
     failed0 = 0       # échecs avant l'utilisateur en cours
-    sweep_state = {}  # état du filet de l'utilisateur en cours : DELETE en vol, échecs
+    sweep_state = {}  # état du filet de l'utilisateur en cours : DELETE en cours, échecs
     asked = False     # une confirmation interactive a eu lieu depuis la dernière lecture des sessions
     def stop_notice():
         if label is not None:
             if phase == 'filet':
-                nfail = (failed - failed0) + sweep_state.get('failed', 0)
-                if sweep_state.get('inflight'):   # DELETE du filet en vol : état incertain
-                    print(f"{label} : état incertain pour la session {sweep_state['inflight']} (la suppression a pu être appliquée)", file=sys.stderr)
+                extra = _halt_report(label, sweep_state.get('batch'), sweep_state.get('raws'))
+                nfail = (failed - failed0) + sweep_state.get('failed', 0) + extra
                 done_txt = "sessions révoquées" if not nfail else f"{nfail} échec(s)"
                 print(f"{label} : {done_txt}, mais vérification des sessions restantes interrompue ; relancer `{rerun_command(cfg, 'revoke-user', [label])}` pour la terminer", file=sys.stderr)
             elif phase == 'envoi':
-                nxt = k
-                if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
-                    print(f"{label} : état incertain pour la session {mine[inflight].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
-                    nxt = inflight + 1
-                left = [str(s.get('uuid')) for s in mine[nxt:]]
-                if left:
-                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+                _halt_report(label, batch, raws or [s.get('uuid') for s in mine])   # DELETE en vol : état incertain ; les suivants ne sont pas partis
             elif mine:
                 print(f"{label} : {len(mine)} session(s) non révoquée(s)", file=sys.stderr)
             else:
@@ -1813,11 +2003,11 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
             print(f"Non traités : {' '.join(rest)}", file=sys.stderr)
     try:
         warn_not_superuser(cfg)
-        sessions = fetch_sessions(cfg)
+        sessions = None   # lecture complète : seulement pour un compte dont le login est illisible (un seul instantané en -y)
         done_pks = set()
         for idx, label in enumerate(labels):
             phase = 'avant'
-            mine, k, inflight = [], 0, None
+            mine, batch, raws = [], None, []
             failed0, sweep_state = failed, {}
             target = label
             user, err = find_user(cfg, target, unreadable_ok=True)
@@ -1832,10 +2022,24 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 continue
             if str(pk) in done_pks:
                 continue
-            if asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
-                sessions = fetch_sessions(cfg)
-                asked = False
-            mine = [x for x in sessions if str(x.get('user')) == str(pk)]
+            # lecture réduite au compte par le filtre serveur (login rendu par le serveur, jamais l'argument
+            # tapé : le filtre est sensible à la casse) ; les sessions sont choisies par pk sur ce qui est lu
+            login = session_login(user)   # (`username` plus bas : nom affiché d'une session)
+            try:
+                if login is not None:
+                    account_sessions = fetch_sessions(cfg, username=login)
+                else:   # compte sans login lisible (`#pk` en 404 ou illisible) : lecture complète
+                    if sessions is None or asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
+                        sessions = fetch_sessions(cfg)
+                        asked = False
+                    account_sessions = sessions
+            except SystemExit as e:
+                if e.code != 5:   # 3 : erreur réseau (arrêt, notice d'état) ; seule une réponse refusée ou inattendue (déjà écrite, code 5) est un échec de ce compte
+                    raise
+                print(f"{target} : sessions illisibles, non traité", file=sys.stderr)
+                failed += 1
+                continue
+            mine = [x for x in account_sessions if str(x.get('user')) == str(pk)]
             unread404 = user.get('_http') == 404   # `#pk` en 404 : introuvable, ou compte que le jeton ne peut pas lire
             if unread404 and not mine:
                 # aucune session pour ce pk : rien ne prouve que le compte existe ; pas de pk retenu (un doublon se redit)
@@ -1863,28 +2067,21 @@ def revoke_user_sessions(cfg, users, full=False, yes=False):
                 continue
             phase = 'envoi'
             refused = set()   # uuid refusés ici : le filet ne les retente pas (ni ne les recompte)
-            while k < len(mine):
-                sid = mine[k].get('uuid')
-                refused.add(str(sid))
-                try:
-                    sid = str(uuid.UUID(str(sid)))
-                except ValueError:
-                    print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
-                    failed += 1
-                    k += 1
-                    continue
-                inflight = k
-                done = delete_session(cfg, sid, gone_ok=True)   # None : déjà supprimée, succès
-                inflight = None
-                k += 1
-                if done is not None and not done:
+            raws, sids = _session_plan(mine)
+            batch = _DeleteBatch(cfg, sids)   # construit, affecté (notice d'arrêt), puis démarré : DELETE cfg.delete_workers à la fois
+            batch.start()                     # résultats lus et écrits ici, dans l'ordre de la liste
+            for i, raw in enumerate(raws):
+                refused.add(str(raw))
+                done = _settle_delete(cfg, batch, i, raw)   # None : déjà supprimée, succès
+                if done == INVALID or (done is not None and not done):
                     failed += 1
                 else:
-                    refused.discard(str(mine[k - 1].get('uuid')))
-            phase = 'filet'
-            if not sweep_sessions(cfg, target, pk, skip=refused, state=sweep_state):
+                    refused.discard(str(raw))
+            phase = 'filet'   # avant `batch = None` : entre les deux, un arrêt ne doit pas lister comme non révoquées des sessions toutes traitées
+            batch = None
+            if not sweep_sessions(cfg, target, pk, skip=refused, state=sweep_state, username=login):
                 failed += 1
-            phase, mine, k = 'avant', [], 0
+            phase, mine, raws = 'avant', [], []
     except KeyboardInterrupt:
         print("\nInterrompu.", file=sys.stderr)
         stop_notice()
@@ -1915,13 +2112,16 @@ def revoke_ip_sessions(cfg, targets, full=False, yes=False):
     avec `-y` : jamais de révocation sans question d'une session refusée. Rend le nombre d'échecs (sessions non révoquées comprises). Ctrl-C (hors confirmation, qui a
     son propre arrêt) : `Interrompu.`, état de l'argument en cours (DELETE parti = session incertaine,
     sessions pas encore supprimées, commande à relancer), arguments non traités, code 1. Erreur réseau
-    (code 3) : mêmes indications ; sur un DELETE, la session est relue d'abord (voir delete_session)."""
+    (code 3) : mêmes indications ; sur un DELETE, la session est relue d'abord (voir _delete_outcome).
+    Lecture complète des sessions (un CIDR n'est pas filtrable par le serveur) ; DELETE cfg.delete_workers à la fois
+    (_DeleteBatch), résultats écrits dans l'ordre de la liste ; en cas d'arrêt, `état incertain` pour
+    chaque session dont le DELETE est parti sans réponse."""
     failed = 0
     targets = list(dict.fromkeys(targets))
     idx, phase, label = -1, 'avant', None   # phase : 'avant' (aucune suppression en cours), 'envoi' (DELETE en cours), 'filet' (vérification finale)
-    mine, k, inflight = [], 0, None   # k : sessions de `mine` déjà traitées ; inflight : indice de celle dont le DELETE est en vol
+    mine, batch, raws = [], None, []   # batch : DELETE en cours (_DeleteBatch) ; raws : uuid de `mine` tels que le serveur les a donnés
     failed0 = 0       # échecs avant l'argument en cours
-    sweep_state = {}  # état du filet de l'argument en cours : DELETE en vol, échecs
+    sweep_state = {}  # état du filet de l'argument en cours : DELETE en cours, échecs
     asked = False     # une confirmation interactive a eu lieu depuis la dernière lecture des sessions
     handled = set()   # uuid des sessions déjà traitées pour un argument précédent (DELETE tentés par un filet compris)
     declined = {}     # uuid -> last_ip des sessions refusées par l'utilisateur (réponse non) : jamais révoquées sans question
@@ -1937,20 +2137,13 @@ def revoke_ip_sessions(cfg, targets, full=False, yes=False):
     def stop_notice():
         if label is not None:
             if phase == 'filet':
-                nfail = (failed - failed0) + sweep_state.get('failed', 0)
-                if sweep_state.get('inflight'):   # DELETE du filet en vol : état incertain
-                    print(f"{label} : état incertain pour la session {sweep_state['inflight']} (la suppression a pu être appliquée)", file=sys.stderr)
+                extra = _halt_report(label, sweep_state.get('batch'), sweep_state.get('raws'))
+                nfail = (failed - failed0) + sweep_state.get('failed', 0) + extra
                 done_txt = "sessions révoquées" if not nfail else f"{nfail} échec(s)"
                 again = rerun()
                 print(f"{label} : {done_txt}, mais vérification des sessions restantes interrompue ; relancer `{again}` pour la terminer", file=sys.stderr)
             elif phase == 'envoi':
-                nxt = k
-                if inflight is not None:   # DELETE en vol : état incertain ; les suivantes ne sont pas parties
-                    print(f"{label} : état incertain pour la session {mine[inflight].get('uuid')} (la suppression a pu être appliquée)", file=sys.stderr)
-                    nxt = inflight + 1
-                left = [str(s.get('uuid')) for s in mine[nxt:]]
-                if left:
-                    print(f"{label} : non révoquées : {' '.join(left)}", file=sys.stderr)
+                _halt_report(label, batch, raws or [s.get('uuid') for s in mine])   # DELETE en vol : état incertain ; les suivants ne sont pas partis
                 again = rerun()
                 print(f"{label} : relancer `{again}` pour vérifier et terminer", file=sys.stderr)
             elif mine:
@@ -1972,7 +2165,7 @@ def revoke_ip_sessions(cfg, targets, full=False, yes=False):
         for idx, target in enumerate(targets):
             label = target.label
             phase = 'avant'
-            mine, k, inflight = [], 0, None
+            mine, batch, raws = [], None, []
             failed0, sweep_state = failed, {}
             if asked:   # la confirmation précédente a pu durer : instantané relu (pas en -y : un seul instantané)
                 sessions = fetch_sessions(cfg)
@@ -2003,30 +2196,23 @@ def revoke_ip_sessions(cfg, targets, full=False, yes=False):
                 continue
             phase = 'envoi'
             refused = set()   # uuid refusés ici : le filet ne les retente pas (ni ne les recompte)
-            while k < len(mine):
-                sid = mine[k].get('uuid')
-                refused.add(str(sid))
-                try:
-                    sid = str(uuid.UUID(str(sid)))
-                except ValueError:
-                    print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
-                    failed += 1
-                    k += 1
-                    continue
-                inflight = k
-                done = delete_session(cfg, sid, gone_ok=True)   # None : déjà supprimée, succès
-                inflight = None
-                k += 1
-                if done is not None and not done:
+            raws, sids = _session_plan(mine)
+            batch = _DeleteBatch(cfg, sids)   # construit, affecté (notice d'arrêt), puis démarré : DELETE cfg.delete_workers à la fois
+            batch.start()                     # résultats lus et écrits ici, dans l'ordre de la liste
+            for i, raw in enumerate(raws):
+                refused.add(str(raw))
+                done = _settle_delete(cfg, batch, i, raw)   # None : déjà supprimée, succès
+                if done == INVALID or (done is not None and not done):
                     failed += 1
                 else:
-                    refused.discard(str(mine[k - 1].get('uuid')))
-            phase = 'filet'
+                    refused.discard(str(raw))
+            phase = 'filet'   # avant `batch = None` : entre les deux, un arrêt ne doit pas lister comme non révoquées des sessions toutes traitées
+            batch = None
             if not sweep_sessions(cfg, label, None, skip=refused | prior, state=sweep_state,
                                   select=lambda ss, t=target: ip_sessions(ss, t)):
                 failed += 1
             handled.update(sweep_state.get('tried', ()))   # DELETE du filet : jamais rejoués par le filet d'un argument suivant
-            phase, mine, k = 'avant', [], 0
+            phase, mine, raws = 'avant', [], []
     except KeyboardInterrupt:
         print("\nInterrompu.", file=sys.stderr)
         stop_notice()
@@ -2207,44 +2393,49 @@ def account_line(user, sessions=None):
     parts.append(f"({user.get('pk')})")
     return '  '.join(parts)
 
-def sweep_sessions(cfg, label, pk, skip=(), state=None, select=None):
+def sweep_sessions(cfg, label, pk, skip=(), state=None, select=None, username=None):
     """Filet après désactivation : relit les sessions et révoque (DELETE) celles qui restent
     pour ce pk (le serveur doit les avoir supprimées ; vérifié, pas supposé). Vrai si tout va bien
     (sessions illisibles = faux : l'absence de session n'est pas prouvée).
     skip : uuid déjà refusés par l'appelant (ni retentés ni recomptés). state (dict, facultatif) :
-    `inflight` = uuid dont le DELETE est en vol, `failed` = échecs du filet, pour la notice d'arrêt.
+    `batch` et `raws` = DELETE en cours (_DeleteBatch) et uuid donnés par le serveur, `failed` = échecs du
+    filet, pour la notice d'arrêt (_halt_report).
     select (facultatif, revoke-ip) : fonction qui rend, parmi les sessions lues, celles à révoquer
     (non expirées) ; remplace le choix par pk. state['tried'] : uuid pour lesquels le filet a agi (DELETE
-    parti, ou uuid invalide signalé), pour que l'appelant ne les rejoue pas."""
+    parti, ou uuid invalide signalé), pour que l'appelant ne les rejoue pas.
+    username : login rendu par le serveur du compte pk (filtre de lecture, voir fetch_sessions) ; None =
+    lecture complète (revoke-ip, login illisible). DELETE cfg.delete_workers à la fois, résultats écrits dans l'ordre."""
     if state is None:
         state = {}
-    sessions = fetch_sessions(cfg, soft=True)
+    sessions = fetch_sessions(cfg, soft=True, username=username)
     if sessions is None:
         print(f"{label} : sessions illisibles, impossible de vérifier qu'il n'en reste pas", file=sys.stderr)
         return False
     ok = True
     revoked = 0
-    for sess in (active_sessions(sessions, pk) if select is None else select(sessions)):
-        sid = sess.get('uuid')
-        if str(sid) in skip:
-            continue
-        state.setdefault('tried', set()).add(str(sid))
-        try:
-            sid = str(uuid.UUID(str(sid)))
-        except ValueError:
-            print(f"{sid!r} : uuid de session invalide renvoyé par le serveur, ignorée", file=sys.stderr)
+    todo = [sess for sess in (active_sessions(sessions, pk) if select is None else select(sessions))
+            if str(sess.get('uuid')) not in skip]
+    raws, sids = _session_plan(todo)
+    state['raws'] = raws   # avant le lot : un arrêt entre-temps liste ces sessions comme non révoquées (aucun DELETE n'est parti)
+    for raw, sid in zip(raws, sids):
+        state.setdefault('tried', set()).add(str(raw))
+        if sid is not None:
+            state['tried'].add(sid)
+    batch = _DeleteBatch(cfg, sids)   # construit, affecté (notice d'arrêt), puis démarré : DELETE cfg.delete_workers à la fois
+    state['batch'] = batch
+    batch.start()   # résultats lus et écrits ici, dans l'ordre de la liste
+    for i, raw in enumerate(raws):
+        done = _settle_delete(cfg, batch, i, raw)   # None : déjà partie, succès non compté
+        if done == INVALID:
             ok = False
             state['failed'] = state.get('failed', 0) + 1
-            continue
-        state.setdefault('tried', set()).add(sid)
-        state['inflight'] = sid
-        done = delete_session(cfg, sid, gone_ok=True)   # None : déjà partie, succès non compté
-        state['inflight'] = None
-        if done:
+        elif done:
             revoked += 1
         elif done is not None:
             ok = False
             state['failed'] = state.get('failed', 0) + 1
+    state['raws'] = None   # d'abord : lot fini, `batch` seul ne dit rien de plus ; `raws` sans lot serait lu comme « rien n'est parti »
+    state['batch'] = None
     if revoked:
         print(f"{label} : {revoked} session(s) restante(s) révoquée(s)")
     return ok
@@ -2264,20 +2455,36 @@ def _user_state(cfg, pk):
 def set_users_active(cfg, users, active, full=False, yes=False):
     """Désactive (active=False) ou réactive (active=True) chaque utilisateur (nom, ou #pk ;
     un même compte traité une fois) par PATCH is_active. Désactivation : refus du compte du
-    jeton, sessions comptées avant (nombre affiché dans la confirmation), filet sweep_sessions après.
+    jeton, sessions du compte comptées avant (nombre affiché dans la confirmation ; lecture filtrée par login,
+    voir sessions_of), filet sweep_sessions après (lecture filtrée, DELETE cfg.delete_workers à la fois). Sessions du compte
+    illisibles (décompte : avertissement une fois, `?` dans la confirmation) : le compte est tout de même
+    désactivé ; le filet relit, et s'il est lui aussi illisible le compte est en échec (code 1) ; les
+    comptes suivants sont traités dans tous les cas.
     Déjà dans l'état voulu : pas un échec. Rend le nombre d'utilisateurs en échec.
     Erreur réseau sur le PATCH : compte relu ; état voulu = fait, ancien état = échec, illisible = code 3.
     Arrêt (Ctrl-C, code 3) une fois le PATCH parti : message d'état incertain + relance à faire."""
     cmd = 'enable-user' if active else 'disable-user'
     failed = 0
     cache = {}
-    def sessions_of(pk):
-        """Nombre de sessions actives de pk (None si sessions illisibles) ; sessions lues une seule fois."""
-        if 'all' not in cache:
-            cache['all'] = fetch_sessions(cfg, soft=True)
-            if cache['all'] is None:
-                print("Avertissement : sessions illisibles (droits du jeton ?), nombre de sessions inconnu", file=sys.stderr)
-        return None if cache['all'] is None else len(active_sessions(cache['all'], pk))
+    sweep_state = {}   # état du filet du compte en cours (DELETE en cours), pour la notice d'arrêt
+    def sessions_of(user):
+        """Nombre de sessions actives du compte (None si sessions illisibles). Lecture réduite au compte par
+        le filtre serveur `user__username` (login rendu par le serveur) ; compte sans login lisible : lecture
+        complète, une seule fois. Une lecture illisible n'est pas refaite pour un autre compte (avertie une fois)."""
+        pk, username = user.get('pk'), session_login(user)
+        if cache.get('unreadable'):
+            return None
+        if username is not None:
+            sessions = fetch_sessions(cfg, soft=True, username=username)
+        else:
+            if 'all' not in cache:
+                cache['all'] = fetch_sessions(cfg, soft=True)
+            sessions = cache['all']
+        if sessions is None:
+            cache['unreadable'] = True
+            print("Avertissement : sessions illisibles (droits du jeton ?), nombre de sessions inconnu", file=sys.stderr)
+            return None
+        return len(active_sessions(sessions, pk))
     labels = list(dict.fromkeys(users))
     phase, label, idx = None, None, 0   # phase : 'avant' (rien envoyé), 'envoi' (PATCH en vol), 'filet' (état appliqué)
     def stop_notice():
@@ -2286,6 +2493,7 @@ def set_users_active(cfg, users, active, full=False, yes=False):
         if phase == 'envoi':
             print(f"{label} : état incertain (la modification a pu être appliquée) ; {rerun} pour vérifier", file=sys.stderr)
         elif phase == 'filet':
+            _halt_report(label, sweep_state.get('batch'), sweep_state.get('raws'))   # DELETE du filet en vol : état incertain
             print(f"{label} : désactivé, mais vérification des sessions restantes interrompue ; {rerun} pour la terminer", file=sys.stderr)
         elif phase == 'avant':
             print(f"{label} : non modifié", file=sys.stderr)
@@ -2320,7 +2528,7 @@ def set_users_active(cfg, users, active, full=False, yes=False):
                     print(f"{label} : refus, c'est le compte du jeton (#{me}) : il se couperait lui-même l'accès", file=sys.stderr)
                     failed += 1
                     continue
-                n = sessions_of(pk)
+                n = sessions_of(user)
             print(account_line(user, None if active else '?' if n is None else n))
             if full:
                 print(json.dumps(user, indent=2))
@@ -2355,7 +2563,8 @@ def set_users_active(cfg, users, active, full=False, yes=False):
                     print(f"{label} : {done}")
             if not active:
                 phase = 'filet'
-                if not sweep_sessions(cfg, label, pk):
+                sweep_state.clear()
+                if not sweep_sessions(cfg, label, pk, state=sweep_state, username=session_login(user)):
                     failed += 1
                 if cache.get('all') is not None:   # ses sessions n'existent plus : ne pas les recompter pour un autre argument
                     cache['all'] = [x for x in cache['all'] if str(x.get('user')) != str(pk)]

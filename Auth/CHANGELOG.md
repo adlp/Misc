@@ -1,5 +1,16 @@
 # Changelog — Auth
 
+## authentik-ctl 1.8.1 — révocation en masse plus rapide — 2026-12-18
+- revoke-user et disable-user lisent les sessions du compte avec le filtre serveur user__username (login rendu par le serveur, jamais l'argument tapé) ; le pk est revérifié côté client et un login à espaces en tête ou en fin garde la lecture complète (le filtre du serveur rogne la valeur).
+- Les DELETE de revoke-user, disable-user (filet) et revoke-ip partent en parallèle (clé rc delete_workers, entier ≥ 1, défaut 8 ; 1 = un par un comme en 1.8.0 ; valeur invalide : code 4).
+- La sortie reste dans l'ordre de la liste, identique à 1.8.0 pour une exécution sans erreur.
+- Ctrl-C ou erreur réseau : « état incertain » pour chaque session dont le DELETE est parti sans réponse, « non révoquées : … » pour les autres, aucun DELETE après l'arrêt, à tout instant de la préparation du lot.
+- revoke-user résout le compte avant de lire ses sessions : liste des sessions refusée (403) avec un argument inconnu = code 1 au lieu de 5 ; serveur injoignable : « alice : non traité ».
+- revoke-user : la lecture des sessions d'un compte refusée ou inattendue met ce compte en échec (code 1 à la fin) et les comptes suivants sont traités ; une erreur réseau reste l'arrêt en code 3.
+- Mesures sur faux serveur à 50 ms, 1000 sessions dont 30 du compte : revoke-user -y 2,99 s → 0,60 s (52 → 34 requêtes), disable-user -y 1,43 s → 0,44 s (23 → 5 requêtes), revoke-ip -y 2,97 s → 1,55 s.
+- last-authentik inchangé, sauf qu'une valeur invalide de delete_workers dans le rc le fait sortir en code 4 (configuration commune, comme page_size).
+- Non vérifié sur une instance réelle.
+
 ## authentik-ctl 1.8.0 — applications d'une session — 2026-12-17
 
 - Nouveau : `session` / `show` : section « applications » : applications LIÉES à la session (`used_by` : jetons d'accès OAuth2/OIDC, sessions SAML, jetons RAC vivants ; le champ `app` de chaque entrée est vérifié avant d'en extraire un provider) et PROBABLES (événements `authorize_application` du même compte, de la même IP `last_ip`, dans la fenêtre de la session : une corrélation, pas un lien). Fenêtre : du dernier `login` du compte depuis cette IP (cherché page par page jusqu'à 30 jours ou 10 pages avant la dernière utilisation ; à défaut 24 h) à la dernière utilisation + 60 s. Si la borne est atteinte sans trouver le login, une note donne la fenêtre réellement lue (UTC) et la raison ; si le login est trouvé plus de 30 jours avant la dernière utilisation, la fenêtre est rognée à 30 jours avec une note (date du login, « des applications probables plus anciennes peuvent manquer »), sans échec. Une autre session non expirée du même compte avec la même IP rend les probables ambiguës (`*?`). `-f` ajoute `applications` et `applications_notes`.

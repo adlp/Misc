@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :

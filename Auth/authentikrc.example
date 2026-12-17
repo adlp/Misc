@@ -114,6 +114,9 @@ token = REMPLACER_PAR_LE_JETON
 #timeout = 30
 # Événements demandés par page (entier ≥ 0, défaut 100, 0 = taille par défaut du serveur)
 #page_size = 100
+# authentik-ctl revoke-user / revoke-ip / disable-user : nombre de DELETE de session envoyés à la fois
+# (entier ≥ 1, défaut 8 ; 1 = un par un ; 0, négatif ou valeur illisible : code 4)
+#delete_workers = 8
 
 # Chemins de l'API (valeurs par défaut ; à changer seulement si Authentik est derrière un préfixe)
 #query_event = /api/v3/events/events/
