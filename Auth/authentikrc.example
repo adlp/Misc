@@ -54,7 +54,15 @@
 #       enable-user                 : authentik_core.view_user, authentik_core.change_user
 #                                     (disable-user et enable-user, aussi par #pk, exigent de lire le compte :
 #                                     un 404 y reste un échec, « introuvable (ou illisible par ce jeton) »)
-#       session (détail)            : authentik_core.view_authenticatedsession, authentik_core.view_user
+#       session (détail)            : authentik_core.view_authenticatedsession, authentik_core.view_user ;
+#                                     applications de la session (1.8.0, aussi pour sessions --apps et user) :
+#                                     used_by est TRONQUÉ SANS AVERTISSEMENT sans les droits view_ des modèles listés :
+#                                     authentik_providers_oauth2.view_accesstoken, view_refreshtoken, view_authorizationcode,
+#                                     view_devicetoken, authentik_providers_saml.view_samlsession,
+#                                     authentik_providers_rac.view_connectiontoken ; + authentik_core.view_provider (providers),
+#                                     authentik_core.view_application (slug des probables), authentik_events.view_event
+#                                     (probables). Droit manquant sur un endpoint (403) : section partielle, code 1 ;
+#                                     un jeton superutilisateur est le plus sûr (NON vérifié sur une instance)
 #       users (recherche)           : authentik_core.view_user
 #       user (fiche)                : authentik_core.view_user ; + authentik_core.view_authenticatedsession (sessions),
 #                                     authentik_events.view_event (événements), les connexions de source (sources
@@ -69,7 +77,7 @@
 #                                     recommandé ; sans droit : HTTP 403, code 5 à la lecture des sources, code 1 par source ensuite)
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
 #   Jeton non superutilisateur : authentik-ctl sessions, users, user, revoke-user, revoke-ip, disable-user, session (sur une
-#   session introuvable seulement) et sync-source le détectent (champ is_superuser de users/me/, lu
+#   session introuvable, et à chaque lecture des applications d'une session) et sync-source le détectent (champ is_superuser de users/me/, lu
 #   une fois) et écrivent sur stderr, une seule fois : « Avertissement : jeton de USER non
 #   superutilisateur : <conséquence> » — « Authentik peut ne renvoyer que ses propres sessions ;
 #   liste possiblement incomplète » (listes), « … résultats possiblement incomplets » (users), « … fiche
@@ -114,6 +122,11 @@ token = REMPLACER_PAR_LE_JETON
 # authentik-ctl sources / sync-source : base des sources (liste : <base>all/, statut : <base>ldap/<slug>/sync/status/) et planifications
 #query_sources = /api/v3/sources/
 #query_schedules = /api/v3/tasks/schedules/
+# authentik-ctl session / sessions --apps / user : providers (application d'un jeton ou d'une session SAML liés), applications
+# (slug des applications probables), jetons RAC (provider d'un jeton RAC lié)
+#query_providers = /api/v3/providers/all/
+#query_applications = /api/v3/core/applications/
+#query_rac_tokens = /api/v3/rac/connection_tokens/
 
 # Sentry, optionnel (nécessite le module Python sentry_sdk : sans lui, un dsn configuré = code 4) ;
 # celui de la section -s, sinon celui de [authentik]

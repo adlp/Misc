@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -40,17 +40,18 @@ def add_filters(p):
 
 # sessions : l'ancien last-authentik -S
 p_sess = sub.add_parser('sessions', parents=[common], help='Lister les sessions authentifiées',
-                        description="Liste les sessions authentifiées actives (non expirées), la plus récemment utilisée d'abord, sans limite par défaut (event_limit ne s'applique pas aux sessions). hideuser (partie avant %) appliqué sauf --no-hide. Jeton non superutilisateur : avertissement (liste possiblement incomplète).")
+                        description="Liste les sessions authentifiées actives (non expirées), la plus récemment utilisée d'abord, sans limite par défaut (event_limit ne s'applique pas aux sessions). hideuser (partie avant %) appliqué sauf --no-hide. Jeton non superutilisateur : avertissement (liste possiblement incomplète). --apps ajoute la colonne des applications de chaque session (une requête de plus par session) : `nom` liée à la session (used_by), `nom*` probable (événements authorize_application du même compte, même IP : une corrélation, pas un lien), légende sur stderr ; applications illisibles : code 1.")
 add_filters(p_sess)
 p_sess.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de lignes à afficher (sessions, ou groupes avec --group ; entier ≥ 0, 0 ou absent = sans limite)")
 p_sess.add_argument('--expired', help="Inclure aussi les sessions expirées (par défaut : actives seulement ; expiration absente ou illisible = active)", action='store_true')
 p_sess.add_argument('-G','--group', choices=('user','ip'), metavar='{user,ip}', help="Une ligne par utilisateur ou par IP : nombre de sessions, dernière utilisation, expiration la plus lointaine, nombre d'IP (user) ou d'utilisateurs (ip) ; incompatible avec -f")
+p_sess.add_argument('--apps', help="Ajoute la colonne « applications » (30 colonnes, avant l'uuid) : applications liées à la session (used_by) et probables (`nom*`, événements authorize_application) ; -f ajoute au JSON de chaque session les clés applications et applications_notes ; une requête de plus par session ; incompatible avec -G", action='store_true')
 
 # session : toutes les informations d'une session précise
 p_show = sub.add_parser('session', aliases=['show'], parents=[common], help='Détail d’une ou plusieurs sessions par uuid',
-                        description="Affiche toutes les informations des sessions d'uuid donnés (utilisateur, IP, ASN, localisation, navigateur, dernière utilisation, expiration, état) : une section par session. Lecture seule. Session introuvable (expirée ou révoquée) : message, code 1, les suivantes sont traitées. hideuser non appliqué.")
+                        description="Affiche toutes les informations des sessions d'uuid donnés (utilisateur, IP, ASN, localisation, navigateur, dernière utilisation, expiration, état) et les applications de la session : liées (jetons OAuth2/OIDC, sessions SAML, jetons RAC encore vivants, d'après used_by) et probables (événements authorize_application du même compte depuis la même IP : une corrélation, pas un lien) ; une section par session. Lecture seule. Session introuvable (expirée ou révoquée) : message, code 1, les suivantes sont traitées ; applications illisibles (droits du jeton…) : section partielle, code 1. hideuser non appliqué.")
 p_show.add_argument('uuid', nargs='+', type=ak.parse_uuid, metavar='UUID', help="uuid de session (tel qu'affiché par sessions)")
-p_show.add_argument('-f','--full', help='Ajoute le JSON complet de la session après sa section',action='store_true')
+p_show.add_argument('-f','--full', help='Ajoute le JSON complet de la session après sa section (avec les clés applications et applications_notes)',action='store_true')
 
 # users : recherche de comptes
 p_users = sub.add_parser('users', parents=[common], help='Chercher des comptes par login, nom ou email partiel',
@@ -61,9 +62,9 @@ p_users.add_argument('-f','--full', help='Ajoute le JSON des comptes (avec leurs
 
 # user : fiche d'un compte
 p_user = sub.add_parser('user', aliases=['whois'], parents=[common], help='Fiche d’un ou plusieurs comptes : informations, sessions actives, derniers événements',
-                        description="Affiche tout ce que l'API sait d'un compte, donné par login (exact, sinon sans casse), email (sans casse ; plusieurs comptes : refus qui les liste) ou #pk (entre guillemets : `'#12'`) : champs du compte (clé : valeur, un champ absent est omis ; groupes, sources liées), ses sessions actives (comme `sessions`) et ses N derniers événements login / logout / login_failed (défaut 10, -n 0 = aucun) avec leur localisation ; un échec n'est montré que si son nom saisi désigne CE compte (même règle que last-authentik -e/-E : login exact, sinon sans casse, sinon email ; nom ambigu = aucun compte). Une fiche par argument, séparées par une ligne vide ; argument introuvable : message, les suivants sont traités, code 1. Lecture seule ; hideuser non appliqué. Lecture des événements bornée à 20 pages par flux : un flux borné ou illisible n'est vérifié que depuis son plus ancien événement lu, ce que dit une note (« échecs vérifiés seulement depuis le … ») ; la liste n'est pas coupée pour autant. Échecs de connexion non rattachables (liste des comptes refusée) : fiche incomplète, code 1. Valeurs du serveur affichées sans caractères de contrôle (échappés). Jeton non superutilisateur : avertissement (fiche possiblement incomplète). Sessions ou événements illisibles (droits du jeton) : avertissement, partie lisible montrée, code 1.")
+                        description="Affiche tout ce que l'API sait d'un compte, donné par login (exact, sinon sans casse), email (sans casse ; plusieurs comptes : refus qui les liste) ou #pk (entre guillemets : `'#12'`) : champs du compte (clé : valeur, un champ absent est omis ; groupes, sources liées), ses sessions actives (comme `sessions`, avec sous chaque session ses applications liées ou probables, comme `session` : S+1 requêtes de plus, un flux d'événements ; -n 0 : aucun événement lu, applications liées seulement) et ses N derniers événements login / logout / login_failed (défaut 10, -n 0 = aucun) avec leur localisation ; un échec n'est montré que si son nom saisi désigne CE compte (même règle que last-authentik -e/-E : login exact, sinon sans casse, sinon email ; nom ambigu = aucun compte). Une fiche par argument, séparées par une ligne vide ; argument introuvable : message, les suivants sont traités, code 1. Lecture seule ; hideuser non appliqué. Lecture des événements bornée à 20 pages par flux : un flux borné ou illisible n'est vérifié que depuis son plus ancien événement lu, ce que dit une note (« échecs vérifiés seulement depuis le … ») ; la liste n'est pas coupée pour autant. Échecs de connexion non rattachables (liste des comptes refusée) : fiche incomplète, code 1. Valeurs du serveur affichées sans caractères de contrôle (échappés). Jeton non superutilisateur : avertissement (fiche possiblement incomplète). Sessions, applications des sessions ou événements illisibles (droits du jeton) : avertissement, partie lisible montrée, code 1.")
 p_user.add_argument('target', nargs='+', type=ak.parse_account_arg, metavar='LOGIN|EMAIL|#pk', help="login, email ou #pk du compte")
-p_user.add_argument('-l','-n','--limit', type=ak.parse_event_count, help="Nombre d'événements affichés (entier ≥ 0, défaut 10, 0 = aucun événement, sans requête)")
+p_user.add_argument('-l','-n','--limit', type=ak.parse_event_count, help="Nombre d'événements affichés (entier ≥ 0, défaut 10, 0 = aucun événement lu : sans requête d'événements, donc applications probables non cherchées, seules les applications liées (used_by) sont montrées, avec une note)")
 p_user.add_argument('-f','--full', help='Ajoute le JSON (compte, sessions, événements, sources) après chaque fiche',action='store_true')
 
 # sources / sync-source : Fédération & Connexion sociale
@@ -135,6 +136,8 @@ if args.cmd is None:
 shown_cmd = args.cmd
 if args.cmd == 'sessions' and args.group and args.full:
     p_sess.error("-f sans objet avec --group (une ligne par groupe, pas de JSON)")
+if args.cmd == 'sessions' and args.group and args.apps:
+    p_sess.error("--apps sans objet avec --group (une ligne par groupe, pas de session)")
 if args.cmd == 'sync-source' and not args.slug and not args.all_sources:
     p_sync.error("indiquer au moins un SLUG de source, ou --all")
 if args.cmd == 'sync-source' and args.timeout is not None and not args.wait:
@@ -195,10 +198,14 @@ if args.cmd == 'sessions':
     flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,
                      email=args.email, exclude_email=args.exclude_email,
                      ip=args.ip, exclude_ip=args.noip)
-    ak.warn_not_superuser(cfg)   # jeton non superutilisateur : liste possiblement incomplète
+    if args.apps:   # jeton non superutilisateur : liste possiblement incomplète, used_by tronqué sans avertissement
+        ak.warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète, applications liées (used_by) possiblement tronquées sans avertissement",
+                              unknown="la liste des sessions et les applications liées (used_by) peuvent être tronquées sans avertissement")
+    else:
+        ak.warn_not_superuser(cfg)   # jeton non superutilisateur : liste possiblement incomplète
     # sessions : aucune limite par défaut (event_limit ne concerne que les événements) ; -l N la fixe
-    ak.list_sessions(cfg, flt, args.limit or 0, args.full, hide=not args.no_hide, expired=args.expired, group=args.group)
-    sys.exit(0)
+    unreadable = ak.list_sessions(cfg, flt, args.limit or 0, args.full, hide=not args.no_hide, expired=args.expired, group=args.group, apps=args.apps)
+    sys.exit(1 if unreadable else 0)
 
 # events
 limit = args.limit if args.limit is not None else cfg.event_limit

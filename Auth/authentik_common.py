@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", message=r"urllib3 \(.*\) or chardet \(.*\) doe
 import requests
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import os
 import re
@@ -243,6 +243,9 @@ def load_config(section, script, version):
     cfg.query_users     = config.get(section,'query_users', fallback="/api/v3/core/users/")
     cfg.query_sources   = config.get(section,'query_sources', fallback="/api/v3/sources/")
     cfg.query_schedules = config.get(section,'query_schedules', fallback="/api/v3/tasks/schedules/")
+    cfg.query_providers = config.get(section,'query_providers', fallback="/api/v3/providers/all/")
+    cfg.query_applications = config.get(section,'query_applications', fallback="/api/v3/core/applications/")
+    cfg.query_rac_tokens = config.get(section,'query_rac_tokens', fallback="/api/v3/rac/connection_tokens/")
     cfg.timeout         = _config_number(config, cfgfile, section, 'timeout', float, 30, "nombre de secondes fini > 0",
                                          lambda v: math.isfinite(v) and v > 0)
     cfg.page_size       = _config_number(config, cfgfile, section, 'page_size', int, 100, "entier ≥ 0",
@@ -283,6 +286,7 @@ def load_config(section, script, version):
     cfg.me_superuser = None # is_superuser du compte du jeton : True/False, None si absent ou illisible
     cfg.me_warned = False   # avertissement « compte du jeton illisible » déjà donné
     cfg.su_warned = False   # avertissement « non superutilisateur » déjà donné
+    cfg.su_texts = set()    # conséquences déjà écrites (avertissements `distinct` de warn_not_superuser)
     return cfg
 
 # 📡 Requêtes API
@@ -798,16 +802,71 @@ def event_country(event):
     country = newGet(event, 'context,geo,country')
     return str(country) if country else ''
 
-def session_line(sess, username, ip, ip_width=15):
+# Largeur d'affichage. Les colonnes sont alignées sur la largeur du texte à l'écran et non sur len() : un
+# caractère large (CJK, émoji : 2 colonnes) ou combinant (accent séparé : 0 colonne) ne décale plus les colonnes.
+# Pour un texte ASCII, la largeur est len() : sortie inchangée (un antislash du serveur, `DOMAINE\nicolas`, reste
+# un caractère). La coupure se fait sur le texte BRUT, caractère par caractère, chacun comptant pour la largeur de
+# son safe_text : un caractère de contrôle devient un échappement (`\x1b`, `\u202e`…) qui n'est jamais coupé au milieu.
+
+def _char_width(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+def text_width(text):
+    """Nombre de colonnes que le texte occupe à l'écran (len() pour de l'ASCII)."""
+    return sum(_char_width(ch) for ch in text)
+
+def cut_text(value, width):
+    """safe_text(value) coupé à `width` colonnes. `value` est le texte BRUT : il est coupé caractère par caractère,
+    chacun comptant pour la largeur de son safe_text, donc sans jamais couper un échappement (`\\x1b`, `\\u202e`…)
+    et sans prendre pour un échappement un antislash ordinaire du serveur (`DOMAINE\\nicolas`)."""
+    text = str(value)
+    shown = safe_text(text)
+    if text_width(shown) <= width:
+        return shown
+    out, used = [], 0
+    for ch in text:
+        piece = safe_text(ch)
+        w = text_width(piece)
+        if used + w > width:
+            break
+        out.append(piece)
+        used += w
+    return ''.join(out)
+
+def pad_text(text, width, right=False):
+    """Texte complété d'espaces jusqu'à `width` colonnes (à gauche si right)."""
+    gap = ' ' * max(0, width - text_width(text))
+    return gap + text if right else text + gap
+
+def fit_text(value, width):
+    """safe_text(value) coupé puis complété pour occuper exactement `width` colonnes (colonne de largeur fixe)."""
+    return pad_text(cut_text(value, width), width)
+
+def session_line(sess, username, ip, ip_width=15, apps=None, apps_incomplete=False):
     """Ligne d'une session. ip_width : largeur de la colonne IP (15 : une IPv6 y est tronquée ; revoke-ip
-    l'élargit à la plus longue adresse affichée, car l'adresse est ce qui désigne les sessions visées)."""
+    l'élargit à la plus longue adresse affichée, car l'adresse est ce qui désigne les sessions visées).
+    Les valeurs venues du serveur sont affichées sans caractère de contrôle (safe_text : un login avec `\\x1b`
+    ou `\\n` ne fabrique ni fausse ligne ni séquence de terminal) ; colonnes de largeur fixe (fit_text).
+    apps : texte de la colonne « applications » de `sessions --apps` (30 colonnes, avant l'uuid), None = pas de colonne ;
+    apps_incomplete : la liste est incomplète, la marque ` !` est mise en fin de colonne et sa place est réservée (coupée, la colonne finit par `… !`)."""
     ua = sess.get('user_agent') or {}
     browser = newGet(ua, 'user_agent,family') or ''
     major = newGet(ua, 'user_agent,major')
     osname = newGet(ua, 'os,family') or ''
     uad = f"{browser}{' '+str(major) if major else ''}/{osname}" if browser or osname else ''
     geod = geo_text(sess.get('geo_ip'))
-    return f"{username[:20]:20} {ip[:ip_width]:{ip_width}} {(as_text(sess.get('last_used')) or '')[:19]:19} → {(as_text(sess.get('expires')) or '')[:19]:19}  {uad[:25]:25} {geod[:20]:20} ({sess.get('uuid','')})"
+    cols = fit_text
+    column = ''
+    if apps is not None:
+        mark = ' !' if apps_incomplete else ''
+        shown = safe_text(apps) + mark
+        if text_width(shown) > APP_COLUMN_WIDTH:   # coupure marquée : `Mail` coupé de `Mail*` ne doit pas passer pour une application liée
+            shown = cut_text(apps, APP_COLUMN_WIDTH - 1 - len(mark)) + '…' + mark   # la marque `!` (liste incomplète) garde sa place
+        column = f"{pad_text(shown, APP_COLUMN_WIDTH)} "
+    return (f"{cols(username, 20)} {cols(ip, ip_width)} {cols(as_text(sess.get('last_used')) or '', 19)} → {cols(as_text(sess.get('expires')) or '', 19)}  "
+            f"{cols(uad, 25)} {cols(geod, 20)} {column}({safe_text(sess.get('uuid',''))})")
 
 def fetch_sessions(cfg, soft=False):
     """Toutes les sessions authentifiées (une par uuid), la plus récemment utilisée d'abord.
@@ -897,20 +956,15 @@ def print_session_groups(groups, by):
             n = len(g['users'])
             who = f"{n} : {', '.join(g['users'])}" if n <= 3 else f"{n} utilisateurs"
             rows.append((g['label'], str(g['count']), _fmt_when(g['last']), _fmt_when(g['expires']), who))
-    if not rows:
-        return
-    table = [head] + rows
-    widths = [max(len(r[i]) for r in table) for i in range(len(head))]
-    numeric = {1} if by == 'ip' else {1, 2}   # colonnes de nombres : alignées à droite
-    for r in table:
-        cells = [f"{c:>{widths[i]}}" if i in numeric else f"{c:{widths[i]}}" for i, c in enumerate(r)]
-        print('  '.join(cells).rstrip())
+    print_table(head, rows, numeric={1} if by == 'ip' else {1, 2})   # colonnes de nombres : alignées à droite
 
-def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=None):
+def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=None, apps=False):
     """Sessions authentifiées, la plus récemment utilisée d'abord (filtres flt, limite 0 = aucune ;
     hide : masque les utilisateurs de la clé hideuser, partie avant `%`, sans casse).
     Seules les sessions actives (non expirées) sont listées, sauf expired. group 'user' ou 'ip' :
-    une ligne par groupe (limite = nombre de groupes), sans le JSON complet.
+    une ligne par groupe (limite = nombre de groupes), sans le JSON complet. apps : ajoute la colonne
+    « applications » (voir SessionApps) ; les sessions retenues sont alors lues d'abord, puis affichées.
+    Rend le nombre de sessions dont les applications sont illisibles (0 sans apps).
     Aucun filtre envoyé au serveur : user__username y est sensible à la casse et
     last_ip est un texte exact en 2024.2 ; les sessions sont peu nombreuses."""
     sessions = fetch_sessions(cfg)
@@ -947,6 +1001,10 @@ def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=
             continue
         if limit and shown >= limit:
             break
+        if apps:
+            rows.append((sess, username, ip))   # les applications se lisent avant l'affichage, en lot
+            shown += 1
+            continue
         print(session_line(sess, username, ip))
         if full:
             print(json.dumps(sess, indent=2))
@@ -954,6 +1012,7 @@ def list_sessions(cfg, flt, limit, full=False, hide=False, expired=False, group=
     if group:
         groups = session_groups(rows, group)
         print_session_groups(groups[:limit] if limit else groups, group)
+    return print_session_apps(cfg, sessions, rows, full) if apps else 0
 
 # 🔎 Détail d'une session
 
@@ -1037,15 +1096,20 @@ def show_sessions(cfg, sids, full=False):
     utilisateur, mis en cache). Une section `clé : valeur` par session, séparées par une ligne vide ;
     full : le JSON complet de la session suit sa section. Session introuvable (404), illisible
     (HTTP ≠ 200, non JSON, pas un objet) : message sur stderr, les suivantes sont traitées.
-    Rend le nombre de sessions non affichées. hideuser n'est pas appliqué (cible explicite)."""
+    La section « applications » (SessionApps : liées par used_by, probables par les événements) est lue
+    avant l'écriture de la section ; illisible (en tout ou en partie) : note, section montrée, avertissement
+    sur stderr, la session compte comme un échec (code 1). Le JSON de full porte alors les clés
+    `applications` et `applications_notes`.
+    Rend le nombre de sessions non affichées ou à applications illisibles. hideuser n'est pas appliqué (cible explicite)."""
     failed = 0
     shown = 0
+    apper = SessionApps(cfg)   # providers, applications et sessions : lus une fois pour la commande
     for sid in dict.fromkeys(sids):
         r = api_request(cfg, 'GET', f"{cfg.query_authsess}{sid}/", step="lecture de la session")
         if r.status_code == 404:
             print(f"session {sid} introuvable (expirée ou révoquée)", file=sys.stderr)
             # un jeton non superutilisateur ne voit que ses propres sessions : l'« introuvable » peut en venir
-            warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que ses propres sessions ; une session d'un autre compte peut être « introuvable »")
+            warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que ses propres sessions ; une session d'un autre compte peut être « introuvable »", distinct=True)
             failed += 1
             continue
         try:
@@ -1060,14 +1124,516 @@ def show_sessions(cfg, sids, full=False):
         # le pk va dans le chemin de la requête : entier ou chiffres seulement (sinon compte illisible, affiché #pk)
         readable = (isinstance(pk, int) and not isinstance(pk, bool)) or (isinstance(pk, str) and re.fullmatch(r'[0-9]+', pk))
         info = user_info(cfg, pk) if readable else {}
+        warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que ses propres sessions ; les applications liées (used_by) peuvent être tronquées sans avertissement", distinct=True,
+                           unknown="les applications liées (used_by) peuvent être tronquées sans avertissement")
+        res = apper.resolve([sess], [as_text(info.get('username'))])[0]
+        if res['unreadable']:
+            failed += 1
+            print(f"Avertissement : applications de la session {sid} incomplètes : {safe_text('; '.join(res['unreadable']))}", file=sys.stderr)
         if shown:
             print()
         for key, value in session_details(sess, info, datetime.now(timezone.utc)):
-            print(f"{key:20} : {value}")
+            print(f"{key:20} : {safe_text(value)}")
+        for line in application_lines(res, f"{'applications':20} : ", '  '):
+            print(line)
         if full:
-            print(json.dumps(sess, indent=2))
+            print(json.dumps(with_applications(sess, res), indent=2))
         shown += 1
     return failed
+
+# 🧩 Applications d'une session (authentik-ctl 1.8.0)
+#
+# Une session Authentik est une session SSO : un seul navigateur ouvre plusieurs applications avec elle, et la
+# session ne porte aucun champ « application » (ni dans son serializer, ni dans ses filtres). Deux sources, dont
+# aucune n'est une garantie complète :
+#  - LIÉES (lien exact, tant qu'il existe) : `core/authenticated_sessions/<uuid>/used_by/` liste les objets qui
+#    pointent vers la session : jetons OAuth2/OIDC (accès, rafraîchissement, code d'autorisation, appareil),
+#    sessions SAML, jetons RAC. L'entrée ne porte que le TEXTE `str(objet)` (« Access Token for 5 for user 3 ») : le
+#    pk du provider en est extrait (format non contractuel, vérifié par une expression stricte ; sinon l'entrée
+#    est montrée brute), puis le provider donne son application par `providers/all/` (lu une fois). Un jeton RAC
+#    n'a pas de provider dans son texte : un GET `rac/connection_tokens/<uuid>/` (contractuel) le donne.
+#    Limites : les jetons OAuth2 d'accès sont purgés environ 1 h après leur émission (une application OIDC sans
+#    `offline_access` disparaît alors que la session vit) ; proxy (outpost), LDAP, RADIUS et SCIM ne sont jamais
+#    reliés ; `used_by` est tronqué sans avertissement si le jeton n'a pas les droits `view_*` de ces modèles.
+#  - PROBABLES (corrélation, jamais un lien) : événements `authorize_application` du même compte, de la même IP
+#    que la dernière IP de la session (last_ip, valeur COURANTE), dans une fenêtre qui commence au dernier
+#    événement `login` du compte depuis cette IP (au plus APP_WINDOW_MAX avant la dernière utilisation), à défaut
+#    APP_WINDOW_FALLBACK avant la dernière utilisation, et finit à la dernière utilisation (+ APP_AUTHORIZE_MARGIN).
+#    Le login est cherché page après page jusqu'à le trouver, jusqu'à APP_WINDOW_MAX avant la dernière utilisation
+#    ou jusqu'à APP_EVENTS_MAX_PAGES pages : une borne atteinte sans login est dite dans une note (fenêtre réelle), de même
+#    qu'un login trouvé plus de APP_WINDOW_MAX avant la dernière utilisation (fenêtre rognée à APP_WINDOW_MAX).
+#    La session n'a pas de date de création. Plusieurs sessions du même compte depuis la même IP : l'attribution
+#    est ambiguë (signalé, mais seules les sessions non expirées encore présentes comptent ; un login d'une autre
+#    session déjà fermée, ou une impersonation, peut déplacer la fenêtre). Un événement n'est pas rattaché à une
+#    session : l'IP et la fenêtre sont tout ce qu'on a.
+# Lecture seule (que des GET). Coût : une lecture `used_by` par session (8 à la fois), une lecture des providers,
+# un flux d'événements par COMPTE et par appel de resolve (`sessions --apps`, `user` : un seul appel, un flux par compte ;
+# `session A B` : un appel par session, donc un flux par session demandée), au plus APP_EVENTS_MAX_PAGES pages chacun,
+# les applications une fois si un probable existe.
+
+APP_COLUMN_WIDTH = 30                           # colonne « applications » de `sessions --apps`
+APP_EVENTS_MAX_PAGES = 10                       # pages d'événements lues au plus par compte
+APP_AUTHORIZE_MARGIN = timedelta(seconds=60)    # un événement peut précéder de peu la mise à jour de last_used
+APP_WINDOW_FALLBACK = timedelta(hours=24)       # fenêtre sans événement login retrouvé : avant la dernière utilisation
+APP_WINDOW_MAX = timedelta(days=30)             # le début de fenêtre (dernier login depuis la même IP) n'est jamais plus ancien
+APP_LOOKUPS_MAX = 20                            # lectures de jetons RAC (GET par jeton) au plus par commande
+APP_MODELS = {   # model_name de used_by : (famille, texte `str(objet)` du modèle d'Authentik 2026.8, pk du provider en groupe 1, champ `app` attendu)
+    'accesstoken':       ('oauth2', re.compile(r'Access Token for ([0-9]+) for user [0-9]+', re.ASCII), 'authentik_providers_oauth2'),
+    'refreshtoken':      ('oauth2', re.compile(r'Refresh Token for ([0-9]+) for user [0-9]+', re.ASCII), 'authentik_providers_oauth2'),
+    'authorizationcode': ('oauth2', re.compile(r'Authorization code for ([0-9]+) for user [0-9]+', re.ASCII), 'authentik_providers_oauth2'),
+    'devicetoken':       ('oauth2', re.compile(r'Device Token for ([0-9]+)', re.ASCII), 'authentik_providers_oauth2'),
+    'samlsession':       ('saml',   re.compile(r'SAML Session for provider ([0-9]+) and user [0-9]+', re.ASCII), 'authentik_providers_saml'),
+    'connectiontoken':   ('rac',    None, 'authentik_providers_rac'),
+}
+_UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+
+def _pk_text(pk):
+    """pk d'utilisateur utilisable dans une requête (entier ou chiffres), en texte ; None sinon."""
+    if isinstance(pk, int) and not isinstance(pk, bool):
+        return str(pk)
+    return pk if isinstance(pk, str) and re.fullmatch(r'[0-9]+', pk) else None
+
+def _fetch_json(cfg, path, params=None):
+    """GET d'un fil de travail : (statut, JSON ou None, « HTTP <statut> <raison> »). Erreur réseau : l'exception
+    de requests est LEVÉE (rien ne s'arrête dans un fil : l'appelant, dans le fil principal, décide)."""
+    r = _http(cfg, 'GET', f"{cfg.url}{path}", params=params, headers=cfg.headers, timeout=cfg.timeout)
+    data = None
+    if r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            pass
+    return r.status_code, data, f"HTTP {r.status_code} {r.reason}"
+
+def _why_hint(why):
+    return f"{why} (droits du jeton ?)" if re.match(r'HTTP 40[13] ', why) else why
+
+def _read_used_by(cfg, sid):
+    """(entrées de used_by, None) ou (None, motif). Appelée depuis un fil (voir _fetch_json)."""
+    status, data, why = _fetch_json(cfg, f"{cfg.query_authsess}{sid}/used_by/")
+    if status == 200 and data is None:
+        return None, "réponse non JSON"
+    if data is None:
+        if status == 404:
+            why += " (session disparue, ou Authentik antérieur à 2025.4 sans used_by)"
+        return None, _why_hint(why)
+    entries = data.get('results') if isinstance(data, dict) else data
+    if not isinstance(entries, list) or not all(isinstance(x, dict) for x in entries):
+        return None, "réponse de forme inattendue"
+    return entries, None
+
+def _event_ip_key(event):
+    ip = as_text(event.get('client_ip'))
+    return ip_key(ip) if ip else None
+
+def _login_start(events, pk, username, ipk, end):
+    """Date du dernier événement `login` du compte depuis l'IP `ipk` au plus tard à `end` ; None si aucun."""
+    best = None
+    for e in events:
+        if (as_text(e.get('action')) or '').lower() != 'login' or not _event_user_matches(e, pk, username) or _event_ip_key(e) != ipk:
+            continue
+        when = parse_created(e.get('created'))
+        if when is not None and when <= end and (best is None or when > best):
+            best = when
+    return best
+
+def _read_app_events(cfg, pk, username, windows):
+    """Événements `login` et `authorize_application` du compte (filtre serveur `username`, ordre -created),
+    pages lues jusqu'à ce que chaque fenêtre (dernière utilisation, IP) soit couverte : son événement login
+    trouvé, ou le plus ancien événement lu antérieur à APP_WINDOW_MAX avant sa dernière utilisation (au-delà, le
+    début de fenêtre n'irait pas) ; au plus APP_EVENTS_MAX_PAGES pages (le login d'une session vieille de plus de
+    24 h n'est trouvé que si la lecture va jusque-là : coût assumé).
+    Rend (événements, couvert depuis, motif) : « couvert depuis » = date du plus ancien événement lu quand la
+    lecture s'est arrêtée avant la fin du flux (None : flux lu en entier) ; motif = texte de l'échec d'une page
+    (ce qui précède est gardé). Appelée depuis un fil (voir _fetch_json)."""
+    events, seen, page, tried, oldest = [], set(), 1, set(), None
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    while page and page not in tried:
+        if len(tried) >= APP_EVENTS_MAX_PAGES:
+            return events, oldest, None
+        tried.add(page)
+        status, data, why = _fetch_json(cfg, cfg.query_event, params={'ordering': '-created', 'actions': ['login', 'authorize_application'],
+                                                                      'username': username, **sparams, 'page': page})
+        lp = list_page(data) if data is not None else None
+        if lp is None:
+            return events, oldest, why if status != 200 else "réponse illisible (non JSON ou de forme inattendue)"
+        for e in lp[0]:
+            if already_seen(seen, e):
+                continue
+            events.append(e)
+            when = parse_created(e.get('created'))
+            if when is not None and (oldest is None or when < oldest):
+                oldest = when
+        page = lp[1]
+        if page and oldest is not None and all(
+                _login_start(events, pk, username, ipk, used + APP_AUTHORIZE_MARGIN) is not None or oldest <= used - APP_WINDOW_MAX
+                for used, ipk in windows):
+            return events, oldest, None
+    return events, None, None
+
+def _app(name=None, slug=None, link='linked', via=(), **extra):
+    """Application d'une session (dict, tel que `-f` le montre) : name, slug (None si inconnus), link
+    `linked` ou `probable`, via (familles : oauth2, saml, rac ; `authorize_application` pour un probable),
+    models (modèles de used_by), provider (pk), provider_name, resolution (`application`, `no_application` :
+    provider sans application, `unknown_provider`, `providers_unreadable`, `raw` : entrée de used_by non
+    reconnue), raw (modèle et texte de l'entrée non reconnue), last_authorized / client_ip / authorizations /
+    ambiguous (probable : dernière autorisation, IP, nombre d'autorisations dans la fenêtre, plusieurs sessions
+    du compte depuis cette IP ; None = non vérifiable)."""
+    app = {'name': name, 'slug': slug, 'link': link, 'via': list(via), 'models': [], 'provider': None, 'provider_name': None,
+           'resolution': None, 'raw': None, 'last_authorized': None, 'client_ip': None, 'authorizations': None, 'ambiguous': None}
+    app.update(extra)
+    return app
+
+class SessionApps:
+    """Applications des sessions d'une commande (voir le bloc de commentaires plus haut). Les providers, les
+    applications, les jetons RAC et les sessions du serveur (ambiguïté) sont lus au plus une fois par
+    commande. resolve rend, par session, {'applications': [dict _app], 'unreadable': [motifs : lecture
+    refusée ou illisible, ce qui rend le résultat incomplet = échec, code 1], 'limits': [notes : borne de
+    lecture, sans échec]}. À appeler dans le fil principal."""
+    def __init__(self, cfg, sessions=None):
+        self.cfg = cfg
+        self.sessions = sessions        # toutes les sessions du serveur (ambiguïté) ; None : lues à la demande
+        self._sessions_tried = sessions is not None
+        self._providers = None          # (table pk → dict, None) ou (None, motif)
+        self._applications = None       # idem, pk d'application (hexadécimal sans tirets, minuscules) → dict
+        self._rac = {}                  # pk du jeton RAC → (pk du provider, info, motif)
+        self._lookups = 0
+        self._warned = set()
+
+    # lectures partagées
+    def providers(self):
+        if self._providers is None:
+            rows, bad = _read_pages(self.cfg, self.cfg.query_providers, {}, "lecture des providers")
+            if rows is None:
+                self._providers = (None, _why_hint(bad[1].split(' : ', 1)[0]))
+            else:
+                table = {}
+                for p in rows:
+                    if p.get('pk') is not None:
+                        table[str(p['pk'])] = {'name': as_text(p.get('name')) or None, 'app_name': as_text(p.get('assigned_application_name')) or None,
+                                               'slug': as_text(p.get('assigned_application_slug')) or None}
+                self._providers = (table, None)
+        return self._providers
+
+    def applications(self):
+        if self._applications is None:
+            rows, bad = _read_pages(self.cfg, self.cfg.query_applications, {'superuser_full_list': 'true'}, "lecture des applications")
+            if rows is None:
+                self._applications = (None, _why_hint(bad[1].split(' : ', 1)[0]))
+            else:
+                self._applications = ({re.sub(r'[^0-9a-f]', '', str(a.get('pk')).lower()): {'name': as_text(a.get('name')) or None, 'slug': as_text(a.get('slug')) or None}
+                                       for a in rows if a.get('pk') is not None}, None)
+        return self._applications
+
+    def _rac_provider(self, token):
+        """(pk du provider, infos de son application ou None, motif) d'un jeton RAC (GET du jeton, au plus APP_LOOKUPS_MAX par commande)."""
+        if token in self._rac:
+            return self._rac[token]
+        if token is None or not _UUID_RE.fullmatch(token):
+            return None, None, "jeton RAC sans uuid lisible"
+        if self._lookups >= APP_LOOKUPS_MAX:
+            return None, None, f"jeton RAC non lu (plus de {APP_LOOKUPS_MAX} lectures de jetons RAC dans cette commande)"
+        self._lookups += 1
+        r = api_request(self.cfg, 'GET', f"{self.cfg.query_rac_tokens}{token}/", step="lecture d'un jeton RAC")
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        out = (None, None, f"jeton RAC illisible : {_why_hint(f'HTTP {r.status_code} {r.reason}')}")
+        if isinstance(data, dict):
+            obj = data.get('provider_obj') if isinstance(data.get('provider_obj'), dict) else {}
+            ppk = _pk_text(data.get('provider') if data.get('provider') is not None else obj.get('pk'))
+            if ppk is not None:
+                info = ({'name': as_text(obj.get('name')) or None, 'app_name': as_text(obj.get('assigned_application_name')) or None,
+                         'slug': as_text(obj.get('assigned_application_slug')) or None} if 'assigned_application_slug' in obj else None)
+                out = (ppk, info, None)
+            else:
+                out = (None, None, "jeton RAC illisible : provider absent de la réponse")
+        self._rac[token] = out
+        return out
+
+    def _ambiguous(self, sess, ipk):
+        """Vrai si une autre session non expirée du même compte a la même dernière IP ; None si les sessions ne sont pas lisibles."""
+        if self.sessions is None and not self._sessions_tried:
+            self._sessions_tried = True
+            self.sessions = fetch_sessions(self.cfg, soft=True)
+        if self.sessions is None:
+            return None
+        now = datetime.now(timezone.utc)
+        return sum(1 for o in self.sessions if str(o.get('user')) == str(sess.get('user')) and ip_key(as_text(o.get('last_ip')) or '') == ipk
+                   and (o.get('uuid') == sess.get('uuid') or not session_expired(o, now))) > 1
+
+    # applications liées
+    def _linked(self, entries, res):
+        found = {}
+        for e in entries:
+            model = (as_text(e.get('model_name')) or '').lower()
+            text = as_text(e.get('name'))
+            family, rx, expected_app = APP_MODELS.get(model, (None, None, None))
+            ppk, info, rac_why, wrong_app = None, None, None, None
+            if family is not None and as_text(e.get('app')) != expected_app:
+                wrong_app = as_text(e.get('app')) or '?'   # même model_name dans une autre application : le texte n'a pas ce sens
+            elif rx is not None and text is not None:
+                m = rx.fullmatch(text)
+                ppk = m.group(1) if m else None
+            elif family == 'rac':
+                ppk, info, rac_why = self._rac_provider(as_text(e.get('pk')))
+                if rac_why is not None and rac_why not in res['unreadable']:   # le même motif pour plusieurs jetons n'est dit qu'une fois (les compteurs comptent des sessions)
+                    res['unreadable'].append(rac_why)
+            if ppk is None:
+                raw = _app(link='linked', via=[family or model or '?'], resolution='raw', raw={'model_name': model, 'name': text})
+                if wrong_app is not None:
+                    raw['raw']['app'] = wrong_app
+                found.setdefault(('raw', model, text, wrong_app), raw)['models'].append(model)
+                continue
+            resolution = 'application'
+            if info is None:
+                table, why = self.providers()
+                if table is None:
+                    resolution = 'providers_unreadable'
+                    msg = f"providers illisibles via {self.cfg.query_providers} : {why} ; applications liées non résolues"
+                    if msg not in res['unreadable']:
+                        res['unreadable'].append(msg)
+                else:
+                    info = table.get(ppk)
+                    if info is None:   # un jeton ne survit pas à son provider : c'est un provider que ce jeton ne voit pas (view_provider)
+                        resolution = 'unknown_provider'
+                        msg = f"provider #{ppk} illisible par ce jeton (absent de {self.cfg.query_providers}, droits du jeton ?) : application liée non résolue"
+                        if msg not in res['unreadable']:
+                            res['unreadable'].append(msg)
+            if info is not None and not info['slug']:
+                resolution = 'no_application'
+            key = ('app', info['slug']) if info is not None and info['slug'] else ('provider', ppk)
+            if key not in found:
+                found[key] = _app(info['app_name'] or info['slug'] if resolution == 'application' else None, info['slug'] if resolution == 'application' else None,
+                                  'linked', (), provider=int(ppk), provider_name=info['name'] if info is not None else None, resolution=resolution)
+            app = found[key]
+            if family not in app['via']:
+                app['via'].append(family)
+            if model not in app['models']:
+                app['models'].append(model)
+        apps = list(found.values())
+        for a in apps:
+            a['models'] = list(dict.fromkeys(a['models']))
+        apps.sort(key=lambda a: (a['resolution'] != 'application', (a['name'] or '').casefold(), a['provider'] or 0, str(a['raw'])))
+        return apps
+
+    # applications probables
+    def _probables(self, sess, pk, username, ipk, used, info, linked, res):
+        events, covered, why = info
+        if why is not None:
+            res['unreadable'].append(f"événements illisibles via {self.cfg.query_event} : {_why_hint(why)}")
+        end = used + APP_AUTHORIZE_MARGIN
+        login = _login_start(events, pk, username, ipk, end)
+        start = max(login, used - APP_WINDOW_MAX) if login is not None else used - APP_WINDOW_FALLBACK
+        if login is not None and login < used - APP_WINDOW_MAX:   # login trouvé au-delà de la borne : fenêtre rognée, sans que rien ne manque en silence
+            res['limits'].append(f"login du compte depuis cette IP trouvé le {login.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')} (UTC), "
+                                 f"plus de {APP_WINDOW_MAX.days} jours avant la dernière utilisation : fenêtre rognée à {APP_WINDOW_MAX.days} jours ; "
+                                 "des applications probables plus anciennes peuvent manquer")
+        if login is None and covered is not None and why is None:   # lecture arrêtée par une borne (pages ou 30 jours) sans trouver le début de la session
+            since = covered.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
+            bound = f"{APP_WINDOW_MAX.days} jours" if covered <= used - APP_WINDOW_MAX else f"borne de {APP_EVENTS_MAX_PAGES} pages"
+            res['limits'].append(f"login du compte depuis cette IP non trouvé dans les événements lus depuis le {since} (UTC) ({bound}) : fenêtre de repli, "
+                                 f"{int(APP_WINDOW_FALLBACK.total_seconds() // 3600)} h avant la dernière utilisation"
+                                 + (" ; événements lus seulement depuis cette date : des applications probables plus anciennes peuvent manquer" if start < covered else ""))
+        groups = {}
+        for e in events:
+            if (as_text(e.get('action')) or '').lower() != 'authorize_application' or not _event_user_matches(e, pk, username) or _event_ip_key(e) != ipk:
+                continue
+            when = parse_created(e.get('created'))
+            app = newGet(e, 'context,authorized_application')
+            if when is None or not (start <= when <= end) or not isinstance(app, dict):
+                continue
+            apk = re.sub(r'[^0-9a-f]', '', str(app.get('pk') or '').lower()) or None
+            name = as_text(app.get('name'))
+            if apk is None and name is None:
+                continue
+            g = groups.setdefault(apk or ('name', name), {'name': name, 'apk': apk, 'last': when, 'text': as_text(e.get('created')), 'ip': as_text(e.get('client_ip')), 'n': 0})
+            g['n'] += 1
+            if when > g['last']:
+                g['last'], g['text'] = when, as_text(e.get('created'))
+        if not groups:
+            return []
+        table, why_apps = self.applications()
+        if table is None and 'applications' not in self._warned:
+            self._warned.add('applications')
+            print(f"Avertissement : applications illisibles via {self.cfg.query_applications} ({why_apps}) : slug des applications probables non affiché", file=sys.stderr)
+        linked_slugs = {a['slug'] for a in linked if a['slug']}
+        linked_names = {a['name'] for a in linked if a['name']}
+        ambiguous = self._ambiguous(sess, ipk)
+        out = []
+        for g in sorted(groups.values(), key=lambda g: g['last'], reverse=True):
+            slug = (table or {}).get(g['apk'], {}).get('slug') if g['apk'] else None
+            name = g['name'] or (table or {}).get(g['apk'], {}).get('name')
+            if (slug is not None and slug in linked_slugs) or (slug is None and name in linked_names):
+                continue
+            out.append(_app(name, slug, 'probable', ['authorize_application'], last_authorized=g['text'], client_ip=g['ip'], authorizations=g['n'], ambiguous=ambiguous))
+        return out
+
+    def resolve(self, sessions, usernames=None, probables=True, why_no_probables="-n 0"):
+        """Applications de chaque session (voir la classe). usernames : logins (texte brut) des utilisateurs des
+        sessions, dans le même ordre ; None = lus avec user_info. probables=False : aucun événement ni liste de
+        sessions n'est lu, seules les applications liées sont cherchées (note « probables non cherchées (…) » avec
+        why_no_probables). Erreur réseau : code 3. `no_probables` de chaque résultat : probables non cherchées."""
+        cfg = self.cfg
+        res = [{'applications': [], 'unreadable': [], 'limits': [], 'no_probables': False} for _ in sessions]
+        pks = [_pk_text(s.get('user')) for s in sessions]
+        if usernames is None and probables:
+            usernames = [as_text(user_info(cfg, pk).get('username')) if pk is not None else None for pk in pks]
+        with _sigpipe_ignored():   # processus entier : les fils n'y touchent pas (voir _http)
+            sids = [as_text(s.get('uuid')) for s in sessions]
+            todo = [i for i, sid in enumerate(sids) if sid is not None and _UUID_RE.fullmatch(sid)]
+            for i in range(len(sessions)):
+                if sids[i] is None or not _UUID_RE.fullmatch(sids[i]):
+                    res[i]['unreadable'].append("applications liées illisibles : uuid de session absent ou illisible")
+            used_by = {}
+            for i, (value, err) in zip(todo, _parallel_results(lambda i: _read_used_by(cfg, sids[i]), todo, PREFETCH_WORKERS)):
+                if isinstance(err, requests.RequestException):
+                    _network_error(cfg, err, "lecture des applications d'une session")
+                if err is not None:
+                    raise err
+                used_by[i] = value
+            # un flux d'événements par compte
+            wanted = {}   # pk → (login, [(dernière utilisation, ip)])
+            for i, s in enumerate(sessions):
+                used, ip = parse_created(s.get('last_used')), as_text(s.get('last_ip'))
+                if not probables:
+                    res[i]['no_probables'] = True
+                    res[i]['limits'].append(f"applications probables non cherchées ({why_no_probables})")
+                elif pks[i] is None or not usernames[i] or not utf8_encodable(usernames[i]):
+                    res[i]['unreadable'].append("applications probables non recherchées : compte de la session illisible")
+                elif used is None:
+                    res[i]['unreadable'].append("applications probables non recherchées : dernière utilisation de la session illisible")
+                elif ip:
+                    wanted.setdefault(pks[i], (usernames[i], []))[1].append((used, ip_key(ip)))
+                else:
+                    res[i]['no_probables'] = True
+                    res[i]['limits'].append("applications probables non cherchées (IP inconnue)")
+            order = list(wanted)
+            events = {}
+            for pk, (value, err) in zip(order, _parallel_results(lambda pk: _read_app_events(cfg, pk, wanted[pk][0], wanted[pk][1]), order, PREFETCH_WORKERS)):
+                if isinstance(err, requests.RequestException):
+                    _network_error(cfg, err, "lecture des événements")
+                if err is not None:
+                    raise err
+                events[pk] = value
+            for i, s in enumerate(sessions):
+                if i in used_by:
+                    entries, why = used_by[i]
+                    if why is not None:
+                        res[i]['unreadable'].append(f"applications liées illisibles via {cfg.query_authsess}<uuid>/used_by/ : {why}")
+                    else:
+                        res[i]['applications'] = self._linked(entries, res[i])
+                used, ip = parse_created(s.get('last_used')), as_text(s.get('last_ip'))
+                if pks[i] in events and used is not None and ip:
+                    linked = res[i]['applications']
+                    res[i]['applications'] = linked + self._probables(s, pks[i], usernames[i], ip_key(ip), used, events[pks[i]], linked, res[i])
+                    unresolved = [a for a in linked if a['resolution'] in ('unknown_provider', 'providers_unreadable')]
+                    if unresolved and len(res[i]['applications']) > len(linked):   # pas de dédoublonnage possible : le dire
+                        res[i]['limits'].append("application liée non résolue (" + ', '.join(f"provider #{a['provider']}" for a in unresolved)
+                                                + ") : elle peut être l'une des applications probables (comptée deux fois)")
+        return res
+
+_RESOLUTION_TEXT = {'no_application': 'sans application', 'unknown_provider': 'non résolu',
+                    'providers_unreadable': 'application non résolue : providers illisibles'}
+
+def app_label(app):
+    """Application en texte : `nom (slug)`, ou ce qu'on sait d'une entrée non résolue."""
+    raw = app['raw']
+    if raw is not None:
+        return f"{_raw_model(raw)} « {raw['name']} » (provider non identifié)"
+    if app['resolution'] in (None, 'application'):
+        name, slug = app['name'], app['slug']
+        return f"{name} ({slug})" if name and slug else name or slug or '?'
+    who = f"provider #{app['provider']}" + (f" « {app['provider_name']} »" if app['provider_name'] else '')
+    return f"{who} ({_RESOLUTION_TEXT[app['resolution']]})"
+
+def _raw_model(raw):
+    """Modèle d'une entrée de used_by non reconnue : `modèle`, ou `application.modèle` si le champ `app` n'est pas celui attendu."""
+    return (f"{raw['app']}." if raw.get('app') else '') + (raw['model_name'] or '?')
+
+def _short_name(text):
+    """Nom d'application de la colonne `--apps` : entre guillemets (`"` et `\\` échappés) s'il pourrait se lire comme une
+    marque ou un séparateur (finit par `*`, `?` ou `!`, contient une virgule, est `-`, commence par `"`, `[` ou `provider#`)."""
+    if re.search(r'[*?!]\s*$|,|^-$|^["\[]|^provider#', text):
+        return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return text
+
+def app_link(app):
+    """Nature du lien en texte : `lié : oauth2, saml` ou `probable : autorisée le … depuis <IP>`."""
+    if app['link'] == 'linked':
+        return f"lié : {', '.join(app['via'])}"
+    text = f"probable : autorisée le {_fmt_when(app['last_authorized'])} depuis {app['client_ip'] or '?'}"
+    if app['authorizations'] and app['authorizations'] > 1:
+        text += f" ({app['authorizations']} autorisations)"
+    if app['ambiguous'] is True:
+        text += " ; ambigu : plusieurs sessions de ce compte depuis cette IP"
+    elif app['ambiguous'] is None:
+        text += " ; ambiguïté non vérifiée (sessions illisibles)"
+    return text
+
+def app_short(app):
+    """Application dans la colonne de `sessions --apps` : le nom ; `*` probable, `*?` probable et ambigu ;
+    `provider#N` provider sans application ou non résolu ; `[modèle]` entrée non reconnue ; un nom qui se lirait
+    comme une marque ou un séparateur est entre guillemets (`"Mail*"`)."""
+    if app['raw'] is not None:
+        text = f"[{_raw_model(app['raw'])}]"
+    elif app['resolution'] in (None, 'application'):
+        text = _short_name(app['name'] or app['slug'] or '?')
+    else:
+        text = f"provider#{app['provider']}"
+    if app['link'] == 'probable':
+        text += '*' + ('?' if app['ambiguous'] is not False else '')
+    return text
+
+def application_lines(res, first, indent):
+    """Lignes de la section « applications » d'une session (`first` : début de la 1re ligne, `indent` : début
+    des suivantes) : résumé, une ligne par application (nom, nature du lien), puis les notes."""
+    apps = res['applications']
+    if apps:
+        summary = str(len(apps)) + (' (liste incomplète)' if res['unreadable'] else '')
+    else:
+        summary = 'illisibles' if res['unreadable'] else 'aucune application liée' + ('' if res.get('no_probables') else ' ni probable')
+    lines = [first + summary]
+    labels = [safe_text(app_label(a)) for a in apps]
+    width = max([text_width(x) for x in labels] + [0])
+    lines += [f"{indent}{pad_text(label, width)}  {safe_text(app_link(a))}" for a, label in zip(apps, labels)]
+    lines += [f"{indent}({safe_text(note)})" for note in res['unreadable'] + res['limits']]
+    return lines
+
+def with_applications(sess, res):
+    """Session pour le JSON de `-f` : ses champs puis `applications` (dicts) et `applications_notes`."""
+    return {**sess, 'applications': res['applications'], 'applications_notes': res['unreadable'] + res['limits']}
+
+def print_session_apps(cfg, all_sessions, rows, full):
+    """Fin de `sessions --apps` : lit les applications des sessions retenues rows [(session, nom, ip)] puis les
+    affiche (ligne de `sessions` avec la colonne « applications », JSON complet de la session avec -f).
+    Avertissements agrégés sur stderr (un par motif), légende des marques. Rend le nombre de sessions à applications illisibles."""
+    results = SessionApps(cfg, all_sessions).resolve([r[0] for r in rows])
+    marks = False
+    for (sess, username, ip), res in zip(rows, results):
+        apps = res['applications']
+        text = ', '.join(app_short(a) for a in apps) if apps else ('?' if res['unreadable'] else '-')
+        incomplete = bool(apps and res['unreadable'])   # marque ` !` en fin de colonne (session_line lui réserve sa place)
+        marks = marks or any(a['link'] == 'probable' for a in apps) or incomplete or text_width(safe_text(text)) > APP_COLUMN_WIDTH or '"' in text or res['no_probables']
+        print(session_line(sess, username, ip, apps=text, apps_incomplete=incomplete))
+        if full:
+            print(json.dumps(with_applications(sess, res), indent=2))
+    for kind, label in (('unreadable', 'Avertissement'), ('limits', 'Note')):
+        counts = collections.Counter(note for res in results for note in res[kind])
+        for note, n in counts.items():
+            print(f"{label} : applications : {safe_text(note)} ({n} session(s))", file=sys.stderr)
+    if marks:
+        print("Légende (applications) : `nom` = liée à la session (used_by) ; `nom*` = probable (événement authorize_application du même compte, "
+              "même IP, dans la fenêtre de la session : une corrélation, pas un lien) ; `nom*?` = probable et plusieurs sessions de ce compte "
+              "depuis cette IP ; `provider#N` = provider sans application ou non résolu ; `[modèle]` = entrée non reconnue ; "
+              "`\"nom\"` = nom entre guillemets (il finit par `*`, `?` ou `!`, contient une virgule, vaut `-`, commence par `\"` ou `[`, ou par `provider#` : "
+              "sans guillemets, il se lirait comme une marque ou un séparateur ; `\\` et `\"` y sont précédés d'un `\\`) ; "
+              "` !` en fin de colonne = liste incomplète (voir les avertissements) ; `…` = colonne coupée (`session UUID` ou -f donne la liste entière) ; "
+              "`-` aucune (liée, et probable sauf note « probables non cherchées »), `?` illisibles", file=sys.stderr)
+    return sum(1 for res in results if res['unreadable'])
 
 # 🗑️ Révocation
 
@@ -1601,15 +2167,22 @@ def _read_me(cfg, soft=False):
         if isinstance(me.get('is_superuser'), bool):
             cfg.me_superuser = me['is_superuser']
 
-def warn_not_superuser(cfg, soft=True, consequence="Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète"):
+def warn_not_superuser(cfg, soft=True, consequence="Authentik peut ne renvoyer que ses propres sessions ; liste possiblement incomplète", distinct=False, unknown=None):
     """Avertissement unique si le compte du jeton n'est pas superutilisateur (champ lu et faux) :
     Authentik ne renvoie alors que ses propres sessions (consequence : le texte qui suit, à adapter
-    à la commande). Champ absent ou illisible : rien."""
+    à la commande). Champ absent ou illisible : rien, sauf si `unknown` (texte de la conséquence) est donné :
+    avertissement unique (users/me/ illisible : droits du jeton inconnus). distinct : écrit aussi cette
+    conséquence si un autre avertissement « non superutilisateur » a déjà été donné (une fois par texte)."""
     _read_me(cfg, soft)
-    if cfg.me_superuser is False and not cfg.su_warned:
+    if cfg.me_superuser is False and (not cfg.su_warned or (distinct and consequence not in cfg.su_texts)):
         cfg.su_warned = True
-        who = cfg.me_name or (f'#{cfg.me_pk}' if cfg.me_pk is not None else 'ce compte')
+        cfg.su_texts.add(consequence)
+        who = safe_text(cfg.me_name) if cfg.me_name else (f'#{safe_text(cfg.me_pk)}' if cfg.me_pk is not None else 'ce compte')
         print(f"Avertissement : jeton de {who} non superutilisateur : {consequence}", file=sys.stderr)
+    elif cfg.me_superuser is None and cfg.me_read and unknown is not None and unknown not in cfg.su_texts:
+        cfg.su_texts.add(unknown)
+        state = f"HTTP {cfg.me_status}" if cfg.me_status != 200 else "réponse inattendue"
+        print(f"Avertissement : compte du jeton illisible via {cfg.query_users}me/ ({state}) : droits du jeton inconnus : {unknown}", file=sys.stderr)
 
 def current_user_pk(cfg):
     """pk du compte du jeton (users/me/, lu une seule fois ; voir _read_me), pour disable-user, qui
@@ -1902,14 +2475,16 @@ def _status_text(st):
     """Statut de synchro court : `en cours`, sinon le dernier statut, `-` si inconnu."""
     return 'en cours' if st['running'] else (st['status'] or '-')
 
-def print_table(head, rows):
-    """Tableau aligné : en-tête puis lignes, colonnes de largeur dynamique, rien de tronqué."""
+def print_table(head, rows, numeric=()):
+    """Tableau aligné : en-tête puis lignes, colonnes de largeur dynamique (largeur à l'écran : text_width),
+    rien de tronqué. Les cellules sont affichées sans caractère de contrôle (safe_text). numeric : indices des
+    colonnes de nombres, alignées à droite."""
     if not rows:
         return
-    table = [head] + rows
-    widths = [max(len(r[i]) for r in table) for i in range(len(head))]
+    table = [tuple(safe_text(c) for c in r) for r in [head] + rows]
+    widths = [max(text_width(r[i]) for r in table) for i in range(len(head))]
     for r in table:
-        print('  '.join(f"{c:{widths[i]}}" for i, c in enumerate(r)).rstrip())
+        print('  '.join(pad_text(c, widths[i], right=i in numeric) for i, c in enumerate(r)).rstrip())
 
 def list_sources(cfg, full=False):
     """Liste des sources : nom, slug, type, activée, synchronisable et, pour LDAP et Kerberos, statut de
@@ -3120,10 +3695,10 @@ def user_event_lines(events):
                   (_fmt_when(e.get('created')), as_text(e.get('action')) or '', as_text(e.get('client_ip')) or 'None',
                    event_brand(e), event_geo(e), f"({e.get('pk', '')})", attempted_name(e) if (as_text(e.get('action')) or '').lower() == 'login_failed' else None))
             for e in events]
-    width = [max([len(r[i]) for r in rows] + [1]) for i in range(6)]
+    width = [max([text_width(r[i]) for r in rows] + [1]) for i in range(6)]
     lines = []
     for r in rows:
-        line = '  '.join(f"{r[i]:{width[i]}}" for i in range(6))
+        line = '  '.join(pad_text(r[i], width[i]) for i in range(6))
         lines.append(f"{line}  saisi : {r[6]}" if r[6] else line.rstrip())
     return lines
 
@@ -3148,16 +3723,19 @@ def account_details(user, groups, sources, now):
 def show_accounts(cfg, targets, events=USER_EVENTS_DEFAULT, full=False):
     """`user` : une fiche par compte (arguments : login, email ou #pk ; un même compte donné deux fois n'est
     montré qu'une fois), séparées par une ligne vide : champs du compte, ses sessions actives (même critère que
-    `sessions` et `disable-user`, ligne de `sessions`) et ses `events` derniers événements (0 = aucun, sans
-    requête). Chaque fiche est entièrement lue avant d'être écrite (une erreur réseau, code 3, n'en laisse pas
+    `sessions` et `disable-user`, ligne de `sessions`, avec leurs applications : liées par used_by, probables par
+    les événements) et ses `events` derniers événements (0 = aucun événement lu, sans requête d'événements : les
+    applications probables ne sont alors pas cherchées, note). Chaque fiche est entièrement lue avant d'être écrite (une erreur réseau, code 3, n'en laisse pas
     une moitié). full : le JSON {user, sessions, events, sources, events_notes} suit la fiche (notes de limite des
     événements, comme à l'écran). Rend le nombre d'échecs :
     argument introuvable, ambigu ou illisible, ou fiche incomplète (sessions ou événements illisibles, ou
     échecs de connexion non rattachés faute de pouvoir lire la liste des comptes : avertissement sur stderr,
     la partie lisible est montrée). hideuser non appliqué."""
-    warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que son propre compte et ses propres sessions ; fiche possiblement incomplète")
+    warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que son propre compte et ses propres sessions ; fiche possiblement incomplète (applications liées : used_by tronqué sans avertissement)",
+                       unknown="la fiche (sessions, applications liées : used_by) peut être tronquée sans avertissement")
     failed, shown, seen = 0, 0, set()
     sessions_all = []   # une seule lecture des sessions pour toute la commande ([None] : illisibles)
+    apper = None        # SessionApps de la commande (providers, applications, sessions : lus une fois)
     attempted = AttemptedAccounts(cfg, Filters(), False, "échecs de connexion non rattachés à leur compte, non montrés")   # annuaire partagé entre les fiches
     for target in dict.fromkeys(targets):
         user, err = resolve_account(cfg, target)
@@ -3191,6 +3769,14 @@ def show_accounts(cfg, targets, events=USER_EVENTS_DEFAULT, full=False):
                 print(f"Avertissement : fiche de {login} incomplète : échecs de connexion non rattachés à leur compte "
                       f"(liste des comptes illisible via {cfg.query_users}), échecs non montrés", file=sys.stderr)
                 incomplete = True
+        apps_res = None   # applications de chaque session active (SessionApps : S requêtes used_by, providers, un flux d'événements)
+        if mine:
+            apper = apper or SessionApps(cfg, sessions_all[0])
+            apps_res = apper.resolve(mine, [as_text(user.get('username'))] * len(mine), probables=events > 0)   # -n 0 : aucun événement lu, applications liées seulement
+            counts = collections.Counter(note for res in apps_res for note in res['unreadable'])   # un avertissement par motif, pas par session
+            for note, n in counts.items():
+                print(f"Avertissement : applications de {login} incomplètes : {safe_text(note)} ({n} session(s) sur {len(mine)})", file=sys.stderr)
+                incomplete = True
         failed += incomplete
         # écriture (la lecture est finie)
         if shown:
@@ -3204,8 +3790,10 @@ def show_accounts(cfg, targets, events=USER_EVENTS_DEFAULT, full=False):
             print(f"{'sessions':26} : aucune session active")
         else:
             print(f"{'sessions':26} : {len(mine)} active(s)")
-            for sess in mine:
-                print('  ' + safe_text(session_line(sess, login, as_text(sess.get('last_ip')) or 'None')))
+            for sess, res in zip(mine, apps_res):
+                print('  ' + safe_text(session_line(sess, as_text(user.get('username')) or f"#{pk}", as_text(sess.get('last_ip')) or 'None')))   # login brut : session_line l'échappe et le coupe
+                for line in application_lines(res, '    applications : ', '      '):
+                    print(line)
         if found is not None:
             what = f"{len(found)} dernier(s) (connexions, déconnexions, échecs ; {events} au plus)" if found else "aucun événement trouvé"
             print(f"{'événements':26} : {what}")
@@ -3214,5 +3802,5 @@ def show_accounts(cfg, targets, events=USER_EVENTS_DEFAULT, full=False):
             for note in notes:
                 print(f"  ({safe_text(note)})")
         if full:
-            print(json.dumps({'user': user, 'sessions': mine, 'events': found, 'sources': sources, 'events_notes': notes if found is not None else None}, indent=2))
+            print(json.dumps({'user': user, 'sessions': [with_applications(s, r) for s, r in zip(mine, apps_res)] if mine else mine, 'events': found, 'sources': sources, 'events_notes': notes if found is not None else None}, indent=2))
     return failed
