@@ -55,16 +55,25 @@
 #                                     (disable-user et enable-user, aussi par #pk, exigent de lire le compte :
 #                                     un 404 y reste un échec, « introuvable (ou illisible par ce jeton) »)
 #       session (détail)            : authentik_core.view_authenticatedsession, authentik_core.view_user
+#       users (recherche)           : authentik_core.view_user
+#       user (fiche)                : authentik_core.view_user ; + authentik_core.view_authenticatedsession (sessions),
+#                                     authentik_events.view_event (événements), les connexions de source (sources
+#                                     liées : NON vérifié). Un jeton qui lit le compte mais pas le reste : fiche
+#                                     partielle (« sessions : illisibles », avertissement), code 1 ; un jeton qui
+#                                     lit un compte par #pk mais pas la liste des comptes (échecs de connexion
+#                                     non rattachés à leur compte) : idem, code 1 ; une source liée illisible
+#                                     n'est qu'une ligne omise
 #       sources, sync-source        : voir les sources (authentik_core.view_source), leur statut de synchro
 #                                     et les planifications de tâches ; envoyer une planification : droit
 #                                     d'exécution des tâches (NON vérifié : compte superutilisateur
 #                                     recommandé ; sans droit : HTTP 403, code 5 à la lecture des sources, code 1 par source ensuite)
 #   Sans droit de lecture des utilisateurs, les sessions s'affichent en #pk.
-#   Jeton non superutilisateur : authentik-ctl sessions, revoke-user, revoke-ip, disable-user, session (sur une
+#   Jeton non superutilisateur : authentik-ctl sessions, users, user, revoke-user, revoke-ip, disable-user, session (sur une
 #   session introuvable seulement) et sync-source le détectent (champ is_superuser de users/me/, lu
 #   une fois) et écrivent sur stderr, une seule fois : « Avertissement : jeton de USER non
 #   superutilisateur : <conséquence> » — « Authentik peut ne renvoyer que ses propres sessions ;
-#   liste possiblement incomplète » (listes), « … une session d'un autre compte peut être
+#   liste possiblement incomplète » (listes), « … résultats possiblement incomplets » (users), « … fiche
+#   possiblement incomplète » (user), « … une session d'un autre compte peut être
 #   « introuvable » » (session), « le déclenchement d'une synchro peut être refusé (HTTP 403) »
 #   (sync-source). Code de sortie inchangé ; champ absent ou illisible : rien.
 #   last-authentik n'avertit pas : ses « still logged in » reposent sur les mêmes

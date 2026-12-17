@@ -13,7 +13,7 @@ if hasattr(signal, 'SIGPIPE'):
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import authentik_common as ak
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 # 🧰 Arguments CLI
 # Options globales (-s, -V, --no-hide) acceptées avant ET après la sous-commande :
@@ -26,7 +26,7 @@ common.add_argument('-V','--version', action='version', version=f'authentik-ctl 
 common.add_argument('-s','--section', type=str, default=argparse.SUPPRESS, help="Nom de la section de cfg (defaut:authentik)")
 common.add_argument('--no-hide', action='store_true', default=argparse.SUPPRESS, help="Ignorer la clé hideuser (listes sessions et events seulement ; sans effet sur les autres commandes)")
 
-parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, détailler, révoquer ; désactiver, réactiver des comptes ; sources de fédération : lister, forcer la synchronisation")
+parser = argparse.ArgumentParser(prog='authentik-ctl', parents=[common], description="Sessions et événements Authentik : lister, détailler, révoquer ; chercher des comptes, afficher la fiche d'un compte ; désactiver, réactiver des comptes ; sources de fédération : lister, forcer la synchronisation")
 sub = parser.add_subparsers(dest='cmd', metavar='COMMANDE')
 
 def add_filters(p):
@@ -52,6 +52,20 @@ p_show = sub.add_parser('session', aliases=['show'], parents=[common], help='Dé
 p_show.add_argument('uuid', nargs='+', type=ak.parse_uuid, metavar='UUID', help="uuid de session (tel qu'affiché par sessions)")
 p_show.add_argument('-f','--full', help='Ajoute le JSON complet de la session après sa section',action='store_true')
 
+# users : recherche de comptes
+p_users = sub.add_parser('users', parents=[common], help='Chercher des comptes par login, nom ou email partiel',
+                         description="Liste les comptes dont le login (username), le nom (name) ou l'email contient TEXTE, sans casse et sans accents (sous-chaîne : `eleonore` trouve `Éléonore` et l'inverse ; annuaire de plus de 5000 comptes : recherche serveur sur le texte saisi et sur ce texte sans accents, avertissement). Plusieurs TEXTE : union (un compte trouvé par plusieurs textes n'est listé qu'une fois ; une intersection se fait avec `grep`). Une ligne par compte, triée par login : login, nom, email, actif, superutilisateur, dernier login (UTC), #pk. Aucun résultat : message sur stderr, code 1 ; liste des comptes modifiée pendant la lecture, même après une relecture : avertissement (un compte peut manquer), code 1. Un TEXTE vide, fait d'espaces ou de seuls guillemets, ou qui n'est pas de l'UTF-8 valide : refusé, code 2. Lecture seule ; hideuser non appliqué (recherche explicite). Jeton non superutilisateur : avertissement (résultats possiblement incomplets). Un TEXTE qui commence par - se donne après `--`.")
+p_users.add_argument('text', nargs='+', type=ak.parse_search_text, metavar='TEXTE', help="texte cherché dans le login, le nom ou l'email (non vide)")
+p_users.add_argument('-l','-n','--limit', type=ak.parse_limit, help="Nombre maximum de lignes à afficher (entier ≥ 0, 0 ou absent = sans limite)")
+p_users.add_argument('-f','--full', help='Ajoute le JSON des comptes (avec leurs groupes) après le tableau',action='store_true')
+
+# user : fiche d'un compte
+p_user = sub.add_parser('user', aliases=['whois'], parents=[common], help='Fiche d’un ou plusieurs comptes : informations, sessions actives, derniers événements',
+                        description="Affiche tout ce que l'API sait d'un compte, donné par login (exact, sinon sans casse), email (sans casse ; plusieurs comptes : refus qui les liste) ou #pk (entre guillemets : `'#12'`) : champs du compte (clé : valeur, un champ absent est omis ; groupes, sources liées), ses sessions actives (comme `sessions`) et ses N derniers événements login / logout / login_failed (défaut 10, -n 0 = aucun) avec leur localisation ; un échec n'est montré que si son nom saisi désigne CE compte (même règle que last-authentik -e/-E : login exact, sinon sans casse, sinon email ; nom ambigu = aucun compte). Une fiche par argument, séparées par une ligne vide ; argument introuvable : message, les suivants sont traités, code 1. Lecture seule ; hideuser non appliqué. Lecture des événements bornée à 20 pages par flux : un flux borné ou illisible n'est vérifié que depuis son plus ancien événement lu, ce que dit une note (« échecs vérifiés seulement depuis le … ») ; la liste n'est pas coupée pour autant. Échecs de connexion non rattachables (liste des comptes refusée) : fiche incomplète, code 1. Valeurs du serveur affichées sans caractères de contrôle (échappés). Jeton non superutilisateur : avertissement (fiche possiblement incomplète). Sessions ou événements illisibles (droits du jeton) : avertissement, partie lisible montrée, code 1.")
+p_user.add_argument('target', nargs='+', type=ak.parse_account_arg, metavar='LOGIN|EMAIL|#pk', help="login, email ou #pk du compte")
+p_user.add_argument('-l','-n','--limit', type=ak.parse_event_count, help="Nombre d'événements affichés (entier ≥ 0, défaut 10, 0 = aucun événement, sans requête)")
+p_user.add_argument('-f','--full', help='Ajoute le JSON (compte, sessions, événements, sources) après chaque fiche',action='store_true')
+
 # sources / sync-source : Fédération & Connexion sociale
 p_src = sub.add_parser('sources', parents=[common], help='Lister les sources (fédération, connexion sociale) et leur synchro',
                        description="Liste les sources : nom, slug, type, activée, synchronisable (seules les sources LDAP et Kerberos se synchronisent) et, pour celles-ci, statut de la synchro (en cours ou dernier statut) et dernière synchro réussie (une requête par source synchronisable ; statut illisible : « ? » et avertissement). Lecture seule.")
@@ -75,7 +89,7 @@ p_rev.add_argument('-f','--full', help='Affiche la session en JSON avant confirm
 # revoke-user : l'ancien --revoke-user
 p_revu = sub.add_parser('revoke-user', parents=[common], help='Révoquer toutes les sessions d’utilisateurs',
                         description="Révoque toutes les sessions des utilisateurs donnés (nom, sans casse si unique, ou #pk ; même résolution que disable-user), après une confirmation [o/N] par utilisateur (en interactif, liste relue avant l'utilisateur suivant). Utilisateur introuvable ou ambigu : échec, code 1. Jeton non superutilisateur : avertissement. hideuser non appliqué.")
-p_revu.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
+p_revu.add_argument('user', nargs='+', type=ak.parse_account_arg, metavar='USER', help="nom d'utilisateur ou #pk")
 p_revu.add_argument('-y','--yes', help='Révoquer sans confirmation (obligatoire hors terminal)',action='store_true')
 p_revu.add_argument('-f','--full', help='Affiche les sessions en JSON avant confirmation',action='store_true')
 
@@ -89,13 +103,13 @@ p_revi.add_argument('-f','--full', help='Affiche les sessions en JSON avant conf
 # disable-user / enable-user : PATCH is_active
 p_dis = sub.add_parser('disable-user', aliases=['kick-ban'], parents=[common], help='Désactiver des comptes et couper toutes leurs sessions',
                        description="Désactive les comptes donnés (nom, sans casse si unique, ou #pk) : connexion impossible, sessions supprimées par le serveur puis vérifiées (celles qui restent sont révoquées). Refuse le compte du jeton (et tout compte si users/me/ est illisible). Confirmation [o/N] par utilisateur ; jeton non superutilisateur : avertissement ; compte déjà désactivé : ses sessions restantes sont révoquées sans question. hideuser non appliqué.")
-p_dis.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
+p_dis.add_argument('user', nargs='+', type=ak.parse_account_arg, metavar='USER', help="nom d'utilisateur ou #pk")
 p_dis.add_argument('-y','--yes', help='Désactiver sans confirmation (obligatoire hors terminal)',action='store_true')
 p_dis.add_argument('-f','--full', help='Affiche l’utilisateur en JSON avant confirmation',action='store_true')
 
 p_ena = sub.add_parser('enable-user', aliases=['unban'], parents=[common], help='Réactiver des comptes',
                        description="Réactive les comptes donnés (nom, sans casse si unique, ou #pk), après une confirmation [o/N] par utilisateur. hideuser non appliqué.")
-p_ena.add_argument('user', nargs='+', metavar='USER', help="nom d'utilisateur ou #pk")
+p_ena.add_argument('user', nargs='+', type=ak.parse_account_arg, metavar='USER', help="nom d'utilisateur ou #pk")
 p_ena.add_argument('-y','--yes', help='Réactiver sans confirmation (obligatoire hors terminal)',action='store_true')
 p_ena.add_argument('-f','--full', help='Affiche l’utilisateur en JSON avant confirmation',action='store_true')
 
@@ -125,7 +139,7 @@ if args.cmd == 'sync-source' and not args.slug and not args.all_sources:
     p_sync.error("indiquer au moins un SLUG de source, ou --all")
 if args.cmd == 'sync-source' and args.timeout is not None and not args.wait:
     p_sync.error("--timeout sans objet sans --wait")
-args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user', 'show': 'session'}.get(args.cmd, args.cmd)
+args.cmd = {'kick-ban': 'disable-user', 'unban': 'enable-user', 'show': 'session', 'whois': 'user'}.get(args.cmd, args.cmd)
 if args.cmd in ('revoke', 'revoke-user', 'revoke-ip', 'disable-user', 'enable-user') and not args.yes and (sys.stdin is None or not sys.stdin.isatty()):
     sub.choices[shown_cmd].error(f"{shown_cmd} hors terminal : confirmer par -y/--yes")
 
@@ -169,6 +183,13 @@ if args.cmd == 'session':
 if args.cmd == 'sources':
     ak.list_sources(cfg, args.full)
     sys.exit(0)
+
+if args.cmd == 'users':
+    sys.exit(ak.search_users(cfg, args.text, args.limit or 0, args.full))
+
+if args.cmd == 'user':
+    failed = ak.show_accounts(cfg, args.target, ak.USER_EVENTS_DEFAULT if args.limit is None else args.limit, args.full)
+    sys.exit(1 if failed else 0)
 
 if args.cmd == 'sessions':
     flt = ak.Filters(username=args.username, exclude_username=args.exclude_username,

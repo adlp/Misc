@@ -1,5 +1,15 @@
 # Changelog — Auth
 
+## authentik-ctl 1.7.0 — users : recherche de comptes ; user / whois : fiche complète d'un compte — 2026-12-17
+
+- Nouveau : `authentik-ctl users TEXTE…` : recherche de comptes par login, nom ou email partiel, sans casse ET sans accents (`eleonore` trouve `Éléonore` et l'inverse), union si plusieurs textes ; tableau LOGIN NOM EMAIL ACTIF SUPER DERNIER LOGIN PK ; -l/-n limite, -f ajoute le JSON ; aucun résultat : code 1 ; hideuser non appliqué. Annuaire d'au plus 5000 comptes : lu en entier une fois (résultat complet) ; au-delà (annoncé, ou plus de 5000 comptes réellement lus quand `count` est absent) : recherche serveur sur le texte saisi et sans accents, avertissement. Lecture contrôlée : annuaire modifié pendant la lecture (nombre annoncé qui change, comptes lus ≠ annoncés, page suivante en 404) : relue une fois, puis avertissement et code 1 (ou code 5 pour un 404 persistant), jamais en silence. Texte vide, d'espaces, de seuls guillemets ou non UTF-8 : refusé, code 2.
+- Nouveau : `authentik-ctl user CIBLE…` (alias `whois`) : fiche complète d'un compte (login, nom, email, état, groupes, dates, sources liées, sessions actives, derniers login/logout/login_failed avec localisation ; -n nombre d'événements, 0 = sans, négatif refusé ; -f ajoute le JSON, avec `events_notes`) ; CIBLE = login, email ou #pk ; section illisible : fiche partielle, code 1. Les échecs de connexion sont rattachés comme `last-authentik -e/-E` 3.12.0 (login exact, sans casse, email ; nom ambigu = aucun compte) ; liste des comptes illisible : échecs non rattachés = fiche incomplète, avertissement, code 1. Chaque flux d'événements (login/logout, échecs) est borné à 20 pages ; la borne est propre au flux : une note dit « échecs vérifiés seulement depuis le … » (ou « non lus »), les login/logout restent montrés, la liste n'est pas coupée.
+- Les valeurs venues du serveur affichées par `users` et `user` sont rendues sans caractères de contrôle (échappés : `\n`, `\x1b`, `\u202e`…) ; le JSON de -f reste exact.
+- Un argument qui n'est pas de l'UTF-8 valide est refusé (code 2, sans trace) par `users`, `user`, `revoke-user`, `disable-user`, `enable-user`.
+- Avertissement jeton non superutilisateur étendu à `users` et `user`.
+- Interne : `AttemptedAccounts` (paramètre `unresolved`, ensemble `unreadable`) et `find_user` (`search_pool`, garde UTF-8) étendus sans changer last-authentik (3.12.0, identique octet pour octet).
+- Non vérifié sur une instance réelle.
+
 ## authentik-ctl 1.6.0 — revoke-ip : révoquer toutes les sessions d'une IP ou d'un réseau — 2026-12-17
 
 - Nouveau `revoke-ip IP… [-y] [-f]` : révoque toutes les sessions dont le `last_ip` est l'adresse (IPv4 ou IPv6, toute écriture : `2001:0db8::1` = `2001:db8::1`) ou le réseau CIDR donné (`192.0.2.0/24`, `2001:db8::/48`). Comparaison sur la forme canonique, jamais sur le texte. Une adresse IPv4 mappée (`::ffff:192.0.2.5`) est le même hôte que `192.0.2.5`. Refusés (code 2) : texte illisible, zone IPv6, réseau `/0`, tout réseau IPv6 qui contient `::ffff:0:0/96` (`::/64`, `::/1`… : équivaut à un `/0` en IPv4), réseau avec bits d'hôte (`192.0.2.10/24`).

@@ -11,6 +11,7 @@ import math
 import signal
 import threading
 import time
+import unicodedata
 import warnings
 # requests système (apt) + urllib3/chardet plus récents (pip) : avertissement
 # RequestsDependencyWarning à chaque lancement ; masqué, lui seul.
@@ -1512,7 +1513,16 @@ def _users_query(cfg, params):
         page = lp[1]
     return users, None
 
-def find_user(cfg, target, unreadable_ok=False):
+def utf8_encodable(value):
+    """Vrai si le texte peut partir dans une requête (UTF-8) : un argument de la ligne de commande qui n'est pas
+    de l'UTF-8 valide arrive avec des demi-paires de substitution (\\udcXX), que `requests` ne sait pas encoder."""
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+def find_user(cfg, target, unreadable_ok=False, search_pool=None):
     """Résout `#pk` ou un nom : (utilisateur dict, None) ou (None, message d'échec).
     #pk : lecture directe (le pk ne contient que des chiffres : il va dans le chemin) ;
     unreadable_ok : un compte illisible (HTTP autre que 200 et 404, droits du jeton) est rendu
@@ -1523,7 +1533,9 @@ def find_user(cfg, target, unreadable_ok=False):
     « introuvable (ou illisible par ce jeton) » : le PATCH de disable-user/enable-user exige le compte.
     Nom : filtre serveur `username` (égalité, casse non garantie) puis, faute de mieux,
     recherche `search` ; dans les résultats : égalité exacte, sinon égalité sans casse.
-    Plusieurs candidats sans casse : refus (action destructrice : on ne devine pas)."""
+    Plusieurs candidats sans casse : refus (action destructrice : on ne devine pas).
+    search_pool (liste, facultatif) : reçoit la liste des comptes lus par la recherche `search` quand elle a
+    eu lieu (l'appelant qui cherche ensuite par email n'a pas à la refaire)."""
     if target.startswith('#'):
         pk = target[1:]
         if not re.fullmatch(r'[0-9]+', pk):
@@ -1542,10 +1554,14 @@ def find_user(cfg, target, unreadable_ok=False):
                 return {'pk': int(pk)}, None
             return None, f"lecture impossible : HTTP {r.status_code} {r.reason} : {r.text[:300]}"
         return user, None
+    if not utf8_encodable(target):   # sinon : UnicodeEncodeError (trace) dans requests
+        return None, f"nom non UTF-8 valide, recherche impossible : {target!r}"
     for params in ({'username': target}, {'search': target}):
         users, err = _users_query(cfg, params)
         if users is None:
             return None, f"recherche impossible : {err}"
+        if search_pool is not None and 'search' in params:
+            search_pool.append(users)
         exact = [u for u in users if u.get('username') == target]
         if len(exact) == 1:
             return exact[0], None
@@ -2367,9 +2383,10 @@ class AttemptedAccounts:
     (count ≤ max(200, 4 × noms demandés)), elle est lue en entier une fois et tout se résout sans autre
     requête ; sinon, par nom, `users/?username=` (égalité), puis `?search=` (sans casse, toutes pages), puis
     `?email=` pour un nom avec `@`, 8 noms à la fois."""
-    def __init__(self, cfg, flt, hide=True):
+    def __init__(self, cfg, flt, hide=True, unresolved="noms saisis des échecs de connexion vus sans email (-e/-E)"):
         self.cfg = cfg
         self.hide = hide
+        self.unresolved = unresolved   # fin de l'avertissement « comptes illisibles » : ce que l'appelant fait sans comptes
         self.pre = copy.copy(flt)   # tous les filtres SAUF l'email : écarte d'avance les échecs sans intérêt
         self.pre.emails = self.pre.noemails = None
         self.known = {}       # nom saisi (casse comprise) → utilisateur synthétique, ou None
@@ -2379,6 +2396,7 @@ class AttemptedAccounts:
         self.index = None     # annuaire lu en entier : {texte en minuscules: [comptes]} (usernames et emails)
         self.denied = False   # le serveur refuse le jeton (401/403) : plus aucune requête
         self.warned = False
+        self.unreadable = set()   # noms saisis dont la résolution a échoué (liste refusée ou illisible) : rendus « sans compte » à tort (lu par `user`)
 
     def _candidate(self, event):
         """Nom saisi de l'événement s'il s'agit d'un login_failed qui passe tous les filtres sauf l'email
@@ -2422,7 +2440,7 @@ class AttemptedAccounts:
         if not self.warned:
             self.warned = True
             why = "droits du jeton ?" if status in (401, 403) else f"HTTP {status}, réponse inattendue"
-            print(f"Avertissement : comptes illisibles via {self.cfg.query_users} ({why}), noms saisis des échecs de connexion vus sans email (-e/-E)", file=sys.stderr)
+            print(f"Avertissement : comptes illisibles via {self.cfg.query_users} ({why}), {self.unresolved}", file=sys.stderr)
 
     @staticmethod
     def _synthetic(user):
@@ -2520,6 +2538,7 @@ class AttemptedAccounts:
             if self.denied:
                 for name in names:
                     self.known[name] = None
+                self.unreadable.update(names)
                 return
             if self.index is not None:
                 for name in names:
@@ -2533,6 +2552,7 @@ class AttemptedAccounts:
                 user, bad = res
                 if bad is not None:
                     self._refused(bad)
+                    self.unreadable.add(name)
                 self.known[name] = self._synthetic(user)
 
 def failed_view(accounts, events, i, remaining=None):
@@ -2639,3 +2659,560 @@ def list_events(cfg, flt, limit, date_min=None, date_max=None, full=False, hide=
             page=next_page
         else:
             break
+
+# 🔎 Recherche de comptes (`users`) et fiche d'un compte (`user`)
+#
+# Lecture seule. `hideuser` n'est appliqué à aucune des deux : ce sont des recherches explicites, un compte
+# masqué par hideuser doit pouvoir être retrouvé (comme `session`, `revoke-user`… : cible explicite).
+# L'API est celle d'Authentik 2025.8+ d'après son schéma, non vérifiée sur une instance réelle : `users/?search=`
+# (recherche sans casse, SANS pliage des accents, dans username, name, email… : search_users lit donc
+# l'annuaire en entier quand il est petit et fait toute la comparaison localement), `sources/user_connections/
+# all/?user=<pk>` (sources liées), `events/events/?username=<login>`.
+#
+# Toute valeur venue du serveur est affichée par safe_text (caractères de contrôle échappés) : un nom de compte
+# modifiable par son titulaire ne doit ni fabriquer de fausses lignes ni envoyer de séquences au terminal.
+# Le JSON de -f n'est pas touché (json.dumps échappe déjà).
+
+USER_EVENTS_DEFAULT = 10     # événements montrés par défaut dans la fiche d'un compte (-n)
+USER_EVENTS_MAX_PAGES = 20   # pages lues au plus par flux d'événements d'un compte : un compte sans événement ne fait pas lire tout l'historique
+USER_SOURCES_MAX_PAGES = 3   # pages lues au plus pour les sources liées (un serveur qui ignorerait le filtre `user`)
+USERS_SCAN_MAX = 5000        # `users` : l'annuaire est lu en entier (comparaison locale, accents pliés) jusqu'à ce nombre de comptes
+
+def parse_account_arg(value):
+    """Argument qui désigne un compte (`user`, `revoke-user`, `disable-user`, `enable-user`) : refuse un texte qui
+    n'est pas de l'UTF-8 valide (octets illisibles de la ligne de commande : erreur argparse, code 2, au lieu
+    d'une trace Python à l'envoi de la requête). Toute autre valeur est rendue telle quelle."""
+    if not utf8_encodable(value):
+        raise argparse.ArgumentTypeError(f"argument qui n'est pas de l'UTF-8 valide refusé : {value!r}")
+    return value
+
+def parse_search_text(value):
+    """Texte de `users` : refuse un texte non UTF-8, un texte vide ou fait d'espaces (il listerait tous les
+    comptes) et un texte fait de seuls guillemets (le serveur ne peut pas les chercher : voir _search_term)."""
+    parse_account_arg(value)
+    if not fold_text(value).strip():   # aussi un texte fait de seuls signes diacritiques : sous-chaîne vide après pliage
+        raise argparse.ArgumentTypeError("texte de recherche vide refusé (il listerait tous les comptes)")
+    if not _search_term(value).strip() or not _search_term(_strip_marks(value)).strip():
+        raise argparse.ArgumentTypeError(f"texte de recherche fait de seuls guillemets refusé : {value!r} (le serveur ne les cherche pas : "
+                                         "sur un grand annuaire, il faudrait lire tous les comptes)")
+    return value
+
+def parse_event_count(value):
+    """Nombre d'événements de `user` (-n/-l) : entier ≥ 0, 0 = aucun événement (pas « sans limite » comme
+    pour les listes) ; négatif : refusé (erreur argparse, code 2)."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"nombre d'événements négatif refusé : {value!r} (0 = aucun événement)")
+    return n
+
+def safe_text(value):
+    """Texte affichable d'une valeur venue du serveur : les caractères de contrôle (catégories Unicode Cc, Cf,
+    Zl, Zp, et les demi-paires de substitution) sont remplacés par leur échappement visible (`\\n`, `\\r`, `\\t`,
+    `\\x1b`, `\\u202e`…), le reste est rendu tel quel. Le antislash n'est pas doublé (`DOMAINE\\compte` reste lisible)."""
+    text = str(value)
+    if text.isprintable():
+        return text
+    out = []
+    for ch in text:
+        if ch in '\n\r\t':
+            out.append({'\n': '\\n', '\r': '\\r', '\t': '\\t'}[ch])
+        elif unicodedata.category(ch) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp'):
+            n = ord(ch)
+            out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+def _strip_marks(text):
+    """Texte sans signes diacritiques : décomposition NFKD puis retrait des caractères combinants."""
+    return ''.join(c for c in unicodedata.normalize('NFKD', text) if not unicodedata.combining(c))
+
+def fold_text(text):
+    """Forme de comparaison de `users` : sans casse ET sans accents (NFKD sans diacritiques, casefold ; un
+    second retrait après casefold, quelques caractères y produisant un signe combinant)."""
+    return _strip_marks(_strip_marks(text).casefold())
+
+def _read_pages(cfg, path, params, step, max_pages=None, state=None, stop_above=None):
+    """Toutes les pages (au plus max_pages) d'une liste de l'API : (résultats, None), ou (None, (statut,
+    motif)) si une page est illisible (HTTP ≠ 200, non JSON, forme inattendue). Erreur réseau : code 3. Une
+    page déjà lue (serveur qui boucle) arrête la lecture. state (dict, facultatif) : `count` = nombre
+    d'éléments annoncé par la 1re page (si c'est un entier, sinon None), `counts` = nombre annoncé par chaque
+    page lue (None si absent), `truncated` = lecture arrêtée par max_pages alors qu'il restait une page,
+    `over` = stop_above donné et dépassé : la lecture s'est arrêtée sans lire le reste. Le dépassement est
+    jugé sur `count` dès la 1re page ; `count` absent (ou non entier) : on compte en lisant, et la lecture
+    ne s'arrête que si le nombre d'éléments lus dépasse réellement stop_above (jamais sur une simple
+    absence de `count`)."""
+    results, page, tried = [], 1, set()
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    state = state if state is not None else {}
+    state['counts'] = []
+    while page and page not in tried:
+        if max_pages is not None and len(tried) >= max_pages:
+            state['truncated'] = True
+            break
+        tried.add(page)
+        r = api_request(cfg, 'GET', path, params={**params, **sparams, 'page': page}, step=step)
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        lp = list_page(data)
+        if lp is None:
+            state['failed_page'] = page   # page illisible (numéro dans state : _read_listing distingue un 404 au-delà de la 1re page)
+            return None, (r.status_code, f"HTTP {r.status_code} {r.reason} : {r.text[:300]}")
+        results += lp[0]
+        page = lp[1]
+        count = data['pagination'].get('count') if isinstance(data.get('pagination'), dict) else None
+        count = count if isinstance(count, int) and not isinstance(count, bool) else None
+        state['counts'].append(count)
+        if len(tried) == 1:
+            state['count'] = count
+        if stop_above is not None and page:
+            if state['count'] is not None:
+                if len(tried) == 1 and state['count'] > stop_above:
+                    state['over'] = True
+                    break
+            elif len(results) > stop_above:
+                state['over'] = True
+                break
+    return results, None
+
+def _search_term(text):
+    """Texte envoyé au paramètre `search` du serveur pour trouver `text` : toujours un SUR-ENSEMBLE de ce que le
+    filtre local garde (le filtre local reste la règle). Le `search` de Django REST framework découpe sur les
+    espaces (chaque mot doit se trouver dans un champ : « jean dupont » trouve bien un nom qui contient
+    « jean dupont ») et traite les guillemets ' et " comme des délimiteurs de mot : un texte qui en contient
+    est réduit à son plus long morceau sans guillemet (un morceau d'une sous-chaîne est aussi une sous-chaîne)."""
+    if "'" not in text and '"' not in text:
+        return text
+    return max(re.split(r'''['"]''', text), key=len)
+
+def _account_text_match(user, needles):
+    """Vrai si l'un des `needles` (déjà passés par fold_text) est une sous-chaîne du login, du nom ou de
+    l'email du compte, comparés sans casse et sans accents (fold_text)."""
+    fields = [fold_text(as_text(user.get(key)) or '') for key in ('username', 'name', 'email')]
+    return any(needle in field for needle in needles for field in fields)
+
+def _account_key(user):
+    """Identité d'un compte pour le dédoublonnage : son pk (sans pk : son login)."""
+    pk = user.get('pk')
+    return ('pk', str(pk)) if pk is not None else ('login', as_text(user.get('username')) or '')
+
+def _yes_no(value, unknown='?'):
+    return 'oui' if value is True else 'non' if value is False else unknown
+
+def _read_listing(cfg, params, stop_above=None):
+    """Lecture complète de la liste des comptes avec contrôle de cohérence : (comptes, None, incohérence, state)
+    ou (None, (statut, motif), None, state). La pagination d'Authentik est par décalage : un compte supprimé
+    pendant la lecture, dans une page déjà lue, décale la suivante d'un cran et un compte existant n'est jamais
+    lu. Une lecture est jugée incohérente si le nombre de comptes annoncé change d'une page à l'autre, ou si le
+    nombre de comptes distincts lus (par pk) n'est pas celui annoncé en dernier (une lecture arrêtée par
+    stop_above n'est pas contrôlée). Incohérente : relue UNE fois ; encore incohérente : incohérence = texte
+    qui décrit l'écart (None si la lecture est cohérente ou ne peut pas être contrôlée : `count` absent)."""
+    why = None
+    for attempt in (1, 2):
+        state = {}
+        users, bad = _read_pages(cfg, cfg.query_users, params, "recherche d'utilisateurs", state=state, stop_above=stop_above)
+        if users is None and bad[0] == 404 and state.get('failed_page', 1) > 1:
+            # Authentik répond 404 pour une page hors bornes : l'annuaire a rétréci pendant la lecture (page suivante disparue)
+            if attempt == 1:
+                continue   # relue une fois
+            bad = (404, f"{bad[1]} (page {state['failed_page']} disparue : annuaire modifié pendant la lecture, même après une relecture)")
+        if users is None or state.get('over'):
+            return users, bad, None, state
+        counts = [c for c in state['counts'] if c is not None]
+        distinct = len({_account_key(u) for u in users})
+        seq = []   # nombres annoncés successivement, sans répétition consécutive
+        for c in counts:
+            if not seq or seq[-1] != c:
+                seq.append(c)
+        why = None
+        if len(seq) > 1:
+            why = f"nombre de comptes annoncé : {' puis '.join(str(c) for c in seq)}"
+        elif counts and distinct != counts[-1]:
+            why = f"nombre de comptes annoncé : {counts[-1]}, lus : {distinct}"
+        if why is None:
+            break
+    return users, bad, why, state
+
+def search_users(cfg, texts, limit=0, full=False):
+    """`users` : comptes dont le login, le nom ou l'email contient l'un des textes, sans casse ET sans accents
+    (fold_text : `eleonore` trouve `Éléonore` et l'inverse ; union : un compte trouvé par plusieurs textes
+    n'est listé qu'une fois). Le `search` d'Authentik est insensible à la casse mais PAS aux accents : il ne
+    peut pas servir de filtre exact. Deux modes :
+     - annuaire d'au plus USERS_SCAN_MAX comptes (nombre annoncé par la 1re page) : lu en entier, une seule
+       fois quel que soit le nombre de textes, comparaison locale : résultat complet ;
+     - annuaire plus grand (nombre annoncé, ou, `count` absent, plus de USERS_SCAN_MAX comptes réellement lus) :
+       une recherche serveur par texte tel quel et par texte sans
+       accents (`users/?search=`, toutes les pages), puis la même comparaison locale. Un compte dont les
+       accents ne sont ni ceux saisis ni absents peut manquer : avertissement sur stderr.
+    Tableau aligné trié par login : login, nom, email, actif, superutilisateur, dernier login (UTC), #pk ;
+    limit : nombre de lignes (0 = toutes) ; full : le JSON des comptes suit le tableau (avec leurs groupes).
+    Rend le code de sortie : 0, ou 1 sans résultat (message sur stderr) ou si la liste des comptes a changé
+    pendant la lecture même après une relecture (_read_listing : un compte existant peut manquer ; avertissement).
+    Lecture refusée ou réponse illisible : message, code 5. `count` absent : la lecture continue en comptant et
+    ne bascule en recherche serveur que si plus de USERS_SCAN_MAX comptes sont réellement lus."""
+    warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer qu'une partie des comptes ; résultats possiblement incomplets")
+    texts = list(dict.fromkeys(texts))
+    base = {} if full else {'include_groups': 'false'}   # sans les groupes de chaque compte, inutiles au tableau (paramètre inconnu : ignoré)
+    def refused(bad):
+        print(f"Recherche impossible : {safe_text(bad[1])}{' (droits du jeton ?)' if bad[0] in (401, 403) else ''}", file=sys.stderr)
+        sys.exit(5)
+    unstable = []   # lectures dont la liste a changé pendant la lecture, même après une relecture
+    pool, bad, why, state = _read_listing(cfg, base, stop_above=USERS_SCAN_MAX)
+    if pool is None:
+        refused(bad)
+    if why:
+        unstable.append(why)
+    if state.get('over'):
+        count = state.get('count')
+        # `count` absent : la lecture a continué en comptant, et n'a basculé qu'en dépassant réellement le seuil
+        size = f"{count} comptes (plus de {USERS_SCAN_MAX})" if count is not None else f"plus de {USERS_SCAN_MAX} comptes lus (nombre annoncé absent)"
+        print(f"Avertissement : {size} : "
+              "recherche faite par le serveur sur le texte saisi et sur ce texte sans accents ; "
+              "un compte dont les accents sont autres que ceux-là peut manquer", file=sys.stderr)
+        queries = []   # termes serveur (jamais vides : parse_search_text refuse les textes sans terme exploitable)
+        for text in texts:
+            for variant in (text, _strip_marks(text)):
+                term = _search_term(variant)
+                if not term.strip():
+                    print(f"Texte de recherche sans terme exploitable par le serveur : {safe_text(text)!r}", file=sys.stderr)
+                    return 2
+                if term not in queries:
+                    queries.append(term)
+        pool = []
+        for term in queries:
+            users, bad, why, _ = _read_listing(cfg, {**base, 'search': term})
+            if users is None:
+                refused(bad)
+            if why:
+                unstable.append(f"recherche « {safe_text(term)} » : {why}")
+            pool += users
+    needles = [fold_text(text) for text in texts]
+    found = {}
+    for user in pool:
+        if _account_text_match(user, needles):
+            found.setdefault(_account_key(user), user)
+    accounts = sorted(found.values(), key=lambda u: ((as_text(u.get('username')) or '').casefold(), as_text(u.get('username')) or '', str(u.get('pk'))))
+    def unstable_warning():
+        if unstable:
+            print("Avertissement : lecture de la liste des comptes incohérente avec le nombre annoncé (annuaire modifié pendant la lecture, "
+                  f"ou pagination défaillante), même après une relecture ({'; '.join(unstable)}) : un compte existant peut manquer au résultat (code 1)", file=sys.stderr)
+        return 1 if unstable else 0
+    if not accounts:
+        print(f"Aucun utilisateur ne correspond à : {', '.join(texts)}", file=sys.stderr)
+        unstable_warning()
+        return 1
+    if limit:
+        accounts = accounts[:limit]
+    rows = [tuple(safe_text(c) for c in (as_text(u.get('username')) or '-', as_text(u.get('name')) or '-', as_text(u.get('email')) or '-',
+             _yes_no(u.get('is_active')), _yes_no(u.get('is_superuser')),
+             _fmt_when(u.get('last_login')) or '-', f"#{u.get('pk')}")) for u in accounts]
+    print_table(('LOGIN', 'NOM', 'EMAIL', 'ACTIF', 'SUPER', 'DERNIER LOGIN', 'PK'), rows)
+    if full:
+        print(json.dumps(accounts, indent=2))
+    return unstable_warning()
+
+def resolve_account(cfg, target):
+    """Compte d'un argument de `user` : (compte dict, None) ou (None, message). `#pk`, login exact puis sans
+    casse (find_user) ; un argument avec `@` sans compte de ce login est cherché par email, sans casse (plusieurs
+    comptes : refus qui les liste, comme find_user pour les logins ; l'email n'est pas unique dans Authentik).
+    Lecture ou recherche refusée (401/403) : message avec « droits du jeton ? ». Le message est sans
+    caractère de contrôle (safe_text). La recherche `search` déjà faite par find_user n'est pas refaite."""
+    def hint(err):
+        return safe_text(f"{err} (droits du jeton ?)" if re.search(r'HTTP 40[13] ', err) else err)
+    pool = []
+    user, err = find_user(cfg, target, search_pool=pool)
+    if user is not None:
+        return user, None
+    if err != "utilisateur introuvable" or '@' not in target:
+        return None, hint(err)
+    if pool and _search_term(target) == target:
+        users = pool[-1]   # même requête que celle de find_user
+    else:
+        users, bad = _read_pages(cfg, cfg.query_users, {'search': _search_term(target)}, "recherche d'utilisateur")
+        if users is None:
+            return None, hint(f"recherche impossible : {bad[1]}")
+    wanted = target.casefold()
+    found = {}
+    for u in users:
+        if (as_text(u.get('email')) or '').casefold() == wanted:
+            found.setdefault(_account_key(u), u)
+    if len(found) == 1:
+        return next(iter(found.values())), None
+    if found:
+        names = ', '.join(f"{u.get('username')} (#{u.get('pk')})" for u in found.values())
+        return None, safe_text(f"plusieurs utilisateurs ont cet email : {names} ; préciser par login ou #pk")
+    return None, "utilisateur introuvable"
+
+def _account_groups(cfg, user):
+    """Groupes du compte : (texte affiché ou None si le serveur n'en dit rien, compte éventuellement complété
+    de groups_obj). `groups_obj` (noms) vient avec le compte ; absent alors que `groups` (identifiants) est
+    non vide : UNE relecture de users/<pk>/ ; toujours absent : le nombre de groupes, noms illisibles."""
+    objs = user.get('groups_obj')
+    pk = user.get('pk')
+    if not isinstance(objs, list):
+        ids = user.get('groups')
+        if not isinstance(ids, list):
+            return None, user
+        if not ids:
+            return 'aucun', user
+        if pk is not None and re.fullmatch(r'[0-9]+', str(pk)):
+            r = api_request(cfg, 'GET', f"{cfg.query_users}{pk}/", step="lecture des groupes")
+            try:
+                again = r.json() if r.status_code == 200 else None
+            except ValueError:
+                again = None
+            if isinstance(again, dict) and isinstance(again.get('groups_obj'), list):
+                user = {**user, 'groups_obj': again['groups_obj']}
+                objs = user['groups_obj']
+        if not isinstance(objs, list):
+            return f"{len(ids)} groupe(s) (noms illisibles)", user
+    names = sorted({as_text(g.get('name')) or as_text(g.get('pk')) or '?' for g in objs if isinstance(g, dict)}, key=lambda n: (n.casefold(), n))
+    return (', '.join(names) if names else 'aucun'), user
+
+def _account_sources(cfg, pk, login):
+    """Sources liées au compte (connexions de source), texte `<source> (<identifiant>)` chacune, ou None si
+    illisibles (HTTP ≠ 200, forme inattendue : la ligne est simplement omise). Le serveur filtre par `user` ;
+    la vérification locale par pk écarte ce qu'il renverrait en trop (filtre ignoré). Lecture bornée à
+    USER_SOURCES_MAX_PAGES pages : borne atteinte = avertissement sur stderr (liste possiblement incomplète ;
+    pas un échec, comme une liste illisible)."""
+    if pk is None or not re.fullmatch(r'[0-9]+', str(pk)):
+        return None
+    state = {}
+    conns, bad = _read_pages(cfg, f"{cfg.query_sources}user_connections/all/", {'user': pk}, "lecture des sources liées", USER_SOURCES_MAX_PAGES, state=state)
+    if conns is None:
+        return None
+    if state.get('truncated'):
+        print(f"Avertissement : sources liées de {safe_text(login)} : lecture arrêtée après {USER_SOURCES_MAX_PAGES} pages, liste possiblement incomplète", file=sys.stderr)
+    out = []
+    for c in conns:
+        if str(c.get('user')) != str(pk):
+            continue
+        obj = c.get('source_obj') if isinstance(c.get('source_obj'), dict) else {}
+        name = as_text(obj.get('name')) or as_text(obj.get('slug')) or as_text(c.get('source')) or '?'
+        ident = as_text(c.get('identifier'))
+        out.append(f"{name} ({ident})" if ident else name)
+    return out
+
+def _event_user_matches(event, pk, username):
+    """Vrai si l'utilisateur de l'événement est ce compte : même pk ; sans pk d'un côté ou de l'autre, même login (casse comprise)."""
+    user = event.get('user')
+    if not isinstance(user, dict):
+        return False
+    epk = user.get('pk')
+    if pk is not None and epk is not None:
+        return str(epk) == str(pk)
+    return username is not None and as_text(user.get('username')) == username
+
+def _scan_events(cfg, params, accept, want):
+    """Événements (ordre -created) acceptés par `accept`, `want` au plus : la lecture s'arrête dès le dernier
+    (aucune page lue pour rien), ou après USER_EVENTS_MAX_PAGES pages. Rend (événements, tronqué, motif,
+    limite) : tronqué = bornée par les pages avec moins de `want` trouvés ; motif = texte de l'échec d'une
+    page illisible (ce qui précède est gardé) ; limite = (date, texte) du plus ancien événement LU du flux,
+    accepté ou non (le flux est trié du plus récent au plus ancien : il est complet depuis cette date),
+    None si aucun événement daté n'a été lu. Erreur réseau : code 3."""
+    found, seen, page, tried = [], set(), 1, set()
+    sparams = {'page_size': cfg.page_size} if cfg.page_size > 0 else {}
+    oldest = None
+    while page and page not in tried:
+        if len(tried) >= USER_EVENTS_MAX_PAGES:
+            return found, True, None, oldest
+        tried.add(page)
+        r = api_request(cfg, 'GET', cfg.query_event, params={**params, **sparams, 'page': page}, step="lecture des événements")
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except ValueError:
+                pass
+        lp = list_page(data)
+        if lp is None:
+            return found, False, f"HTTP {r.status_code} {r.reason}", oldest
+        for event in lp[0]:
+            when = parse_created(event.get('created'))
+            if when is not None and (oldest is None or when < oldest[0]):
+                oldest = (when, when.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))
+            if already_seen(seen, event) or not accept(event):
+                continue
+            found.append(event)
+            if len(found) >= want:
+                return found, False, None, oldest
+        page = lp[1]
+    return found, False, None, oldest
+
+def account_events(cfg, user, n, accounts=None):
+    """Les n derniers événements du compte (login, logout, login_failed), du plus récent au plus ancien :
+    (événements, notes, motifs d'échec : liste vide si tout est lu, échecs non rattachés : True si des noms
+    saisis qui pouvaient désigner ce compte n'ont pas pu être résolus). Deux flux, chacun lu jusqu'à n trouvés puis fusionnés :
+     - login et logout : le serveur filtre par `username` (login actuel, casse comprise : un compte renommé
+       perd ses anciens événements) ; vérification locale par pk ;
+     - login_failed : pas de filtre serveur possible (l'événement porte l'utilisateur anonyme et le nom
+       SAISI dans context.username ; le flux est lu en entier, du plus récent au plus ancien). Rattachement
+       IDENTIQUE à celui de `-e`/`-E` de last-authentik : le nom saisi est résolu en un compte par
+       AttemptedAccounts/_account_match (login exact, sinon login sans casse, sinon email sans casse ; plusieurs
+       comptes au même niveau = ambigu = aucun compte) et l'échec n'est gardé que si ce compte est celui de la
+       fiche. Seuls les noms saisis qui peuvent désigner ce compte (même login sans casse, ou même email avec
+       un `@`) sont résolus : condition nécessaire des trois niveaux, qui borne le nombre de résolutions
+       (une par variante de casse du login, pas une par nom saisi par un attaquant). accounts : instance
+       AttemptedAccounts partagée entre les fiches d'une commande (annuaire lu une fois).
+    Chaque flux est borné à USER_EVENTS_MAX_PAGES pages : un compte sans événement ne fait pas lire tout
+    l'historique. Un flux borné ou illisible n'est connu que depuis son plus ancien événement lu : une note
+    propre à ce flux dit depuis quand il est vérifié (« échecs vérifiés seulement depuis le … », ou « non lus »
+    s'il est illisible dès la 1re page). La borne est PROPRE à chaque flux : la liste fusionnée n'est pas
+    coupée (les login/logout d'un compte restent visibles même si le flux des échecs, sans filtre serveur
+    et dominé par le bruit d'autres comptes, n'a pu être lu que sur quelques minutes)."""
+    pk, username, email = user.get('pk'), as_text(user.get('username')), as_text(user.get('email'))
+    if accounts is None:
+        accounts = AttemptedAccounts(cfg, Filters(), False, "échecs de connexion non rattachés à leur compte, non montrés")
+    lows = {username.lower()} if username else set()
+    mails = {email.lower()} if email else set()
+    unattached = set()   # noms saisis qui pouvaient désigner ce compte et dont la résolution a échoué (liste des comptes illisible)
+    def named(event):
+        name = attempted_name(event)
+        if name is None or not (name.lower() in lows or ('@' in name and name.lower() in mails)):
+            return False   # ne peut pas désigner ce compte : aucune résolution
+        resolved = accounts.user_of([event], 0)
+        if name in accounts.unreadable:
+            unattached.add(name)
+        if resolved is None:
+            return False
+        if pk is not None and resolved.get('pk') is not None:
+            return str(resolved['pk']) == str(pk)
+        return as_text(resolved.get('username')) == username
+    streams = [   # (nom du flux dans les notes, ce qu'il contient, paramètres, filtre local)
+        ("login/logout", "login/logout", {'ordering': '-created', 'action': 'log', 'actions': ['login', 'logout'], **({'username': username} if username else {})},
+         lambda e: (as_text(e.get('action')) or '').lower() in ('login', 'logout') and _event_user_matches(e, pk, username)),
+        ("échecs de connexion", "échecs", {'ordering': '-created', 'action': 'login_failed'},
+         lambda e: (as_text(e.get('action')) or '').lower() == 'login_failed' and named(e)),
+    ]
+    events, notes, incomplete = [], [], []
+    for label, what, params, accept in streams:
+        found, truncated, why, oldest = _scan_events(cfg, params, accept, n)
+        events += found
+        if why is not None:
+            incomplete.append(why)
+        if why is None and not truncated:
+            continue
+        checked = f"{what} vérifiés seulement depuis le {oldest[1]} (UTC)" if oldest is not None else f"{what} non lus"
+        if why is not None:
+            notes.append(f"{label} illisibles : {why} ; {checked}")
+        else:
+            notes.append(f"{label} : lecture arrêtée après {USER_EVENTS_MAX_PAGES} pages ; {checked} (des {what} plus anciens peuvent exister)")
+    if unattached:
+        notes.append(f"échecs de connexion : liste des comptes illisible, {len(unattached)} nom(s) saisi(s) non rattaché(s) à un compte : "
+                     "échecs possiblement manquants")
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    events.sort(key=lambda e: parse_created(e.get('created')) or oldest, reverse=True)
+    return events[:n], notes, incomplete, bool(unattached)
+
+def user_event_lines(events):
+    """Lignes des événements de la fiche d'un compte : date (UTC, comme `sessions`), action, IP, brand,
+    localisation (event_geo, celle de last-authentik), pk de l'événement ; pour un échec, le nom saisi.
+    Colonnes IP, brand et localisation alignées sur la plus longue valeur (rien de tronqué : une IPv6 ou un brand
+    long resterait lisible)."""
+    rows = [tuple(safe_text(c) if c is not None else None for c in
+                  (_fmt_when(e.get('created')), as_text(e.get('action')) or '', as_text(e.get('client_ip')) or 'None',
+                   event_brand(e), event_geo(e), f"({e.get('pk', '')})", attempted_name(e) if (as_text(e.get('action')) or '').lower() == 'login_failed' else None))
+            for e in events]
+    width = [max([len(r[i]) for r in rows] + [1]) for i in range(6)]
+    lines = []
+    for r in rows:
+        line = '  '.join(f"{r[i]:{width[i]}}" for i in range(6))
+        lines.append(f"{line}  saisi : {r[6]}" if r[6] else line.rstrip())
+    return lines
+
+def account_details(user, groups, sources, now):
+    """Lignes (clé, valeur) de la fiche d'un compte, dans cet ordre ; un champ absent, null ou vide est omis.
+    Les valeurs sont sans caractère de contrôle (safe_text)."""
+    def when(text):
+        text = as_text(text)
+        used = parse_created(text)
+        return f"{text}  (il y a {human_duration((now - used).total_seconds())})" if used is not None and used <= now else text
+    attrs = user.get('attributes')
+    rows = [('pk', user.get('pk')), ('login', as_text(user.get('username'))), ('nom', as_text(user.get('name'))),
+            ('email', as_text(user.get('email'))), ('actif', _yes_no(user.get('is_active'), None)),
+            ('type', as_text(user.get('type'))), ('superutilisateur', _yes_no(user.get('is_superuser'), None)),
+            ('groupes', groups), ('créé le', when(user.get('date_joined'))), ('dernier login', when(user.get('last_login'))),
+            ('changement de mot de passe', when(user.get('password_change_date'))), ('chemin', as_text(user.get('path'))),
+            ('uuid', as_text(user.get('uuid'))),
+            ('attributs', ', '.join(sorted(str(k) for k in attrs)) if isinstance(attrs, dict) and attrs else None),
+            ('sources liées', ', '.join(sources) if sources else None)]
+    return [(key, safe_text(value)) for key, value in rows if value not in (None, '')]
+
+def show_accounts(cfg, targets, events=USER_EVENTS_DEFAULT, full=False):
+    """`user` : une fiche par compte (arguments : login, email ou #pk ; un même compte donné deux fois n'est
+    montré qu'une fois), séparées par une ligne vide : champs du compte, ses sessions actives (même critère que
+    `sessions` et `disable-user`, ligne de `sessions`) et ses `events` derniers événements (0 = aucun, sans
+    requête). Chaque fiche est entièrement lue avant d'être écrite (une erreur réseau, code 3, n'en laisse pas
+    une moitié). full : le JSON {user, sessions, events, sources, events_notes} suit la fiche (notes de limite des
+    événements, comme à l'écran). Rend le nombre d'échecs :
+    argument introuvable, ambigu ou illisible, ou fiche incomplète (sessions ou événements illisibles, ou
+    échecs de connexion non rattachés faute de pouvoir lire la liste des comptes : avertissement sur stderr,
+    la partie lisible est montrée). hideuser non appliqué."""
+    warn_not_superuser(cfg, consequence="Authentik peut ne renvoyer que son propre compte et ses propres sessions ; fiche possiblement incomplète")
+    failed, shown, seen = 0, 0, set()
+    sessions_all = []   # une seule lecture des sessions pour toute la commande ([None] : illisibles)
+    attempted = AttemptedAccounts(cfg, Filters(), False, "échecs de connexion non rattachés à leur compte, non montrés")   # annuaire partagé entre les fiches
+    for target in dict.fromkeys(targets):
+        user, err = resolve_account(cfg, target)
+        if user is None:
+            print(f"{safe_text(target)} : {safe_text(err)}", file=sys.stderr)
+            failed += 1
+            continue
+        key = _account_key(user)
+        if key in seen:
+            continue
+        seen.add(key)
+        pk, login = user.get('pk'), safe_text(as_text(user.get('username')) or f"#{user.get('pk')}")
+        groups, user = _account_groups(cfg, user)
+        sources = _account_sources(cfg, pk, login)
+        if not sessions_all:
+            sessions_all.append(fetch_sessions(cfg, soft=True))
+        mine = None if sessions_all[0] is None else active_sessions(sessions_all[0], pk)
+        incomplete = False
+        if mine is None:
+            print(f"Avertissement : sessions illisibles via {cfg.query_authsess} (droits du jeton ?), sessions de {login} non affichées", file=sys.stderr)
+            incomplete = True
+        found, notes = None, []
+        if events > 0:
+            found, notes, why, unattached = account_events(cfg, user, events, attempted)
+            if why:
+                why = list(dict.fromkeys(why))   # le même motif (un 403 par flux) n'est dit qu'une fois
+                hint = " (droits du jeton ?)" if any(w.startswith(('HTTP 401', 'HTTP 403')) for w in why) else ""
+                print(f"Avertissement : événements de {login} incomplets via {cfg.query_event} : {safe_text('; '.join(why))}{hint}", file=sys.stderr)
+                incomplete = True
+            if unattached:
+                print(f"Avertissement : fiche de {login} incomplète : échecs de connexion non rattachés à leur compte "
+                      f"(liste des comptes illisible via {cfg.query_users}), échecs non montrés", file=sys.stderr)
+                incomplete = True
+        failed += incomplete
+        # écriture (la lecture est finie)
+        if shown:
+            print()
+        shown += 1
+        for name, value in account_details(user, groups, sources, datetime.now(timezone.utc)):
+            print(f"{name:26} : {value}")
+        if mine is None:
+            print(f"{'sessions':26} : illisibles")
+        elif not mine:
+            print(f"{'sessions':26} : aucune session active")
+        else:
+            print(f"{'sessions':26} : {len(mine)} active(s)")
+            for sess in mine:
+                print('  ' + safe_text(session_line(sess, login, as_text(sess.get('last_ip')) or 'None')))
+        if found is not None:
+            what = f"{len(found)} dernier(s) (connexions, déconnexions, échecs ; {events} au plus)" if found else "aucun événement trouvé"
+            print(f"{'événements':26} : {what}")
+            for line in user_event_lines(found):
+                print('  ' + line)
+            for note in notes:
+                print(f"  ({safe_text(note)})")
+        if full:
+            print(json.dumps({'user': user, 'sessions': mine, 'events': found, 'sources': sources, 'events_notes': notes if found is not None else None}, indent=2))
+    return failed
