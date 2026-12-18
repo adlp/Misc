@@ -51,8 +51,8 @@ function roundTrip(name,st){
   const u=routePath(st);
   const url=new URL(u,'https://h');
   const p=parseRoute(url.pathname,url.search);
-  eq(name+' ['+u+']',{view:p.view,nick:p.nick,path:p.path,archive:p.archive,changes:p.changes??null},
-     {view:st.view,nick:st.nick,path:st.path,archive:st.archive,changes:st.changes??null});
+  eq(name+' ['+u+']',{view:p.view,nick:p.nick,depot:p.depot,path:p.path,archive:p.archive,changes:p.changes??null},
+     {view:st.view,nick:st.nick,depot:st.depot,path:st.path,archive:st.archive,changes:st.changes??null});
 }
 
 // État -> adresse
@@ -89,9 +89,18 @@ eq('changements prioritaires sur archive',parseRoute('/explorer/srv','?archive=x
 eq('changements : une seule borne ignorée',parseRoute('/explorer/srv','?depuis=a').changes,null);
 eq('nick avec / relu',parseRoute('/serveur/a%2Fb',''),{view:'view-detail',nick:'a/b'});
 
+// Page Dépôt (UI 1.35.0, story 123b) : id = repo_key dans l'adresse, champ `depot` (jamais `nick` : applyRoute ne le contrôle pas comme un nick)
+const RK='0123456789abcdef01234567';
+eq('dépôt : adresse',routePath({view:'view-depot',depot:RK}),'/depot/'+RK);
+eq('dépôt : lecture',parseRoute('/depot/'+RK,''),{view:'view-depot',depot:RK});
+eq('dépôt : jamais de champ nick',Object.keys(parseRoute('/depot/'+RK,'')).includes('nick'),false);
+roundTrip('dépôt',{view:'view-depot',depot:RK});
+roundTrip('dépôt : id encodé',{view:'view-depot',depot:'a b/c?#é%'});
+eq('titre dépôt',pageTitle({view:'view-depot',depot:RK}),'📦 Dépôt 01234567'+' — borgHelperWWW');
+
 // Adresses invalides -> liste (l'UI remplace l'adresse par /)
 for(const bad of ['/xyz','/explorer','/explorer/','/serveur','/serveur/a/b','/historique',
-                  '/historique/a/b','/notifications/x','/%E0%A4%A'])
+                  '/historique/a/b','/notifications/x','/%E0%A4%A','/depot','/depot/','/depot/a/b','/depot/%E0%A4%A'])
   eq('invalide '+bad,parseRoute(bad,''),{view:'view-machines',invalid:true});
 
 // Aller-retour d'encodage (espace, é, #, ?, &, =, %)
@@ -500,7 +509,7 @@ async ${grab('probePullNicks')}
   const om=new Function('env',`let currentNick=null, currentActionId='x';
     const document={getElementById:id=>env.els[id]||(env.els[id]={textContent:'',innerHTML:'',value:''})};
     const plainDbBadge=()=>'', stateBadges=()=>'', getPassphrase=()=>'', updateDetailPassStatus=()=>{}, renderActionList=()=>{},
-          showView=v=>{ env.view=v; }, probePullNicks=(...a)=>{ env.probes.push(a); };
+          showView=v=>{ env.view=v; }, probePullNicks=(...a)=>{ env.probes.push(a); }, syncDepotLinks=()=>{};
     ${grab('openMachine')}
     return openMachine;`);
   const omEnv={els:{},probes:[]}; om(omEnv)('srv-x');
@@ -529,11 +538,13 @@ async ${grab('probePullNicks')}
     const document={getElementById:id=>dom.byId(id),querySelectorAll:()=>[],
       createElement:()=>{ const el={set innerHTML(h){ this._h=h; this.firstElementChild={html:h,querySelector:()=>'panel',closest:()=>null}; }}; return el; }};
     let myAccess=null, currentNick=null, currentActionId=null, allowDestructive=true, restoreEnabled=true, machineCardsByNick={}, machineCardLabels={};
-    let allowDownloads=true, API_PREFIX='/api', pushInfo=null;
+    let allowDownloads=true, API_PREFIX='/api', pushInfo=null, depotAvail=true;
+    const versionAtLeast=()=>true;   // UI 1.35.0 (story 123b) : testée à part
     const fetch=async()=>({ok:true,json:async()=>hooks.version}), applyBadges=()=>{}, updateNotifBtn=()=>{};
     const SPINNER='…';
     const getPassphrase=()=>'', apiCall=async(m,p,q)=>{ hooks.sent.push([m,p,q]); return hooks.front(); };
     const addFrontPoll=n=>{ hooks.polled.push(n); };   // UI 1.30.0 (story 104d) : relecture des cartes en recalcul, testée à part
+    const syncDepotLinks=()=>{};   // UI 1.35.0 (story 123b) : liens « 📦 Dépôt » des cartes, testés à part
     const bkpProbe=hooks.probe, pendingBkp={};   // UI 1.34.0 : stateBadges lit pendingBkp (« Prune à suivre »)
     ${grab('escapeHtml')}
 ${grab('escapeAttr')}
@@ -1473,7 +1484,7 @@ async ${grab('loadHistoryFull')}
     const b=new Function('bd','hooks',`
       const document={getElementById:id=>bd.byId(id)};
       let myAccess=null, currentViewId='', currentNick=null, allowDestructive=false, allowDownloads=true, restoreEnabled=true, API_PREFIX='/api', pushInfo=null;
-      let http10=false;
+      let http10=false, depotAvail=true; const versionAtLeast=()=>true;   // UI 1.35.0 (story 123b) : testés à part
       const fetch=async()=>({ok:true,json:async()=>hooks.v}), updateNotifBtn=()=>{}, opAllowed=()=>true;
       ${grabLine('LEVEL_RANK')}
 ${grab('applyBadges')}
@@ -1621,6 +1632,7 @@ async ${grab('downloadViaFetch')}
     ${fpc} let frontPoll=null;   // UI 1.30.0 (story 104d) : relecture des cartes en recalcul, horloge simulée ; constantes LUES dans la source (jamais recopiées dans le harnais)
     const uiNow=()=>h.clock.now, uiLater=(fn,ms)=>h.clock.add(fn,ms), uiCancel=t=>h.clock.cancel(t);
     let myAccess=null, machinesLoadSeq=0, machineCardsByNick={}, machineCardLabels={}, notifServer=null, accessError='', machinesLoading=false;
+    const syncDepotLinks=()=>{};   // UI 1.35.0 (story 123b) : liens « 📦 Dépôt » des cartes, testés à part
     const machinesReloadAfter=new Set();
     const localStorage=h.localStorage; ${ls}
     const loadMyAccess=async()=>{ h.fetched=(h.fetched||0)+1; myAccess=h.access; accessError=h.accessErr||''; if(accessError) h.dom.byId('machinesError').textContent=accessError; return h.access; };   // comme le vrai : message écrit dans la page   // UI 1.29.0 : /access relus comptés
@@ -1811,7 +1823,7 @@ async ${grab('downloadViaFetch')}
     const vm=src.indexOf('<section id="view-machines"'), sc=src.indexOf('id="storageCard"'), sv=src.indexOf('<h2 style="margin:0">Serveurs</h2>');
     eq('Stockages : bloc dans la vue des serveurs, au-dessus de la liste (masqué au départ)',
        [vm>0 && vm<sc && sc<sv,/<div class="card" id="storageCard" hidden>/.test(src)],[true,true]);
-    const sh=new Function(grab('escapeHtml')+'\n'+grab('escapeAttr')+'\n'+grab('_fmtBytes')+'\n'+grab('storageSpaceHtml')+'\n'+grab('storageHtml')+'\nreturn storageHtml;')();
+    const sh=new Function(grab('escapeHtml')+'\n'+grab('escapeAttr')+'\n'+grab('_fmtBytes')+'\n'+grab('storageSpaceHtml')+'\n'+grab('depotLinkHtml')+'\n'+grab('storageHtml')+'\nreturn storageHtml;')();
     const text=h=>h.replace(/<br>/g,' | ').replace(/<\/tr>/g,' ¶ ').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
     const D={borghelper_version:'1.0.208',errors:{'web:x':'BORG_REPO absent du rc'},storages:[
       {storage:'backup@nas',nicks:['web:a','web:b','mail:c'],size:1440,growth:340,growth_per_month:115,first_at:'2026-01-01 00:00:00',
@@ -1891,7 +1903,10 @@ ${grab('escapeAttr')}
 ${grab('respError')}
 ${grab('_fmtBytes')}
 ${grab('storageSpaceHtml')}
+${grab('depotLinkHtml')}
+${grab('depotKeysByNick')}
 ${grab('storageHtml')}
+      const syncDepotLinks=()=>{ sdom.synced=(sdom.synced||0)+1; }; let storageRepoKeys={}; sdom.keys=()=>storageRepoKeys;
       let storageLoadSeq=0;
 async ${grab('loadStorage')}
       return loadStorage;`)(sdom,shk);
@@ -2328,6 +2343,135 @@ async ${grab('loadStorage')}
     eq('runAction : bloc resultCli rempli par restoreCliHtml(r.cli), masqué sans r.cli',
        [ra.includes("cliBox.hidden=!r.cli"),ra.includes("r.cli?restoreCliHtml(r.cli):''"),src.includes('<div id="resultCli" hidden></div>')],[true,true,true]);
   }catch(e){ eq('restoreCliHtml : rendu sans exception',String(e&&e.stack||e),''); }
+  // UI 1.35.0 (borgHelperWWW 1.43.0, story 123b) : page Dépôt — tableau (tri au clic, aria-sort), pagination, filtre, « sans nick » réservé à l'admin,
+  // ligne « base chiffrée », tout texte du serveur échappé, liens (Stockages, cartes, page d'un nick)
+  try{
+    const F=new Function([grab('escapeHtml'),grab('escapeAttr'),grab('_fmtBytes'),grab('_fmtDuration'),grab('fmtUtc'),grab('versionAtLeast'),grab('depotLinkHtml'),
+      grab('depotKeysByNick'),grab('depotCols'),grab('depotNextSort'),grab('depotDate'),grab('depotRowHtml'),grab('depotTableHtml'),grab('depotPagerHtml'),
+      grab('depotFilterHtml'),grab('depotPruneText'),grab('depotBkpText'),grab('depotSpaceText'),grab('depotHeaderHtml'),grab('depotLegendHtml'),
+      'let depotAvail=true; return {depotLinkHtml,depotKeysByNick,depotNextSort,depotRowHtml,depotTableHtml,depotPagerHtml,depotFilterHtml,depotHeaderHtml,depotPruneText,'
+      +'depotBkpText,versionAtLeast,depotLegendHtml,off:()=>{ depotAvail=false; }};'].join('\n'))();
+    const row=(o)=>Object.assign({archive:'a-1',nicks:['n1'],sans_nick:false,date:'2026-12-01T10:00:00.123456',duration:65,original_size:2000,compressed_size:1000,
+      deduplicated_size:500,dedup_kind:'creation',nfiles:12,files_added:3,files_modified:2,files_removed:1,files_approx:false,comment:'borgHelper run 7',origin:'borgHelper'},o||{});
+    const rh=F.depotRowHtml(row());
+    eq('ligne : valeurs formatées, date sans fuseau, origine et commentaire',
+       [rh.includes('<td>a-1</td><td>n1</td>'),rh.includes('2026-12-01 10:00'),rh.includes('1 min 05 s'),rh.includes('2.00 KB'),rh.includes('500.00 B'),rh.includes('>borgHelper<'),!rh.includes('†')],[true,true,true,true,true,true,true]);
+    const rx=F.depotRowHtml(row({archive:'<img src=x onerror=alert(1)>',comment:'<b>x</b>',nicks:['<i>n</i>','m']}));
+    eq('texte du serveur échappé : nom d\'archive, commentaire, nick (jamais de balise)',[rx.includes('<img'),rx.includes('<b>'),rx.includes('<i>'),rx.includes('&lt;img src=x onerror=alert(1)&gt;'),rx.includes('&lt;b&gt;x&lt;/b&gt;'),rx.includes('&lt;i&gt;n&lt;/i&gt;, m')],[false,false,false,true,true,true]);
+    const rs=F.depotRowHtml(row({archive:'foreign-1',nicks:[],sans_nick:true,duration:null,files_added:null,files_modified:null,files_removed:null,dedup_kind:'today',comment:null,origin:null,nfiles:null}));
+    eq('archive sans nick : libellé dit, durée et fichiers « — », taille unique aujourd\'hui marquée †, commentaire « — »',
+       [rs.includes('sans nick'),rs.includes('depot-sans'),(rs.match(/<td class="num">—<\/td>/g)||[]).length,rs.includes('500.00 B †'),rs.endsWith('<td>—</td><td class="cm">—</td></tr>')],[true,true,5,true,true]);
+    eq('approximation : ~ devant les comptes',F.depotRowHtml(row({files_approx:true})).includes('>~3<'),true);
+    const d0={tri:'date',ordre:'desc',rows:[row(),row({archive:'a-2'})],page:2,pages:3,total:120,per_page:50,nicks:[{nick:'n1',state:'ok'},{nick:'n2',state:'encrypted'}],admin:false};
+    const th=F.depotTableHtml(d0);
+    eq('tableau : 12 colonnes triables (aria-sort sur la colonne courante seulement), Commentaire non triable',
+       [(th.match(/data-tri=/g)||[]).length,(th.match(/aria-sort="descending"/g)||[]).length,(th.match(/aria-sort="none"/g)||[]).length,th.includes('data-tri="date" tabindex="0" role="columnheader" aria-sort="descending"'),th.includes('<th>Commentaire</th>')],[12,1,11,true,true]);
+    eq('tableau : ascendant, vide',[F.depotTableHtml(Object.assign({},d0,{tri:'orig',ordre:'asc'})).includes('data-tri="orig" tabindex="0" role="columnheader" aria-sort="ascending"'),F.depotTableHtml({tri:'date',ordre:'desc',rows:[]}).includes('Aucune archive.')],[true,true]);
+    // tri au clic : même colonne = sens inversé ; autre colonne = sens naturel ; page 1 ; inconnue ignorée
+    const q0={page:3,tri:'date',ordre:'desc',nick:'n1',sans:false};
+    eq('tri : même colonne inversée, retour page 1, filtre gardé',F.depotNextSort(q0,'date'),{page:1,tri:'date',ordre:'asc',nick:'n1',sans:false});
+    eq('tri : autre colonne, sens naturel (texte croissant, nombre décroissant)',[F.depotNextSort(q0,'archive').ordre,F.depotNextSort(q0,'orig').ordre,F.depotNextSort(q0,'nick').ordre],['asc','desc','asc']);
+    eq('tri : colonne inconnue ignorée',F.depotNextSort(q0,'secret'),q0);
+    const pg=F.depotPagerHtml(d0);
+    eq('pagination : page 2/3, 120 archives, précédente et suivante actives ; bornes désactivées',
+       [pg.includes('page 2 / 3 — 120 archives (50 par page)'),(pg.match(/ disabled/g)||[]).length,F.depotPagerHtml(Object.assign({},d0,{page:1})).includes('data-page="0" disabled'),F.depotPagerHtml(Object.assign({},d0,{page:3})).includes('data-page="4" disabled')],[true,0,true,true]);
+    const fl=F.depotFilterHtml(d0,{nick:'n1',sans:false}), fa=F.depotFilterHtml(Object.assign({},d0,{admin:true}),{nick:'',sans:true});
+    eq('filtre : « Tous » et les nicks lisibles dont la base se lit ; « sans nick » pour l\'admin seulement',
+       [fl.includes('<option value="">Tous</option>'),fl.includes('<option value="n1" selected>n1</option>'),fl.includes('n2'),fl.includes('sans nick'),fa.includes('<option value="__sans__" selected>sans nick</option>')],[true,true,false,false,true]);
+    // en-tête : nicks, base chiffrée, fraîcheur, dernier Bkp et dernier Prune (gain) de /access, totaux seulement s'ils sont donnés
+    const acc={nicks:{n1:{bkp_last:{started_at:'2026-12-01 09:00:00',finished_at:'2026-12-01 09:30:00',result:'success'},prune_last:{state:'ok',finished_at:'2026-12-02T03:00:00',gain:3000000}}}};
+    const hd=F.depotHeaderHtml({scanned_at:'2026-12-01 10:00:00',unmeasured:2,archives_total:5,nicks:[{nick:'n1',state:'ok',archives:5,oldest:'2026-11-01T01:00:00',newest:'2026-12-01T10:00:00',original_size:2000,deduplicated_size:0},
+       {nick:'n2',state:'encrypted'},{nick:'<n3>',state:'error',error:'base illisible (détail : journal du serveur)'}]},acc);
+    eq('en-tête : fraîcheur, tailles non mesurées, ligne par nick, base chiffrée, Bkp et Prune de /access, aucun total',
+       [hd.includes('Relevé du dépôt du'),hd.includes('Tailles non encore mesurées : 2 archives'),hd.includes('<td>n1</td><td class="num">5</td><td>2026-11-01 01:00</td><td>2026-12-01 10:00</td>'),
+        hd.includes('<td>2026-12-01 09:30</td>'),hd.includes('2026-12-02 03:00 · gain −3.00 MB'),hd.includes('<em>base chiffrée : passphrase absente du rc</em>'),hd.includes('&lt;n3&gt;'),!hd.includes('<n3>'),!hd.includes('Taille dédupliquée'),!hd.includes('Ratio')],
+       [true,true,true,true,true,true,true,true,true,true]);
+    eq('en-tête : aucun relevé',F.depotHeaderHtml({scanned_at:null,unmeasured:0,nicks:[]},acc).includes('Aucun relevé : il sera fait au prochain Index.'),true);
+    const ht=F.depotHeaderHtml({scanned_at:'2026-12-01 10:00:00',archives_total:7,nicks:[],totals:{oldest:'2026-11-01T01:00:00',newest:'2026-12-01T10:00:00',ratio:3.5,size:5e9,size_measured_at:'2026-12-01 00:00:00',
+       growth_per_month:2e8,space:{free:1e12,size:2e12,pct:50,days_left:300},alert:true}},acc);
+    eq('en-tête avec totaux (lecteur de tous les nicks) : taille dédupliquée, ratio, croissance, place, alerte',
+       [ht.includes('Archives : 7 (de 2026-11-01 01:00 à 2026-12-01 10:00)'),ht.includes('Taille dédupliquée : 5.00 GB (mesurée le 2026-12-01)'),ht.includes('Ratio de déduplication : ×3.5'),
+        ht.includes('Croissance : +200.00 MB/mois'),ht.includes('1.00 TB libres sur 2.00 TB, 50 % occupé, ~300 j restants'),ht.includes('stockage presque plein')],[true,true,true,true,true,true]);
+    eq('dernier Prune : en cours, interrompu, en échec, gain inconnu, aucun ; dernier Bkp en échec',
+       [F.depotPruneText({state:'running'}),F.depotPruneText({state:'interrupted',started_at:'2026-12-01T01:00:00'}),F.depotPruneText({state:'error',finished_at:'2026-12-01T02:00:00'}),
+        F.depotPruneText({state:'ok',finished_at:'2026-12-01T02:00:00',gain:null}),F.depotPruneText(null),F.depotBkpText({started_at:'2026-12-01 09:00:00',result:'error'})],
+       ['en cours','⚠ interrompu (2026-12-01 01:00)','⚠ en échec (2026-12-01 02:00)','2026-12-01 02:00 · gain inconnu','—','2026-12-01 09:00 ⚠']);
+    eq('légende : † et « — » expliqués',[F.depotLegendHtml().includes('†'),F.depotLegendHtml().includes('« — »')],[true,true]);
+    // liens : Stockages (repo_key), cartes et page d'un nick (nick -> repo_key), jamais pour un borgHelper < 1.0.234 ni une clé mal formée
+    const sd={storages:[{repos:[{repo_key:RK,nicks:['a','b']},{nicks:['c']},{repo_key:'zz',nicks:['d']}]}]};
+    eq('nick -> repo_key de /storage',F.depotKeysByNick(sd),{a:RK,b:RK,d:'zz'});
+    const lk=F.depotLinkHtml(RK);
+    eq('lien « 📦 Dépôt » : adresse /depot/<id>, data-depot, jamais pour une clé mal formée ou absente',[lk.includes('href="/depot/'+RK+'"'),lk.includes('data-depot="'+RK+'"'),F.depotLinkHtml('zz'),F.depotLinkHtml(undefined),F.depotLinkHtml('<x>'+RK.slice(3))],[true,true,'','','']);
+    F.off(); eq('borgHelper < 1.0.234 : lien absent',F.depotLinkHtml(RK),'');
+    eq('versionAtLeast : 1.0.234 oui, 1.0.233 non, 1.1.0 oui, 2.0.0 oui, 0.9.9 non, illisible oui (la page dit « non disponible » si besoin)',
+       [F.versionAtLeast('1.0.234',[1,0,234]),F.versionAtLeast('1.0.233',[1,0,234]),F.versionAtLeast('1.1.0',[1,0,234]),F.versionAtLeast('2.0.0',[1,0,234]),F.versionAtLeast('0.9.9',[1,0,234]),F.versionAtLeast('abc',[1,0,234]),F.versionAtLeast('1.0.234rc1',[1,0,234])],
+       [true,false,true,true,false,true,true]);
+    // storageHtml : le lien de chaque dépôt (repo_key)
+    const shl=new Function([grab('escapeHtml'),grab('escapeAttr'),grab('_fmtBytes'),grab('storageSpaceHtml'),grab('depotLinkHtml'),grab('storageHtml'),'return storageHtml;'].join('\n'))();
+    const shh=shl({storages:[{storage:'s',repos:[{repo:'/r',repo_id:'x',repo_key:RK,nicks:['a'],size:1},{repo:'/q',repo_id:'y',nicks:['b'],size:2}],errors:{}}],errors:{}});
+    eq('Stockages : un lien par dépôt qui a un repo_key',[(shh.match(/class="depot-link"/g)||[]).length,shh.includes('href="/depot/'+RK+'"')],[1,true]);
+    // routage et chargement : apiCall /repo, 404 = même message pour inconnu et hors droits, 501 = borgHelper trop ancien, texte échappé
+    const dd={els:{},byId(id){ return this.els[id]||(this.els[id]={textContent:'',innerHTML:''}); }}; const sent=[]; const hk={resp:null};
+    const L=new Function('dd','sent','hk',`const document={getElementById:id=>dd.byId(id)}; const SPINNER='…'; let myAccess={nicks:{}}, currentDepot='${RK}', depotLoadSeq=0;
+      let depotQ={page:1,tri:'date',ordre:'desc',nick:'',sans:false};
+      const apiCall=async(m,p,q)=>{ sent.push([m,p,q]); return hk.resp; };
+      ${grab('escapeHtml')}\n${grab('escapeAttr')}\n${grab('respError')}\n${grab('_fmtBytes')}\n${grab('_fmtDuration')}\n${grab('fmtUtc')}\n${grab('depotCols')}\n${grab('depotDate')}\n${grab('depotRowHtml')}\n${grab('depotTableHtml')}
+      ${grab('depotPagerHtml')}\n${grab('depotFilterHtml')}\n${grab('depotPruneText')}\n${grab('depotBkpText')}\n${grab('depotSpaceText')}\n${grab('depotHeaderHtml')}\n${grab('depotLegendHtml')}
+      async ${grab('loadDepot')}
+      return {loadDepot,q:()=>depotQ,setQ:v=>{ depotQ=v; }};`)(dd,sent,hk);
+    const ok={exitcode:0,stderr:'',stdout:JSON.stringify({scanned_at:'2026-12-01 10:00:00',unmeasured:0,archives_total:1,total:1,page:1,pages:1,per_page:50,tri:'date',ordre:'desc',admin:true,
+      nicks:[{nick:'n1',state:'ok',archives:1}],rows:[row({archive:'<script>x</script>'})],errors:{}})};
+    hk.resp=Object.assign({httpStatus:200},ok); await L.loadDepot();
+    const bodyH=dd.byId('depotBody').innerHTML;
+    eq('chargement : GET /repo avec id, page, tri, ordre (aucun filtre) ; en-tête, tableau, pagination ; nom d\'archive échappé',
+       [sent[0],bodyH.includes('depot-table'),bodyH.includes('depot-pager'),bodyH.includes('&lt;script&gt;x&lt;/script&gt;'),bodyH.includes('<script>')],
+       [['GET','/repo',{id:RK,page:1,tri:'date',ordre:'desc',nick:undefined,sans_nick:undefined}],true,true,true,false]);
+    L.setQ({page:2,tri:'orig',ordre:'asc',nick:'n1',sans:false}); await L.loadDepot();
+    eq('chargement avec filtre : nick et page transmis',sent[1][2],{id:RK,page:2,tri:'orig',ordre:'asc',nick:'n1',sans_nick:undefined});
+    L.setQ({page:1,tri:'date',ordre:'desc',nick:'',sans:true}); await L.loadDepot();
+    eq('chargement « sans nick » : sans_nick=true',sent[2][2].sans_nick,'true');
+    // filtre devenu sans objet (nick plus lisible) ou « sans nick » sans être admin : filtre vidé, rechargé UNE fois
+    const n0=sent.length; hk.resp=Object.assign({httpStatus:200},ok); L.setQ({page:3,tri:'date',ordre:'desc',nick:'parti',sans:false}); await L.loadDepot();
+    eq('filtre sur un nick qui n\'est plus « ok » : rechargé une fois sans filtre, page 1',[sent.length-n0,(sent[n0]||[])[2]&&sent[n0][2].nick,((sent[n0+1]||[])[2]||{}).nick,((sent[n0+1]||[])[2]||{}).page,L.q().nick],[2,'parti',undefined,1,'']);
+    const n1=sent.length; hk.resp=Object.assign({httpStatus:200},ok,{stdout:JSON.stringify(Object.assign(JSON.parse(ok.stdout),{admin:false}))}); L.setQ({page:1,tri:'date',ordre:'desc',nick:'',sans:true}); await L.loadDepot();
+    eq('« sans nick » sans être admin : rechargé une fois sans filtre',[sent.length-n1,((sent[n1+1]||[])[2]||{}).sans_nick,L.q().sans],[2,undefined,false]);
+    hk.resp=Object.assign({httpStatus:200},{exitcode:0,stderr:'',stdout:JSON.stringify({rows:[],total:0,page:1,pages:1,admin:false,nicks:[]})}); const n2=sent.length; L.setQ({page:1,tri:'date',ordre:'desc',nick:'x',sans:false}); await L.loadDepot();
+    eq('filtre inexistant à chaque lecture : une seule relance, jamais de boucle',sent.length-n2,2);
+    hk.resp={httpStatus:404,detail:'Dépôt inconnu ou hors de vos droits'}; await L.loadDepot();
+    eq('404 (inconnu, sans relevé lisible, hors droits : une réponse) : message neutre, page vidée',[dd.byId('depotError').textContent,dd.byId('depotBody').innerHTML],['Dépôt inconnu ou inaccessible avec vos droits.','']);
+    hk.resp={httpStatus:404,detail:'Not Found'}; await L.loadDepot();
+    eq('404 de route (borgHelperWWW ancien) : dit',dd.byId('depotError').textContent,'Page non disponible : borgHelperWWW trop ancien.');
+    hk.resp={httpStatus:501,detail:'non disponible (borgHelper trop ancien)'}; await L.loadDepot();
+    eq('501 : « non disponible (borgHelper trop ancien) », jamais une erreur brute',dd.byId('depotError').textContent,'non disponible (borgHelper trop ancien)');
+    hk.resp={httpStatus:503,detail:'lecture du dépôt impossible (détail : journal du serveur)'}; await L.loadDepot();
+    eq('503 : détail neutre du serveur affiché',dd.byId('depotError').textContent,'Erreur : lecture du dépôt impossible (détail : journal du serveur)');
+    hk.resp=Object.assign({httpStatus:200},ok,{stdout:'pas du json'}); await L.loadDepot();
+    eq('réponse illisible : erreur dite',dd.byId('depotError').textContent.startsWith('Erreur : '),true);
+    hk.resp=Object.assign({httpStatus:200},{exitcode:0,stderr:'',stdout:JSON.stringify({rows:[],total:0,page:1,pages:1,errors:{'*':'lecture du dépôt impossible (détail : journal du serveur)'},nicks:[]})}); await L.loadDepot();
+    eq('erreur partielle (errors[*]) : dite en tête, tableau affiché',[dd.byId('depotError').textContent,dd.byId('depotBody').innerHTML.includes('depot-table')],['⚠ lecture du dépôt impossible (détail : journal du serveur)',true]);
+    // liens des cartes et de la page d'un nick : posés après /storage, retirés si le dépôt n'est plus connu
+    const cards={}; const mkCard=()=>{ const box={children:[],insertBefore(a){ this.children.unshift(a); },}; const el={isConnected:true,_box:box,ex:null,
+        querySelector(sel){ if(sel==='.depot-card-btn') return this.ex; if(sel==='.machine-head > div') return box; return null; }}; return el; };
+    cards.a=mkCard(); cards.b=mkCard(); const dl2={hidden:true,dataset:{},href:''};
+    const SY2=new Function('cards','dl',`const machineCardsByNick=cards; const storageRepoKeys={a:'${RK}'}; let currentNick='a', depotAvail=true;
+      const document={getElementById:id=>id==='detailDepotLink'?dl:null, createElement:()=>({set innerHTML(h){ this.firstElementChild={html:h,classList:{add(){},remove(){}},remove(){}}; }})};
+      ${grab('escapeHtml')}\n${grab('escapeAttr')}\n${grab('depotLinkHtml')}\n${grab('syncDepotLinks')}
+      return {syncDepotLinks,setAvail:v=>{ depotAvail=v; }};`)(cards,dl2);
+    SY2.syncDepotLinks();
+    eq('cartes : lien posé pour le nick dont /storage donne un repo_key, rien pour les autres ; lien de la page du nick',
+       [cards.a._box.children.length,cards.b._box.children.length,cards.a._box.children[0].html.includes('/depot/'+RK),dl2.hidden,dl2.href,dl2.dataset.depot],[1,0,true,false,'/depot/'+RK,RK]);
+    // repo_key changé : le lien posé est refait (jamais l'ancien gardé)
+    const old1={dataset:{depot:'0'.repeat(24)},removed:false,remove(){ this.removed=true; cards.a.ex=null; }}; cards.a.ex=old1; const before=cards.a._box.children.length;
+    SY2.syncDepotLinks();
+    eq('lien de carte d\'un autre repo_key : retiré et refait',[old1.removed,cards.a._box.children.length-before],[true,1]);
+    cards.a.ex={dataset:{depot:RK},remove(){ throw new Error('retiré à tort'); }}; const b2n=cards.a._box.children.length; SY2.syncDepotLinks();
+    eq('lien de carte du bon repo_key : gardé',cards.a._box.children.length,b2n);
+    SY2.setAvail(false); cards.a.ex=null; SY2.syncDepotLinks();
+    eq('borgHelper < 1.0.234 : aucun lien de plus, lien de la page du nick masqué',[cards.a._box.children.length,dl2.hidden],[2,true]);
+    eq('source : vue, route de l\'API, adresse (champ depot), échappement, jamais innerHTML brut d\'un texte du serveur',
+       [/<section id="view-depot" hidden>/.test(src),src.includes("'/repo',{id,page:q.page"),src.includes("case 'view-depot': openDepot(r.depot); break;"),/^<!-- UI_VERSION: 1\.35\.\d+ -->$/m.test(src),
+        /\['view-login','view-machines','view-detail','view-browse','view-history','view-notifications','view-depot'\]/.test(src)],[true,true,true,true,true]);
+  }catch(e){ eq('page Dépôt (story 123b) : rendu sans exception',String(e&&e.stack||e),''); }
   finished=true;
   console.log(fail?fail+' FAIL':'TOUT OK');
   process.exit(fail?1:0);

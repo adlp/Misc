@@ -93,7 +93,7 @@ _bh_prune_rc_problem=getattr(_bhmod_125c,'_prune_rc_problem',None)
 # Version de borgHelperWWW lui-même (indépendante de celle de borgHelper qu'il exécute en
 # sous-processus) — à incrémenter uniquement quand le source de borgHelperWWW change, jamais
 # pour un commit qui ne touche que borgHelper ou borgHelperWWW_ui.html.
-WWW_VERSION="1.42.0"
+WWW_VERSION="1.43.0"
 
 def _etxt_rc(x):
     """1.34.1 (story 96, revue 96) : texte d'une exception pour le journal ou une réponse — erreur de lecture d'un rc (configparser,
@@ -1929,6 +1929,7 @@ _ROUTE_LEVELS={
     '/stats':1,'/lstbkp':1,'/lstbkpfls':1,'/report':1,'/diffbkp':1,'/search':1,'/filehist':1,
     '/treehist':1,'/treefind':1,'/duidx':1,'/cacheinfo':1,'/idxtop':1,'/difftop':1,
     '/repohistory':1,'/archivehistory':1,
+    '/repo':1,   # 1.43.0 (story 123b) : page Dépôt — sans contrôle par nick ici : la route ne sert que les archives des nicks que l'appelant lit (_repo_build)
     '/storage':1,   # 1.33.0 (story 87a) : sans `nick` — la route ne compte que les nicks que l'appelant peut lire (_storage_nicks)
     '/frontpage':1,   # 1.37.0 (story 104d) : page de garde — la route ne sert que les nicks que l'appelant peut lire (_storage_nicks), jamais un autre
     '/restore/perms':1,'/download/file':1,'/download/tar':1,
@@ -2224,6 +2225,7 @@ def _check_group_access(request: Request):
     # 1.33.0 (revue 87a row 56) : /storage filtre lui-même les nicks lisibles (_storage_nicks) ; un `nick` en paramètre est ignoré
     # par la route — jamais un 403 qui nommerait un nick sans droit
     if path=='/storage': return
+    if path=='/repo': return   # 1.43.0 (story 123b) : idem — `nick` ne sert qu'à filtrer parmi les nicks LISIBLES du dépôt ; droits calculés par la route (_repo_build)
     if path=='/frontpage': return   # 1.37.0 (story 104d) : idem — `nick` ne sert qu'à restreindre la réponse aux nicks LISIBLES, jamais un 403 qui nommerait un autre
 
     user_groups=_parse_groups(request.headers.get(GROUPS_HEADER))
@@ -6007,6 +6009,7 @@ def ui_index():
 @app.get("/explorer",response_class=HTMLResponse,include_in_schema=False)
 @app.get("/explorer/{rest:path}",response_class=HTMLResponse,include_in_schema=False)
 @app.get("/notifications",response_class=HTMLResponse,include_in_schema=False)
+@app.get("/depot/{depot_id}",response_class=HTMLResponse,include_in_schema=False)
 def ui_deep_link():
     return _UI_HTML
 
@@ -6830,6 +6833,210 @@ def _storage_live(nicks,errs):
     out['borghelper_version']=out['borghelper_version'] or BORGHELPER_VERSION
     if out['errors']: code=max(code,1)
     return {'exitcode':code,'stdout':json.dumps(out,ensure_ascii=False,indent=2),'stderr':err}
+
+# ── Page Dépôt en lecture (1.43.0, story 123b) ────────────────────────────────────────────────────────────────
+_REPO_PER_PAGE=50
+_REPO_ID_RE=re.compile(r'[0-9a-f]{24}')
+_REPO_UNKNOWN="Dépôt inconnu ou hors de vos droits"   # inconnu, sans relevé lisible, hors droits : UNE réponse (jamais « il existe mais… »)
+_REPO_TOO_OLD="non disponible (borgHelper trop ancien)"
+_REPO_FAIL_MSG="lecture du dépôt impossible (détail : journal du serveur)"
+_REPO_NICK_FAIL_MSG="base illisible (détail : journal du serveur)"
+_REPO_SORTS=('date','archive','nick','duree','orig','compr','dedup','nfiles','ajoutes','modifies','supprimes','origine')
+_REPO_COMMENT_MAX=500
+
+def _repo_rc_groups(readable):
+    """Un lancement de Depot par rc : [(_RcEntry ou None (mode -C), noms nus des nicks LISIBLES de ce rc)] — mode dossier : tous les rc servis,
+    même sans nick lisible (leurs nicks comptent pour « admin de tous les nicks du dépôt » et pour le classement « sans nick »)."""
+    if not DIR_MODE: return [(None,list(readable))]
+    out=[]
+    for e in _rc_state().entries.values():
+        pre=e.prefix+':'
+        out.append((e,[n[len(pre):] for n in readable if n.startswith(pre)]))
+    return out
+
+def _repo_run_rc(e,readable_bare):
+    """borgHelper -c Depot -n ALL -N <nicks lisibles> -j sur UN rc -> ('ok', objet) | ('vieux', None) | ('echec', None). Jamais d'exception ; le détail
+    (code, dernière ligne de stderr, rc remplacé par <rc préfixe>) va au journal du serveur, jamais dans la réponse (stderr nomme des nicks)."""
+    where=f"rc {e.prefix}" if e is not None else "rc"
+    try:
+        if e is not None: _rc_launch_check(e)
+        argv,env=_build_borghelper_argv_env('depot','ALL',['-N',','.join(readable_bare),'-j'],None,cfgfile=(e.path if e is not None else None))
+        proc=_run_group(argv,_call_timeout(),env)
+    except subprocess.TimeoutExpired:
+        print(f"[WARN] /repo : {where} : délai dépassé",file=sys.stderr,flush=True); return 'echec',None
+    except (HTTPException,OSError) as x:
+        print(f"[WARN] /repo : {where} : lancement impossible ({type(x).__name__})",file=sys.stderr,flush=True); return 'echec',None
+    err=proc.stderr or ''
+    _log_child_rc(err,e.path if e is not None else None)
+    if proc.returncode==2 and 'commande inconnue' in err: return 'vieux',None
+    try: d=json.loads(proc.stdout or '')
+    except ValueError: d=None
+    if not isinstance(d,dict) or not isinstance(d.get('repos'),list):
+        last=[l for l in err.strip().splitlines() if l.strip()][-1:]
+        print(f"[WARN] /repo : {where} : code {proc.returncode}, réponse illisible"+(f" : {_rc_scrub_all(last[0][:300])}" if last else ''),file=sys.stderr,flush=True)
+        return 'echec',None
+    for k,m in (d.get('errors') or {}).items() if isinstance(d.get('errors'),dict) else ():
+        print(f"[WARN] /repo : {where} : {str(k)[:80]} : {_rc_scrub_all(str(m))[:300]}",file=sys.stderr,flush=True)   # erreurs par nick : journal seul
+    return 'ok',d
+
+def _repo_sort_key(r,tri):
+    v={'date':r['date'],'archive':(r['archive'] or '').casefold(),'nick':', '.join(r['nicks']).casefold() if r['nicks'] else None,
+       'duree':r['duration'],'orig':r['original_size'],'compr':r['compressed_size'],'dedup':r['deduplicated_size'],'nfiles':r['nfiles'],
+       'ajoutes':r['files_added'],'modifies':r['files_modified'],'supprimes':r['files_removed'],'origine':r['origin']}[tri]
+    return v
+
+def _repo_page(rows,tri,ordre,page):
+    """Tri numérique sur les valeurs brutes, « — » (None) toujours en dernier (croissant comme décroissant), départage par nom ; page bornée."""
+    have=[r for r in rows if _repo_sort_key(r,tri) is not None]; none=[r for r in rows if _repo_sort_key(r,tri) is None]
+    have.sort(key=lambda r:(r['archive'] or ''))
+    have.sort(key=lambda r:_repo_sort_key(r,tri),reverse=(ordre=='desc'))
+    none.sort(key=lambda r:(r['archive'] or ''))
+    allr=have+none; total=len(allr); pages=max(1,(total+_REPO_PER_PAGE-1)//_REPO_PER_PAGE); page=min(max(1,page),pages)
+    return allr[(page-1)*_REPO_PER_PAGE:page*_REPO_PER_PAGE],total,pages,page
+
+def _repo_build(rid,ok,failed,readable,errs,request):
+    """Corps de la page Dépôt `rid` (repo_key) à partir des sorties de Depot de chaque rc -> dict, ou None (rien de lisible : même réponse que « nick
+    inconnu »). ok : [(préfixe ou '', objet)] ; failed : un rc au moins n'a pas répondu (pas de classement « sans nick », ni admin, ni totaux)."""
+    import fnmatch
+    ents=[]   # (préfixe, entrée du dépôt)
+    wild=False
+    for pre,d in ok:
+        wild=wild or bool(d.get('wild'))
+        for r in d.get('repos') or []:
+            if isinstance(r,dict) and r.get('repo_key')==rid: ents.append((pre,r))
+    ex=lambda pre,n: f"{pre}:{n}" if DIR_MODE else n
+    members={}   # nom exposé -> (état, motif ou None, stat, entrée)
+    for pre,r in ents:
+        for x in r.get('nicks') or []:
+            if isinstance(x,dict) and isinstance(x.get('nick'),str): members[ex(pre,x['nick'])]=x
+    rd={n for n in members if n in readable}
+    if not rd: return None
+    # droits : « admin du dépôt » = niveau admin sur TOUS les nicks des rc servis sur ce dépôt (y compris ceux que l'appelant ne lit pas :
+    # jamais nommés) ; totaux du dépôt seulement pour qui les lit TOUS. Sans groupes : tout. Un doute (rc muet, droits illisibles) : refus.
+    serr=any(x.get('survey_error') for x in members.values())   # history.db d'un nick du dépôt illisible : relevé peut-être périmé = doute, comme un rc muet
+    clean=not failed and not errs and not serr
+    if not GROUPS_HEADER: admin=full=clean
+    else:
+        ug=_parse_groups(request.headers.get(GROUPS_HEADER)); adm=True
+        for n in members:
+            try: cfg=_cfgread_rc(n); lvl=_effective_level(ug,cfg) if cfg is not None else 0
+            except Exception: lvl=0
+            if lvl<3: adm=False
+        admin=clean and adm; full=clean and all(n in readable for n in members)
+    # relevé le plus récent (repo_scan.scanned_at) ; tailles manquantes reprises d'une autre copie à archive_time égal
+    scans=[(r.get('scanned_at'),i) for i,(pre,r) in enumerate(ents) if r.get('scanned_at')]
+    fresh=ents[max(scans)[1]][1] if scans else None
+    scanned=max(scans)[0] if scans else None
+    others={}
+    for pre,r in ents:
+        if r is fresh: continue
+        for a in r.get('archives') or []:
+            if isinstance(a,dict): others.setdefault(a.get('archive'),[]).append((pre,a))
+    pats=[(n,x.get('pattern')) for n,x in members.items()]
+    rows=[]
+    sizes=('original_size','compressed_size','deduplicated_size','nfiles')
+    fpre=next((pre for pre,r in ents if r is fresh),'')
+    for a in (fresh.get('archives') if fresh else None) or []:
+        if not isinstance(a,dict) or not isinstance(a.get('archive'),str): continue
+        name=a['archive']; cov=[n for n,pt in pats if pt is None or fnmatch.fnmatchcase(name,pt)]
+        own=a.get('own'); sz={k:a.get(k) for k in sizes}; kind=a.get('dedup_kind'); ownick=ex(fpre,own['nick']) if isinstance(own,dict) and own.get('nick') else None
+        for pre,o in others.get(name,()):
+            if o.get('archive_time')!=a.get('archive_time'): continue
+            if own is None and isinstance(o.get('own'),dict) and o['own'].get('nick'):
+                own=o['own']; ownick=ex(pre,own['nick']); sz={k:o.get(k) for k in sizes}; kind=o.get('dedup_kind')
+            elif own is None and sz['original_size'] is None and o.get('original_size') is not None:
+                sz={k:o.get(k) for k in sizes}; kind='today' if sz['deduplicated_size'] is not None else None
+        covered=bool(cov) or wild
+        shown=sorted(n for n in cov if n in rd)
+        listed=any(members[n].get('state')!='encrypted' for n in shown)
+        sans=(not covered) and admin
+        if not (listed or sans): continue
+        cm=a.get('comment'); cm=cm[:_REPO_COMMENT_MAX] if isinstance(cm,str) else None
+        g=lambda k: own.get(k) if isinstance(own,dict) and ownick in rd else None
+        rows.append({'archive':name,'nicks':shown if listed else [],'sans_nick':sans,'date':a.get('archive_time'),'duration':g('duration'),
+                     'original_size':sz['original_size'],'compressed_size':sz['compressed_size'],'deduplicated_size':sz['deduplicated_size'],
+                     'dedup_kind':kind,'nfiles':sz['nfiles'],'files_added':g('files_added'),'files_modified':g('files_modified'),
+                     'files_removed':g('files_removed'),'files_approx':g('files_approx'),'comment':cm,
+                     'origin':('borgHelper' if cm.startswith('borgHelper run ') else 'étrangère') if cm is not None else None})
+    nicks=[]
+    for n in sorted(rd):
+        x=members[n]; st=x.get('state')
+        mine=[r for r in rows if n in r['nicks']] if st=='ok' else []
+        ds=[r['date'] for r in mine if r['date']]
+        e={'nick':n,'state':st if st in ('ok','encrypted','error') else 'ok'}
+        if st=='error': e['error']=_REPO_NICK_FAIL_MSG
+        if st=='ok':
+            sm=lambda k: sum(r[k] for r in mine if isinstance(r[k],int))
+            e.update(archives=len(mine),oldest=min(ds) if ds else None,newest=max(ds) if ds else None,original_size=sm('original_size'),
+                     deduplicated_size=sum(r['deduplicated_size'] for r in mine if isinstance(r['deduplicated_size'],int) and r['dedup_kind']=='creation'))
+        nicks.append(e)
+    out={'repo_key':rid,'scanned_at':scanned,'admin':admin,'full':full,'nicks':nicks,'archives_total':len(rows),
+         'unmeasured':sum(1 for r in rows if r['original_size'] is None),'_rows':rows,'_serr':any(x.get('survey_error') and n in rd for n,x in members.items())}   # errors['*'] seulement si le nick en doute est lisible par l'appelant
+    if full:
+        sts=[x['stat'] for x in members.values() if isinstance(x.get('stat'),dict) and x['stat'].get('updated_at')]
+        last=max(sts,key=lambda t:t['updated_at']) if sts else None
+        ds=[r['date'] for r in rows if r['date']]
+        out['totals']={'oldest':min(ds) if ds else None,'newest':max(ds) if ds else None,
+                       'ratio':round(last['total_size']/last['unique_csize'],2) if last and last.get('unique_csize') and last.get('total_size') else None,
+                       'unique_csize':last.get('unique_csize') if last else None,'measured_at':last.get('updated_at') if last else None}
+        out['_members']=sorted(members)
+    return out
+
+@router.get("/repo",response_model=CommandResult,tags=["lecture"],
+            summary="Page Dépôt : archives vivantes d'un dépôt (id = repo_key de /storage), nicks qui les couvrent, tailles — sans borg")
+def repo(request: Request, id: str, page: int=1, tri: str='date', ordre: str='desc', nick: Optional[str]=None, sans_nick: bool=False,
+         x_api_key: Optional[str]=Header(default=None)):
+    """1.43.0 (story 123b) : `borgHelper -c Depot -n ALL -N <nicks lisibles> -j` sur CHAQUE rc servi (mode -C : un ; mode dossier : tous les rc,
+    un lancement chacun), sorties réunies par `repo_key` : relevé le plus récent (`scanned_at`), tailles reprises d'une autre copie à archive_time
+    égal, « sans nick » = archive que le motif d'AUCUN nick d'aucun rc servi ne couvre (un rc muet ou un nick d'identité illisible : jamais
+    « sans nick »). Droits : l'appelant voit les archives couvertes par un nick qu'il LIT (jamais le nom ni le nombre des autres) ; les archives
+    « sans nick » seulement s'il est admin de TOUS les nicks du dépôt (sans GROUPS_HEADER : tout) ; totaux du dépôt (taille dédupliquée, place
+    libre, ratio) seulement s'il lit TOUS ses nicks. `id` inconnu, sans relevé lisible ou hors droits : 404 identique. Tri (`tri`, `ordre`), filtre
+    (`nick` lisible, `sans_nick`) et pagination (50) côté serveur ; `—` (None) en dernier. Jamais en cache (réponse propre à l'appelant). Lecture
+    seule (history.db, diff.db des nicks lisibles), jamais borg ni ssh pour le relevé ; jamais de passphrase de session.
+    Totaux (lecteur de tous les nicks) : un `Storage -j` de plus — `df` local compris, second borgHelper — ; ses erreurs refusent les totaux (jamais partiels)."""
+    require_api_key(x_api_key)
+    nc={'Cache-Control':'no-store'}   # réponse propre à l'appelant : jamais gardée, erreurs comprises
+    if tri not in _REPO_SORTS or ordre not in ('asc','desc') or page<1:
+        raise HTTPException(400,detail=f"paramètres invalides (tri : {', '.join(_REPO_SORTS)} ; ordre : asc|desc ; page >= 1)",headers=nc)
+    if not _REPO_ID_RE.fullmatch(id or ''): raise HTTPException(404,detail=_REPO_UNKNOWN,headers=nc)
+    readable,errs=_storage_nicks(request,'/repo')
+    ok=[]; failed=bool(errs); old=False
+    for e,rb in _repo_rc_groups(readable):
+        st,d=_repo_run_rc(e,rb)
+        if st=='ok': ok.append((e.prefix if e is not None else '',d))
+        elif st=='vieux': old=True
+        else: failed=True
+    if old and not ok: raise HTTPException(501,detail=_REPO_TOO_OLD,headers=nc)
+    if old: failed=True
+    b=_repo_build(id,ok,failed,set(readable),errs,request)
+    if b is None:
+        if failed: raise HTTPException(503,detail=_REPO_FAIL_MSG,headers=nc)   # un rc muet : « inconnu » n'est pas prouvé
+        raise HTTPException(404,detail=_REPO_UNKNOWN,headers=nc)
+    rows=b.pop('_rows'); members=b.pop('_members',None); serr=b.pop('_serr',False)
+    ids={n['nick'] for n in b['nicks']}
+    if nick is not None: rows=[r for r in rows if nick in r['nicks']] if nick in ids else []
+    if sans_nick: rows=[r for r in rows if r['sans_nick']] if b['admin'] else []
+    pg,total,pages,page=_repo_page(rows,tri,ordre,page)
+    b.update(rows=pg,total=total,pages=pages,page=page,per_page=_REPO_PER_PAGE,tri=tri,ordre=ordre,errors={})
+    if failed or serr: b['errors']['*']=_REPO_FAIL_MSG
+    if errs: b['errors'].update(errs)
+    if members is not None:
+        try:
+            sv=json.loads(_storage_live(members,{})['stdout'])
+            if sv.get('errors'):   # Storage en erreur (df, base, rc) : doute = pas de totaux (jamais des totaux partiels)
+                b.pop('totals',None); b['errors']['*']=_REPO_FAIL_MSG; sv={}
+            for s_ in sv.get('storages') or []:
+                for r_ in s_.get('repos') or []:
+                    if isinstance(r_,dict) and r_.get('repo_key')==id and 'totals' in b:
+                        b['totals'].update(repo=r_.get('repo'),storage=s_.get('storage'),size=r_.get('size'),size_measured_at=r_.get('measured_at'),
+                                           first_size=r_.get('first_size'),first_at=r_.get('first_at'),space=r_.get('space'),alert=r_.get('alert'),
+                                           growth_per_month=s_.get('growth_per_month'),days=s_.get('days'))
+        except Exception as x:
+            print(f"[WARN] /repo : totaux du dépôt non lus ({type(x).__name__})",file=sys.stderr,flush=True)
+            b.pop('totals',None); b['errors']['*']=_REPO_FAIL_MSG   # l'appelant lit tous les nicks (seul cas où les totaux sont demandés)
+    b['borghelper_version']=BORGHELPER_VERSION
+    return JSONResponse(content={'exitcode':0,'stdout':json.dumps(b,ensure_ascii=False),'stderr':''},headers={'Cache-Control':'no-store'})
 
 @router.post("/cacheclean",response_model=CommandResult,tags=["mutation"])
 def cacheclean(nick: str="ALL", x_api_key: Optional[str]=Header(default=None)):
@@ -9601,19 +9808,19 @@ def push_selftest():
                 check("route /favicon.ico : 404 si absent, fichier local servi dès qu'il existe (sans redémarrage)",_favicon_ok)
                 def _deep_links_ok():
                     ui=[client.get(u) for u in ('/serveur/demo','/historique/demo','/explorer','/explorer/demo',
-                        '/explorer/demo/etc/nginx','/explorer/d%C3%A9mo/un%20r%C3%A9p?archive=a-1','/notifications')]
+                        '/explorer/demo/etc/nginx','/explorer/d%C3%A9mo/un%20r%C3%A9p?archive=a-1','/notifications','/depot/0123456789abcdef01234567')]
                     api=client.get(f"{API_PREFIX}/access",headers={'X-API-Key':API_KEY})
                     routes={getattr(r,'path','') for r in app.routes}
-                    ui_paths={'/serveur/{nick}','/historique/{nick}','/explorer','/explorer/{rest:path}','/notifications'}
+                    ui_paths={'/serveur/{nick}','/historique/{nick}','/explorer','/explorer/{rest:path}','/notifications','/depot/{depot_id}'}
                     # Routes du routeur SANS préfixe (cas api_prefix vide) : aucune ne doit commencer par
                     # un préfixe d'adresse de l'UI — collision de motifs ({x}, {rest:path}), pas seulement
                     # de noms exacts.
-                    ui_heads=('/serveur','/historique','/explorer','/notifications')
+                    ui_heads=('/serveur','/historique','/explorer','/notifications','/depot')
                     clash=[r.path for r in router.routes
                            if any(r.path==h or r.path.startswith(h+'/') for h in ui_heads)]
                     return (all(r.status_code==200 and r.text==_UI_HTML for r in ui) and api.status_code==200
                             and ui_paths<=routes and not clash)
-                check("adresses de l'UI (/serveur, /historique, /explorer/…, /notifications) : page servie, aucune route API masquée",_deep_links_ok)
+                check("adresses de l'UI (/serveur, /historique, /explorer/…, /notifications, /depot/<id>) : page servie, aucune route API masquée",_deep_links_ok)
                 def _ui_fallback_ok():
                     html={'Accept':'text/html,application/xhtml+xml,*/*;q=0.8'}
                     nav=[client.get(u,headers=html) for u in ('/xyz','/serveur/a/b','/historique/a/b')]
@@ -12611,6 +12818,426 @@ def push_selftest():
         check("/storage (mode -C) : nicks que l'appelant peut lire seulement (autre nick ni compté ni nommé, ni son dépôt) ; aucun : vue "
               "vide sans rien lancer ; groupes inactifs : tous les nicks ; droits illisibles d'un nick : omis, erreur générique, détail au "
               "journal ; borgHelper en échec, illisible ou non lancé, rc illisible : erreur dite, jamais une 500 ; noms exposés (1.33.0)",_storage_route)
+        def _repo_route():
+            """1.43.0 (story 123b) : GET /repo — matrice d'E/S de la page Dépôt sur sorties de Depot simulées (un dépôt, motifs `p1-*`, `p?-x`, `p3-*`),
+            modes -C et dossier (rc fictifs en mémoire) : lecteur partiel (archives de ses nicks, rien des autres : ni nom, ni compte, ni archive ; aucun
+            total), admin de tous (« sans nick », totaux), admin partiel, sans groupes, motifs chevauchants, base chiffrée sans passphrase, relevé absent,
+            id inconnu = hors droits, 1 200 archives (page 2, tri taille, « — » en dernier), commentaire HTML littéral, rc muet, borgHelper trop ancien,
+            droits illisibles, filtres, jamais de cache. Un dernier contrôle lance le VRAI borgHelper (bac à sable : bases d'avant le relevé)."""
+            from fastapi.testclient import TestClient as _T
+            c=_T(app,raise_server_exceptions=False); ns=_nick_list('ALL')
+            if len(ns)<2: print(f"  {CFGFILE} : deux nicks au moins attendus (bac à sable lk)"); return False
+            n1,n2=ns[0],ns[1]; G='zzghost'; K='a'*24; H={'X-API-Key':API_KEY,'X-Groups':'g'}; res={}
+            T0='2026-12-01T10:00:00.000000'
+            def arch(name,cm='',own=None,sz=None,t=None):
+                sz=(own['original_size'],own['compressed_size'],own['deduplicated_size'],own['nfiles']) if own else (sz or (None,None,None,None))   # Depot : tailles de own préférées
+                return {'archive':name,'archive_time':t or T0,'comment':cm,'original_size':sz[0],'compressed_size':sz[1],'deduplicated_size':sz[2],'nfiles':sz[3],
+                        'own':own,'dedup_kind':'creation' if own else ('today' if sz[2] is not None else None)}
+            def out(nicks,arc,scanned='2026-12-01 10:00:00',wild=False):
+                return {'borghelper_version':'x','wild':wild,'errors':{},'repos':[{'repo_key':K,'scanned_at':scanned,'nicks':nicks,'archives':arc}]}
+            def nk(n,pat,state='ok',stat=None): return {'nick':n,'state':state,'pattern':pat,'stat':stat}
+            ARC=lambda: [arch('p1-1','borgHelper run r1',own={'nick':n1,'duration':3.0,'files_added':4,'files_modified':1,'files_removed':0,'files_approx':False,
+                                                                'archive_date':T0,'original_size':10,'compressed_size':5,'deduplicated_size':2,'nfiles':7}),
+                         arch('p1-x','<b>x</b>'),arch('p2-x','',sz=(30,20,10,5)),arch('p3-1'),arch('foreign-1','fait à la main',sz=(9,8,7,6))]
+            P1,P2,P3='p1-*','p?-x','p3-*'
+            class _Safe(dict):   # corps de réponse absent : chaque accès rend un vide, jamais une exception (la clé concernée échoue seule)
+                def __missing__(s_,k): return _Safe()
+                def __bool__(s_): return False
+            def chk(k,f):   # toute exception d'un sous-contrôle = échec de SA clé
+                try: res[k]=bool(f())
+                except Exception: res[k]=False
+            try:
+                full3=lambda e=None: out([nk(n1,P1),nk(n2,P2),nk(G,P3)],ARC())
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                full2=lambda e=None: out([nk(n1,P1),nk(n2,P2)],[a for a in ARC() if a['archive']!='p3-1'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                calls=[]
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            def runner(o):
+                def f(e,rb): calls.append((e.prefix if e is not None else '',list(rb))); return (('ok',o(e)) if callable(o) else (o[0],o[1]) if isinstance(o,tuple) else ('ok',o))
+                return f
+            try:
+                stor={'borghelper_version':'x','errors':{},'storages':[{'storage':'s','growth_per_month':100,'days':40,'repos':[{'repo_key':K,'repo':'/r','size':500,
+                      'measured_at':'2026-12-01 00:00:00','first_size':400,'first_at':'2026-11-01 00:00:00','space':{'free':1000},'alert':False}]}]}
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                stor_live=lambda nicks,errs: {'exitcode':0,'stdout':json.dumps(stor),'stderr':''}
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            def lv(m):
+                return lambda g,cf: m.get(getattr(cf,'name',None),0) if 'g' in g else 0
+            def get(o,level=None,groups=True,params=None,path='/repo',strict=True):
+                m=dict(level or {}); calls.clear(); err=io.StringIO()
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch(f"{__name__}._repo_run_rc",runner(o))); st.enter_context(mock.patch(f"{__name__}._storage_live",stor_live))
+                    st.enter_context(mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups' if groups else None)); st.enter_context(contextlib.redirect_stderr(err))
+                    if groups: st.enter_context(mock.patch(f"{__name__}._effective_level",lv(m)))
+                    r=c.get(API_PREFIX+path,headers=H,params={'id':K,**(params or {})})
+                try: b=r.json()
+                except ValueError: b={}
+                try: d=json.loads(b.get('stdout') or '')
+                except (ValueError,AttributeError): d=None
+                if d is None and r.status_code not in (404,501,503,400,422): print(f"  /repo {params} : HTTP {r.status_code} {str(b)[:300]} journal {err.getvalue()[-400:]!r}")
+                return r,b,(d if d is not None else _Safe()),err.getvalue()
+            try:
+                names=lambda d: [r['archive'] for r in d['rows']]
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            # lecteur partiel : lit n1 (n2 existe au rc, niveau 0 ; G inconnu du rc)
+            try:
+                r,b,d,lg=get(full3,{n1:1})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                body=json.dumps(b)
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('partiel',lambda: (r.status_code==200 and d['admin'] is False and d['full'] is False and 'totals' not in d and names(d)==['p1-1','p1-x'] and d['archives_total']==2
+                            and d['total']==2 and [x['nick'] for x in d['nicks']]==[n1] and calls==[('',[n1])]
+                            and all(w not in body for w in (n2,G,'p2-x','p3-1','foreign-1')) and r.headers.get('cache-control')=='no-store'
+                            and all(x['nicks']==[n1] and not x['sans_nick'] for x in d['rows'])))
+            try:
+                t=next((x for x in (d or {'rows':[]})['rows'] if x['archive']=='p1-1'),{})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('partiel : mesures et origine',lambda: (t.get('duration')==3.0 and t.get('files_added')==4 and t.get('origin')=='borgHelper' and t.get('dedup_kind')=='creation'
+                                                 and t.get('original_size')==10))
+            # lecteur des deux nicks : motifs chevauchants (p1-x : n1 ET n2), aucun total (G existe, illisible), jamais « sans nick »
+            try:
+                r,b,d,lg=get(full3,{n1:1,n2:1}); body=json.dumps(b)
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('deux nicks, motifs chevauchants',lambda: (r.status_code==200 and sorted(names(d))==['p1-1','p1-x','p2-x'] and d['full'] is False and 'totals' not in d
+                and {x['archive']:x['nicks'] for x in d['rows']}=={'p1-1':[n1],'p1-x':sorted([n1,n2]),'p2-x':[n2]} and G not in body and 'p3-1' not in body
+                and not any(x['sans_nick'] for x in d['rows']) and d['archives_total']==3))
+            # « Dédup. à la création » d'un nick = somme des seules tailles de création (n2 : p2-x n'a qu'une taille de relevé, dedup_kind null -> exclue)
+            chk('somme dédup. à la création',lambda: ({x['nick']:x.get('deduplicated_size') for x in d['nicks']}=={n1:2,n2:0}))
+            # `-N` : les nicks LISIBLES seulement sont passés à l'enfant (jamais ALL : diff.db d'un nick sans droit)
+            try:
+                argv_seen=[]
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            def rg(argv,tmo,env): argv_seen.append(list(argv)); return subprocess.CompletedProcess(argv,0,stdout=json.dumps(out([],[])),stderr='')
+            try:
+                with mock.patch(f"{__name__}._run_group",rg), contextlib.redirect_stderr(io.StringIO()):
+                    _repo_run_rc(None,[n1,n2]); _repo_run_rc(None,[])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('-N : nicks lisibles seulement',lambda: (len(argv_seen)==2 and argv_seen[0][argv_seen[0].index('-N')+1]==f"{n1},{n2}" and argv_seen[1][argv_seen[1].index('-N')+1]=='' and 'ALL' in argv_seen[0]))
+            # admin de tous les nicks du dépôt (n1, n2) : « sans nick » (foreign-1), totaux
+            try:
+                r,b,d,lg=get(full2,{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                sn={x['archive'] for x in d['rows'] if x['sans_nick']}
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('admin de tous',lambda: (r.status_code==200 and d['admin'] is True and d['full'] is True and sn=={'foreign-1'} and sorted(names(d))==['foreign-1','p1-1','p1-x','p2-x']
+                and d['totals']['size']==500 and d['totals']['storage']=='s' and d['totals']['growth_per_month']==100 and d['totals']['space']=={'free':1000}
+                and all(x['nicks']==[] for x in d['rows'] if x['sans_nick'])))
+            # admin d'un seul des deux nicks : comme un lecteur partiel (ni « sans nick », ni total)
+            try:
+                r,b,d,lg=get(full2,{n1:3}); body=json.dumps(b)
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('admin partiel',lambda: (r.status_code==200 and d['admin'] is False and 'totals' not in d and sorted(names(d))==['p1-1','p1-x'] and 'foreign-1' not in body and n2 not in body))
+            # admin de n1 et n2, mais un 3e nick (G, niveau 0) : pas admin du dépôt — « sans nick » (foreign-1, p3-1 couvert par G) absent
+            try:
+                r,b,d,lg=get(full3,{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('admin de n1 et n2 seulement',lambda: (d['admin'] is False and 'totals' not in d and 'foreign-1' not in json.dumps(b) and 'p3-1' not in json.dumps(b)))
+            # sans GROUPS_HEADER : tout, totaux compris
+            try:
+                r,b,d,lg=get(full2,groups=False)
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('sans groupes',lambda: (r.status_code==200 and d['admin'] is True and d['full'] is True and d['totals']['size']==500 and 'foreign-1' in names(d)
+                                 and sorted(x['nick'] for x in d['nicks'])==sorted([n1,n2])))
+            # base chiffrée sans passphrase (n2) : ligne « chiffrée », ses archives ni listées ni « sans nick »
+            try:
+                enc=lambda e=None: out([nk(n1,P1),nk(n2,P2,'encrypted')],[a for a in ARC() if a['archive']!='p3-1'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r,b,d,lg=get(enc,{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                st_={x['nick']:x for x in d['nicks']}
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('base chiffrée',lambda: (r.status_code==200 and st_[n2]['state']=='encrypted' and 'archives' not in st_[n2] and st_[n1]['state']=='ok'
+                                  and sorted(names(d))==['foreign-1','p1-1','p1-x'] and {x['archive'] for x in d['rows'] if x['sans_nick']}=={'foreign-1'}
+                                  and next(x for x in d['rows'] if x['archive']=='p1-x')['nicks']==sorted([n1,n2])))
+            # relevé absent (aucun nick passé en 1.0.229+)
+            try:
+                r,b,d,lg=get(out([nk(n1,P1)],[],scanned=None),{n1:1})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('relevé absent',lambda: (r.status_code==200 and d['scanned_at'] is None and d['rows']==[] and d['total']==0 and d['unmeasured']==0))
+            # id inconnu / hors droits / mal formé : UNE réponse
+            try:
+                r1,b1,*_=get(full3,{n1:1},params={'id':'b'*24}); r2,b2,*_=get(full3,{}); r3,b3,*_=get(full3,{n1:1},params={'id':'zz'}); r4,b4,*_=get(full3,{n1:1},params={'id':'A'*24})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('id inconnu = hors droits',lambda: (r1.status_code==r2.status_code==r3.status_code==r4.status_code==404 and b1==b2==b3==b4 and b1.get('detail')==_REPO_UNKNOWN))
+            # paramètres invalides : 400, rien lancé
+            try:
+                r5=get(full3,{n1:1},params={'tri':'secret'})[0]; r6=get(full3,{n1:1},params={'ordre':'x'})[0]; r7=get(full3,{n1:1},params={'page':'0'})[0]
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('paramètres invalides',lambda: (r5.status_code==400 and r6.status_code==400 and r7.status_code in (400,422)))
+            # 1 200 archives : page 2, tri taille croissant, « — » en dernier ; compte des lignes visibles
+            def big(e=None):
+                a=[arch(f"p1-{i:04d}",sz=(None if i%7==0 else (i*37)%1000+1,1,1,1)) for i in range(1200)]
+                return out([nk(n1,P1)],a)
+            try:
+                r,b,d,lg=get(big,{n1:1},params={'page':2,'tri':'orig','ordre':'asc'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                exp=sorted([(i*37)%1000+1 for i in range(1200) if i%7!=0])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('1200 archives',lambda: (r.status_code==200 and d['total']==1200 and d['pages']==24 and d['page']==2 and len(d['rows'])==50 and d['archives_total']==1200
+                                  and [x['original_size'] for x in d['rows']]==exp[50:100] and d['unmeasured']==len([i for i in range(1200) if i%7==0])))
+            try:
+                r,b,d,lg=get(big,{n1:1},params={'page':24,'tri':'orig','ordre':'asc'}); r_,b_,d_,lg_=get(big,{n1:1},params={'page':1,'tri':'orig','ordre':'desc'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r9,b9,d9,lg9=get(big,{n1:1},params={'page':99,'tri':'archive','ordre':'asc'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('« — » en dernier, tri numérique, page bornée',lambda: (d['rows'][-1]['original_size'] is None and all(x['original_size'] is None for x in d['rows'][-2:])
+                and d_['rows'][0]['original_size']==max(exp) and d_['rows'][-1]['original_size'] is not None and d9['page']==24 and d9['rows'][-1]['archive']=='p1-1199'))
+            # numérique sur valeurs brutes (9 < 10, jamais « 10 » < « 9 »)
+            try:
+                r,b,d,lg=get(lambda e: out([nk(n1,P1)],[arch('p1-a',sz=(9,1,1,1)),arch('p1-b',sz=(10,1,1,1)),arch('p1-c',sz=(100,1,1,1)),arch('p1-d')]),{n1:1},params={'tri':'orig','ordre':'asc'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('tri numérique',lambda: (names(d)==['p1-a','p1-b','p1-c','p1-d']))
+            # commentaire HTML : rendu littéral côté serveur (échappement : UI), borné
+            try:
+                r,b,d,lg=get(lambda e: out([nk(n1,P1)],[arch('p1-h','<img src=x onerror=alert(1)>'),arch('p1-l','é'*900)]),{n1:1},params={'tri':'archive','ordre':'asc'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('commentaire HTML littéral, borné',lambda: (d['rows'][0]['comment']=='<img src=x onerror=alert(1)>' and len(d['rows'][1]['comment'])==500))
+            # filtres : nick (lisible seulement), sans nick (admin seulement)
+            try:
+                r,b,d,lg=get(full2,{n1:3,n2:3},params={'nick':n2}); r_,b_,d_,lg_=get(full2,{n1:3,n2:3},params={'sans_nick':'true'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r2_,b2_,d2_,lg2_=get(full3,{n1:1},params={'nick':G}); r3_,b3_,d3_,lg3_=get(full3,{n1:1},params={'sans_nick':'true'})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('filtres',lambda: (sorted(names(d))==['p1-x','p2-x'] and names(d_)==['foreign-1'] and d_['total']==1 and d2_['rows']==[] and d2_['total']==0 and d3_['rows']==[]
+                            and G not in json.dumps(b2_) and 'foreign-1' not in json.dumps(b3_)))
+            # rc muet : jamais « sans nick », ni admin, ni totaux ; erreur générique ; sans autre rc : 503 neutre ; borgHelper trop ancien : 501
+            try:
+                r,b,d,lg=get(('echec',None),{n1:3,n2:3}); r_,b_,d_,lg_=get(('vieux',None),{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('rc muet, trop ancien',lambda: (r.status_code==503 and b.get('detail')==_REPO_FAIL_MSG and r_.status_code==501 and b_.get('detail')==_REPO_TOO_OLD
+                                         and n1 not in json.dumps(b)+json.dumps(b_)))
+            # nick d'identité illisible (wild) : tout couvert, jamais « sans nick »
+            try:
+                r,b,d,lg=get(lambda e: out([nk(n1,P1),nk(n2,P2)],[a for a in ARC() if a['archive']!='p3-1'],wild=True),{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('identité illisible : jamais sans nick',lambda: (d['admin'] is True and not any(x['sans_nick'] for x in d['rows']) and 'foreign-1' not in names(d)))
+            # droits illisibles d'un nick : omis, erreur générique, jamais admin
+            def lvl_boom(m):
+                def f(g,cf):
+                    if cf.name==n2: raise ValueError('GROUPS_PATHS ambigu (simulé) : grp-secret:/chemin-secret')
+                    return m.get(cf.name,0)
+                return f
+            try:
+                calls.clear(); err=io.StringIO()
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                with mock.patch(f"{__name__}._repo_run_rc",runner(full2)), mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}._effective_level",lvl_boom({n1:3})), \
+                     contextlib.redirect_stderr(err):
+                    rb=c.get(API_PREFIX+'/repo',headers=H,params={'id':K}); bb=rb.json(); db=json.loads(bb['stdout'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('droits illisibles',lambda: (rb.status_code==200 and db['admin'] is False and db['errors']=={'*':_STORAGE_RIGHTS_MSG} and 'grp-secret' not in json.dumps(bb)
+                                      and 'grp-secret' in err.getvalue() and n2 not in json.dumps(bb)))
+            # ?nick=<nick sans droit> : jamais un 403 qui le nomme (route sortie tôt de _check_group_access)
+            try:
+                r,b,d,lg=get(full3,{n1:1},params={'nick':n2})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('nick sans droit en paramètre',lambda: (r.status_code==200 and d is not None and d['rows']==[] and n2 not in json.dumps(b)))
+            # droits illisibles d'un nick HORS du dépôt : le doute (errs) refuse quand même admin et « sans nick »
+            try:
+                only1=lambda e=None: out([nk(n1,P1)],[a for a in ARC() if a['archive'] in ('p1-1','foreign-1')])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                calls.clear(); err_=io.StringIO()
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                with mock.patch(f"{__name__}._repo_run_rc",runner(only1)), mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}._effective_level",lvl_boom({n1:3})), \
+                     mock.patch(f"{__name__}._storage_live",stor_live), contextlib.redirect_stderr(err_):
+                    rq=c.get(API_PREFIX+'/repo',headers=H,params={'id':K}); dq=json.loads(rq.json()['stdout'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('droits illisibles hors dépôt : ni admin ni sans nick',lambda: (dq['admin'] is False and dq['full'] is False and 'totals' not in dq and 'foreign-1' not in [x['archive'] for x in dq['rows']] and dq['errors']=={'*':_STORAGE_RIGHTS_MSG}))
+            # _repo_build direct : `errs` SEUL (rc tous répondants, aucun doute de relevé) refuse admin et totaux
+            class _Rq: headers={'X-Groups':'g'}
+            try:
+                with mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups'), mock.patch(f"{__name__}._effective_level",lv({n1:3})):
+                    bq1=_repo_build(K,[('',only1())],False,{n1},{'*':'x'},_Rq()); bq0=_repo_build(K,[('',only1())],False,{n1},{},_Rq())
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('_repo_build : errs seul refuse admin et totaux',lambda: (bq1['admin'] is False and bq1['full'] is False and 'totals' not in bq1 and bq0['admin'] is True and bq0['full'] is True))
+            # état `error` d'un nick (chemin dans son message : jamais relayé) et history.db illisible (survey_error) : doute = ni admin, ni totaux, ni « sans nick »
+            try:
+                errn=lambda e=None: out([nk(n1,P1),dict(nk(n2,P2,'error'),error='/secret/chemin/x.db : database disk image is malformed')],[a for a in ARC() if a['archive']!='p3-1'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r,b,d,lg=get(errn,{n1:3,n2:3}); st_={x['nick']:x for x in d['nicks']}
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('état error : message neutre',lambda: (st_[n2]['state']=='error' and st_[n2]['error']==_REPO_NICK_FAIL_MSG and '/secret' not in json.dumps(b) and 'archives' not in st_[n2] and st_[n1]['state']=='ok'))
+            try:
+                sev=lambda e=None: out([nk(n1,P1),dict(nk(n2,P2),survey_error=True)],[a for a in ARC() if a['archive']!='p3-1'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r,b,d,lg=get(sev,{n1:3,n2:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('survey_error = doute',lambda: (d['admin'] is False and d['full'] is False and 'totals' not in d and not any(x['sans_nick'] for x in d['rows']) and d['errors']=={'*':_REPO_FAIL_MSG}))
+            # survey_error d'un nick que l'appelant NE lit PAS : toujours ni admin ni totaux, mais aucune erreur dite (rien de lui n'est révélé)
+            try:
+                sev2=lambda e=None: out([nk(n1,P1),dict(nk(n2,P2),survey_error=True)],[a for a in ARC() if a['archive']!='p3-1'])
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            try:
+                r,b,d,lg=get(sev2,{n1:3})
+            except Exception: pass   # un décor en échec n'interrompt pas les autres clés
+            chk('survey_error d\'un nick non lu',lambda: (d['admin'] is False and 'totals' not in d and d['errors']=={} and n2 not in json.dumps(b)))
+            # Storage des totaux en erreur : pas de totaux (jamais partiels)
+            bad_stor=lambda nicks,errs: {'exitcode':1,'stdout':json.dumps(dict(stor,errors={'x':'df illisible'})),'stderr':''}
+            calls.clear()
+            try:
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch(f"{__name__}._repo_run_rc",runner(full2))); st.enter_context(mock.patch(f"{__name__}._storage_live",bad_stor))
+                    st.enter_context(mock.patch(f"{__name__}.GROUPS_HEADER",None)); st.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    rr=c.get(API_PREFIX+'/repo',headers=H,params={'id':K}); dd_=json.loads(rr.json()['stdout'])
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('Storage en erreur : pas de totaux',lambda: (rr.status_code==200 and 'totals' not in dd_ and dd_['full'] is True and dd_['errors']=={'*':_REPO_FAIL_MSG}))
+            # jamais en cache : aussi les erreurs
+            try:
+                r1,b1,*_=get(full3,{n1:1},params={'id':'b'*24}); r2=get(full3,{n1:1},params={'tri':'x'})[0]; r3=get(('vieux',None),{n1:1})[0]; r4=get(('echec',None),{n1:1})[0]
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            try:
+                r5=get(full3,{n1:1},params={'id':'zz'})[0]   # id mal formé : autre branche de sortie (avant tout lancement)
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('no-store sur 400, 404, 501, 503',lambda: (all(x.headers.get('cache-control')=='no-store' for x in (r1,r2,r3,r4,r5)) and [r1.status_code,r2.status_code,r3.status_code,r4.status_code,r5.status_code]==[404,400,501,503,404]))
+            # tri paramétré sur CHAQUE clé : valeurs distinctes, « — » (None) en dernier dans les deux sens, jamais l'ordre d'arrivée
+            def ow(i,d=None,a_=None,m_=None,r_=None,sz=None):
+                return {'nick':n1,'duration':d,'files_added':a_,'files_modified':m_,'files_removed':r_,'files_approx':False,'archive_date':T0,
+                        'original_size':sz[0] if sz else None,'compressed_size':sz[1] if sz else None,'deduplicated_size':sz[2] if sz else None,'nfiles':sz[3] if sz else None}
+            def srt(e=None):
+                A=[]
+                for i,(nm,t,cm) in enumerate((('p1-d','2026-12-04T10:00:00','borgHelper run 4'),('p1-b','2026-12-02T10:00:00','main'),('p1-c','2026-12-03T10:00:00','borgHelper run 3'),('p1-a','2026-12-01T10:00:00',None),('p1-e','2026-12-05T10:00:00',''))):
+                    if i==4: A.append(arch(nm,cm,t=t))   # sans mesure : « — » partout sauf date et origine
+                    else: A.append(arch(nm,cm,own=ow(i,d=10+i*7%5,a_=100-i*13,m_=3+i*5%7,r_=i*11%9+1,sz=(5000-i*311,900+i*7%5*40,70+i*19%11,20+i*3)),t=t))
+                return out([nk(n1,P1)],A)
+            fld={'date':'date','archive':'archive','duree':'duration','orig':'original_size','compr':'compressed_size','dedup':'deduplicated_size','nfiles':'nfiles',
+                 'ajoutes':'files_added','modifies':'files_modified','supprimes':'files_removed','origine':'origin','nick':'nicks'}
+            bad_sort=[]
+            try:
+                for k in _REPO_SORTS:
+                    for o_ in ('asc','desc'):
+                        r,b,d,lg=get(srt,{n1:1},params={'tri':k,'ordre':o_})
+                        vals=[(x[fld[k]] if k!='nick' else (', '.join(x['nicks']) if x['nicks'] else None)) for x in d['rows']]
+                        have=[v for v in vals if v is not None]; none=[v for v in vals if v is None]
+                        key=lambda v: v.casefold() if isinstance(v,str) else v
+                        mono=[key(v) for v in have]==sorted([key(v) for v in have],reverse=(o_=='desc'))
+                        if not (len(vals)==5 and vals[:len(have)]==have and mono and (k in ('date','archive','nick','origine') or len(none)==1)): bad_sort.append((k,o_,vals))
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('tri sur chaque clé, « — » en dernier',lambda: (not bad_sort))
+            if bad_sort: print("  "+repr({'123b':['tri',bad_sort[:3]]}))
+            # mode dossier (rc fictifs en mémoire) : web:db, web:front (rc web), mail:db (rc mail) sur le MÊME dépôt ; motifs de TOUS les rc réunis
+            class _Cfg(dict):
+                def __init__(self_,name): super().__init__(); self_.name=name
+            def mkbh(nicks,pre):
+                class B:
+                    def cfgreadnicks(s_,*a,**k): return list(nicks) if k.get('as_list') else ','.join(nicks)
+                    def cfgread(s_,b,*a,**k): return _Cfg(f"{pre}:{b}") if b in nicks else None
+                return type('bh',(),{'borg':B()})()
+            ew=_RcEntry('web','/srv/rc/web.rc','web.rc','/c/web',mkbh(['db','front'],'web')); em=_RcEntry('mail','/srv/rc/mail.rc','mail.rc','/c/mail',mkbh(['db'],'mail'))
+            stD=type('st',(),{'entries':{'web':ew,'mail':em},'unavailable':{}})()
+            AW=[arch('w-1'),arch('f-1'),arch('m-1'),arch('x-1','main',sz=(5,4,3,2))]   # w-* : web:db ; f-* : web:front ; m-* : mail:db ; x-1 : personne
+            outw=out([nk('db','w-*'),nk('front','f-*')],AW); outm=out([nk('db','m-*')],AW,scanned='2026-12-02 10:00:00')   # relevé le plus récent : rc mail
+            def getd(per_rc,level,groups=True,params=None):
+                calls.clear(); err=io.StringIO()
+                def run(e,rb): calls.append((e.prefix,list(rb))); v=per_rc[e.prefix]; return v if isinstance(v,tuple) else ('ok',v)
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch(f"{__name__}.DIR_MODE",True)); st.enter_context(mock.patch(f"{__name__}._rc_state",lambda: stD))
+                    st.enter_context(mock.patch(f"{__name__}._rc_req_new",lambda: {'state':stD,'nicks':{}}))
+                    st.enter_context(mock.patch(f"{__name__}._repo_run_rc",run)); st.enter_context(mock.patch(f"{__name__}._storage_live",stor_live))
+                    st.enter_context(mock.patch(f"{__name__}.GROUPS_HEADER",'X-Groups' if groups else None)); st.enter_context(contextlib.redirect_stderr(err))
+                    st.enter_context(mock.patch(f"{__name__}._rc_launch_check",lambda e: None))
+                    if groups: st.enter_context(mock.patch(f"{__name__}._effective_level",lv(level)))
+                    r=c.get(API_PREFIX+'/repo',headers=H,params={'id':K,**(params or {})})
+                try: b=r.json(); d=json.loads(b.get('stdout') or '')
+                except (ValueError,AttributeError): b=r.json() if r.content else {}; d=None
+                return r,b,(d if d is not None else _Safe()),err.getvalue()
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':outm},{'web:db':1})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : partiel',lambda: (r.status_code==200 and names(d)==['w-1'] and d['admin'] is False and 'totals' not in d and [x['nick'] for x in d['nicks']]==['web:db']
+                and calls==[('web',['db']),('mail',[])] and all(w not in json.dumps(b) for w in ('front','mail:db','f-1','m-1','x-1')) and d['scanned_at']=='2026-12-02 10:00:00'))
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':outm},{'web:db':3,'web:front':3})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : admin des nicks de web seulement',lambda: (d['admin'] is False and sorted(names(d))==['f-1','w-1'] and 'x-1' not in json.dumps(b) and 'm-1' not in json.dumps(b)))
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':outm},{'web:db':3,'web:front':3,'mail:db':3})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : admin de tous les nicks de tous les rc',lambda: (d['admin'] is True and d['full'] is True and sorted(names(d))==['f-1','m-1','w-1','x-1']
+                and {x['archive'] for x in d['rows'] if x['sans_nick']}=={'x-1'} and d['totals']['size']==500
+                and {x['archive']:x['nicks'] for x in d['rows']}=={'w-1':['web:db'],'f-1':['web:front'],'m-1':['mail:db'],'x-1':[]}))
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':('echec',None)},{'web:db':3,'web:front':3,'mail:db':3})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : rc mail muet',lambda: (r.status_code==200 and d['admin'] is False and 'totals' not in d and not any(x['sans_nick'] for x in d['rows']) and 'x-1' not in names(d)
+                and d['errors']=={'*':_REPO_FAIL_MSG}))
+            try:
+                r,b,d,lg=getd({'web':('vieux',None),'mail':('vieux',None)},{'web:db':3})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : borgHelper trop ancien',lambda: (r.status_code==501 and b.get('detail')==_REPO_TOO_OLD))
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':outm},{},groups=False)
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : sans groupes',lambda: (d['admin'] is True and d['full'] is True and 'x-1' in names(d) and calls==[('web',['db','front']),('mail',['db'])]))
+            try:
+                r,b,d,lg=getd({'web':outw,'mail':outm},{'mail:db':1})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : le nick d\'un autre rc seul',lambda: (names(d)==['m-1'] and [x['nick'] for x in d['nicks']]==['mail:db'] and 'web:' not in json.dumps(b) and calls==[('web',[]),('mail',['db'])]))
+            # fusion inter-rc : relevé le plus récent (rc web) sans tailles ni mesures, copie plus ancienne (rc mail) avec ; même archive_time seulement
+            TD='2026-12-05T10:00:00.000000'
+            ownm={'nick':'db','duration':42.0,'files_added':5,'files_modified':1,'files_removed':0,'files_approx':False,'archive_date':T0,'original_size':111,'compressed_size':55,'deduplicated_size':22,'nfiles':9}
+            webN=out([nk('db','w-*')],[arch('w-1'),arch('w-2'),arch('x-9','main'),arch('x-8','main',t=TD)],scanned='2026-12-02 10:00:00')
+            mailN=out([nk('db','w-*')],[arch('w-1',own=ownm),arch('w-2',sz=(7,6,5,4)),arch('x-9',sz=(70,60,50,40)),arch('x-8',sz=(80,60,50,40))],scanned='2026-12-01 10:00:00')
+            try:
+                mailN['repos'][0]['archives'][3]['archive_time']='2026-01-01T00:00:00.000000'   # x-8 : autre archive_time -> jamais fusionnée
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            try:
+                r,b,d,lg=getd({'web':webN,'mail':mailN},{'web:db':3,'mail:db':3})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            try:
+                R={x['archive']:x for x in (d['rows'] if d else [])}; R={k:R.get(k) or {} for k in ('w-1','w-2','x-9','x-8')}
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : fusion inter-rc des tailles et mesures',lambda: (r.status_code==200 and d is not None and d['scanned_at']=='2026-12-02 10:00:00'
+                and R['w-1']['original_size']==111 and R['w-1']['duration']==42.0 and R['w-1']['dedup_kind']=='creation' and R['w-1']['nicks']==['mail:db','web:db']
+                and R['w-2']['original_size']==7 and R['w-2']['dedup_kind']=='today' and R['w-2']['duration'] is None   # taille de relevé : « unique aujourd'hui », même couverte
+                and R['x-9']['original_size']==70 and R['x-9']['dedup_kind']=='today' and R['x-9']['sans_nick'] is True
+                and R['x-8']['original_size'] is None and R['x-8']['dedup_kind'] is None))
+            # id introuvable alors qu'un rc ne répond pas : 503 neutre, jamais « inconnu »
+            try:
+                r,b,d,lg=getd({'web':('echec',None),'mail':outm},{'web:db':1,'mail:db':1},params={'id':'c'*24})
+            except Exception: pass   # décor en échec : les clés qui en dépendent échouent seules
+            chk('dossier : id introuvable avec un rc muet = 503',lambda: (r.status_code==503 and b.get('detail')==_REPO_FAIL_MSG))
+            # VRAI borgHelper (bac à sable, bases d'avant le relevé) : repo_key de /storage -> /repo
+            rk=None
+            try:
+                real=c.get(API_PREFIX+'/storage',headers={'X-API-Key':API_KEY})
+                sd_=json.loads(real.json()['stdout']); rk=next((r_['repo_key'] for s_ in sd_['storages'] for r_ in s_['repos'] if n1 in r_['nicks'] and r_.get('repo_key')),None)
+            except Exception: pass   # décor en échec : la clé suivante échoue seule (rk absent)
+            if rk:
+                try:
+                    rr=c.get(API_PREFIX+'/repo',headers={'X-API-Key':API_KEY},params={'id':rk}); rb_=rr.json()
+                    try: dr=json.loads(rb_['stdout'])
+                    except (ValueError,KeyError,TypeError): dr=None
+                except Exception: pass
+                chk('vrai borgHelper (bac à sable)',lambda: (rr.status_code==200 and isinstance(dr,dict) and dr['repo_key']==rk and [x['nick'] for x in dr['nicks']]==[n1] and dr['rows']==[]
+                                                      and dr['scanned_at'] is None and dr['admin'] is True and dr['errors']=={}))
+                if not res['vrai borgHelper (bac à sable)']:
+                    try: print(f"  vrai borgHelper : {rr.status_code} {rb_}")
+                    except Exception: pass
+            else:
+                res['vrai borgHelper (bac à sable)']=False
+                try: print(f"  /storage sans repo_key pour {n1} : {real.status_code} {real.text[:300]}")
+                except Exception: pass
+            bad=[k for k,v in res.items() if not v]
+            if bad: print("  "+repr({'123b':bad}))
+            return not bad
+        check("/repo (page Dépôt, modes -C et dossier) : archives des nicks que l'appelant LIT seulement (ni nom, ni compte, ni archive des autres), « sans nick » et totaux "
+              "pour l'admin de TOUS les nicks du dépôt (motifs de tous les rc réunis), base chiffrée sans passphrase, relevé absent, id inconnu = hors droits, 1 200 archives "
+              "(page, tri numérique, « — » en dernier), commentaire littéral, rc muet / trop ancien / droits illisibles : erreur neutre, jamais en cache (1.43.0)",_repo_route)
         def _dm_single_scope():
             """Correctif de sécurité (revue 3, row 44, mode -C) : routes à un nick (LstBkpFls, DiffBkp, Restore -L, Restore) — appelant
             à périmètre restreint : ALL, vide, liste, doublon -> 400 ; espaces, élément vide -> 403 (revue 97 : nom mal formé = inconnu,

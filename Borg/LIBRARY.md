@@ -726,6 +726,9 @@ for a in rb['stdout'][0]['archives']:
 `repo_sizes_of(nick, repo_key)`, `store_repo_archive_sizes(nick, repo_key, archive, stats, archive_time=None)` (vrai si une ligne écrite),
 `drop_repo_archives(nick, repo_key, keep)`, `fill_archive_comments(nick, [(nom, commentaire)])` (lignes à commentaire NULL seulement) ; lecteurs : base
 ou table absente = résultat vide. `Storage -j` (`bh.storage(nick, as_json=True)`) : `repos[].repo_key` (empreinte du dépôt).
+Page Dépôt (1.0.234, story 123b) : `bh.depot(nick, measure=None, as_json=True)` (commande `Depot`, voir README ; `nick` : `None`/`'ALL'`/`'a,b'`, `measure` : nicks dont la `diff.db` est lue — `None` = ceux de `nick`,
+`''` = aucun ; rend 1 si un nick est en erreur ; nick inconnu : 1 par la bibliothèque, 2 par la CLI, qui le refuse avant) ; `bh._depot_collect(nick, measure)` rend le dict JSON ; lecteur `bh.db.repo_survey_read(nick, repo_key)` -> `(scanned_at ou None, [archives du relevé], dernière repo_stats ou None)`
+(base ou tables absentes : `(None, [], None)`, jamais une création ; erreur SQLite réelle levée) ; `BorgHelper._glob_expand(glob)` : motif à marqueurs développés ou `None`.
 
 ---
 

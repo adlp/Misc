@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- UI_VERSION: 1.34.0 -->
+<!-- UI_VERSION: 1.35.0 -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -104,6 +104,19 @@
   /* UI 1.27.0 (story 87b) : place libre du stockage (dernière mesure de fin de Bkp) et alerte */
   .storage-table tr.storage-space td{font-size:12px;border-top:none;padding-top:0;padding-left:22px}
   .storage-table .storage-alert{color:var(--danger);font-weight:600}
+  /* UI 1.35.0 (borgHelperWWW 1.43.0, story 123b) : page Dépôt */
+  .depot-table th[data-tri]{cursor:pointer;white-space:nowrap;user-select:none}
+  .depot-table th[data-tri]:focus{outline:2px solid var(--accent);outline-offset:-2px}
+  .depot-table th[aria-sort=ascending]::after{content:' ▲'}
+  .depot-table th[aria-sort=descending]::after{content:' ▼'}
+  .depot-table td.num{text-align:right;white-space:nowrap}
+  .depot-table td.nowrap{white-space:nowrap}
+  .depot-table td.cm{max-width:280px;word-break:break-word}
+  .depot-table .depot-sans{color:var(--warn);font-style:italic}
+  .depot-nicks td,.depot-nicks th{white-space:nowrap}
+  .depot-pager{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .depot-link,.depot-card-btn{color:var(--accent);text-decoration:none;font-size:12px;margin-left:8px}
+  a.depot-link:hover{text-decoration:underline}
   .spinner{display:inline-block;width:13px;height:13px;border:2px solid var(--border);
     border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;
     vertical-align:middle;margin-right:6px}
@@ -194,7 +207,8 @@
     <div class="card">
       <div class="machine-head">
         <h2 style="margin:0"><span id="detailTitle"></span> <span id="detailPlainBadge"></span></h2>
-        <button onclick="openBrowse()">🗂 Explorer l'arborescence</button>
+        <span><a class="depot-link" id="detailDepotLink" href="#" hidden>📦 Dépôt</a>
+        <button onclick="openBrowse()">🗂 Explorer l'arborescence</button></span>
       </div>
       <div class="pass-row">
         <label style="margin:0" for="detailPass">Passphrase (BORG_PASSPHRASE)</label>
@@ -314,6 +328,19 @@
 
   </section>
 
+  <!-- VIEW 7 : DÉPÔT (UI 1.35.0, story 123b) — lecture seule : archives vivantes du dépôt, nicks qui les couvrent -->
+  <section id="view-depot" hidden>
+    <button class="secondary copy-link-btn" title="Copier l'adresse de cette page (à partager : un collègue ayant les droits arrive directement ici)">🔗 Copier le lien</button>
+    <div class="card">
+      <div class="machine-head">
+        <h2 style="margin:0">📦 Dépôt</h2>
+        <button class="secondary" id="depotRefreshBtn">↻ Rafraîchir</button>
+      </div>
+      <div id="depotError" class="error"></div>
+      <div id="depotBody"></div>
+    </div>
+  </section>
+
   <!-- VIEW 6 : NOTIFICATIONS PUSH (Story 2c, spec-push-ui-prefs-json) -->
   <section id="view-notifications" hidden>
     <button class="secondary" onclick="showMachines()">← Serveurs</button>
@@ -404,6 +431,11 @@ const SPINNER='<span class="spinner"></span>Chargement…';
 const SS_KEY='bhww_apikey';
 const SS_PASS='bhww_passphrases';
 let currentNick=null;
+let currentDepot=null;   // UI 1.35.0 (story 123b) : repo_key de la page Dépôt
+let depotAvail=true;     // UI 1.35.0 : borgHelper >= 1.0.234 (/version) — sinon aucun lien vers la page Dépôt
+let storageRepoKeys={};  // UI 1.35.0 : nick (exposé) -> repo_key, lu de /storage
+let depotQ={page:1,tri:'date',ordre:'desc',nick:'',sans:false};   // tri, filtre et page de la page Dépôt (côté serveur)
+let depotLoadSeq=0;
 let currentActionId=null;
 let allowDestructive=true; // état réel connu après résolution de loadFooterVersions() ci-dessous
 let allowDownloads=true;
@@ -616,6 +648,7 @@ const versionsReady=(async function loadFooterVersions(){
     allowDownloads=!!v.allow_downloads;
     http10=v.http_version==='1.0';
     restoreEnabled=!!v.restore_enabled;
+    depotAvail=versionAtLeast(v.borghelper_version,[1,0,234]);   // UI 1.35.0 : borgHelper < 1.0.234 : pas de page Dépôt, aucun lien
     pushInfo={available:!!(v.push_available&&v.vapid_public_key),suspended:!!v.push_suspended,vapidKey:v.vapid_public_key||null,
               defaultDays:v.push_default_expiry_days||30,maxDays:v.push_max_expiry_days||3650};
     applyBadges();
@@ -686,7 +719,7 @@ function setPassphrase(nick,val){
 
 function showView(id){
   if(id!=='view-machines') stopFrontPoll();   // UI 1.30.0 (story 104d) : la relecture des cartes en recalcul ne suit pas hors de la liste
-  ['view-login','view-machines','view-detail','view-browse','view-history','view-notifications'].forEach(v=>{
+  ['view-login','view-machines','view-detail','view-browse','view-history','view-notifications','view-depot'].forEach(v=>{
     document.getElementById(v).hidden=(v!==id);
   });
   currentViewId=id;
@@ -696,7 +729,7 @@ function showView(id){
   document.getElementById('serversBtn').hidden=(id==='view-login'||id==='view-machines');
   document.getElementById('headerSub').textContent = id==='view-login' ? 'non connecté' :
     (id==='view-detail'||id==='view-browse'||id==='view-history' ? 'serveur : '+currentNick :
-     id==='view-notifications' ? 'notifications' : 'connecté');
+     id==='view-notifications' ? 'notifications' : id==='view-depot' ? 'dépôt' : 'connecté');
   updateNotifBtn();
 }
 
@@ -833,6 +866,8 @@ async function loadStorage(){
     errEl.textContent='Erreur : '+respError(r); listEl.textContent=''; return;
   }
   listEl.innerHTML=storageHtml(d);
+  storageRepoKeys=depotKeysByNick(d);   // UI 1.35.0 : liens des cartes et de la page d'un nick (après /storage, jamais attendus par la liste)
+  syncDepotLinks();
 }
 function storageHtml(d){
   const sz=v=>(typeof v==='number')?_fmtBytes(v):'—';
@@ -852,7 +887,7 @@ function storageHtml(d){
       if(s.alert===true) h+='<tr class="storage-space"><td colspan="6"><span class="storage-alert">⚠ stockage presque plein</span></td></tr>';   // UI 1.27.0
       repos.forEach(rp=>{
         const ns=Array.isArray(rp.nicks)?rp.nicks:[];
-        h+=`<tr class="storage-repo"><td colspan="2">${escapeHtml(rp.repo)} — ${ns.map(n=>escapeHtml(n)).join(', ')}</td>`
+        h+=`<tr class="storage-repo"><td colspan="2">${escapeHtml(rp.repo)} — ${ns.map(n=>escapeHtml(n)).join(', ')}${depotLinkHtml(rp.repo_key)}</td>`
           +`<td class="num">${escapeHtml(sz(rp.size))}</td>`
           +`<td colspan="3">${rp.size==null?'aucune mesure':'mesurée le '+escapeHtml(day(rp.measured_at))}</td></tr>`;
         h+=storageSpaceHtml(rp.space,rp.alert===true);   // UI 1.27.0 (story 87b, décision 8) : place de chaque dépôt
@@ -884,6 +919,215 @@ function storageSpaceHtml(sp,alert){
     :`Place inconnue depuis ${utc(sp.unknown_since||sp.measured_at)}`+(sp.reason?` (${sp.reason})`:'')+(lk?` — dernière mesure connue : ${phrase(lk)}`:'');
   return `<tr class="storage-space"><td colspan="6">${escapeHtml(txt)}${al}</td></tr>`;
 }
+
+// ── Page Dépôt (UI 1.35.0, borgHelperWWW 1.43.0, borgHelper 1.0.234, story 123b) ───────────────────────────────
+// Lecture seule : archives vivantes d'un dépôt (id = repo_key de /storage dans l'adresse, jamais l'hôte ni le chemin), nicks que
+// l'appelant lit seulement, « sans nick » et totaux du dépôt pour qui le serveur les accorde (d.admin, d.totals). Tri, filtre et pagination :
+// côté serveur (GET /repo). Tout texte du serveur (noms d'archive, commentaires, nicks) passe par escapeHtml.
+function versionAtLeast(v,min){
+  const m=/^(\d+)\.(\d+)\.(\d+)/.exec(String(v||''));
+  if(!m) return true;   // version illisible : lien proposé, la page dit « non disponible » si le serveur la refuse
+  for(let i=0;i<3;i++){ const a=+m[i+1]; if(a!==min[i]) return a>min[i]; }
+  return true;
+}
+function depotLinkHtml(key){
+  if(typeof key!=='string' || !/^[0-9a-f]{24}$/.test(key)) return '';
+  if(typeof depotAvail!=='undefined' && !depotAvail) return '';
+  return ` <a class="depot-link" href="/depot/${escapeAttr(key)}" data-depot="${escapeAttr(key)}" title="Page Dépôt : toutes les archives de ce dépôt">📦 Dépôt</a>`;
+}
+// nick (nom exposé) -> repo_key, d'après /storage (dépôts à repo_key : borgHelper >= 1.0.229)
+function depotKeysByNick(d){
+  const out={};
+  ((d&&d.storages)||[]).forEach(s=>(s.repos||[]).forEach(rp=>{
+    if(typeof rp.repo_key==='string') (rp.nicks||[]).forEach(n=>{ out[n]=rp.repo_key; });
+  }));
+  return out;
+}
+// Liens « 📦 Dépôt » des cartes et de la page d'un nick, posés APRÈS /storage (la liste des cartes ne l'attend jamais)
+function syncDepotLinks(){
+  Object.keys(machineCardsByNick||{}).forEach(nick=>{
+    const card=machineCardsByNick[nick]; if(!card || !card.isConnected) return;
+    let ex=card.querySelector('.depot-card-btn');
+    const key=storageRepoKeys[nick], html=depotLinkHtml(key);
+    if(!html){ if(ex) ex.remove(); return; }
+    if(ex){ if(ex.dataset && ex.dataset.depot===key) return; ex.remove(); }   // repo_key changé (BORG_REPO modifié) : lien refait
+    const box=card.querySelector('.machine-head > div'); if(!box) return;
+    const tmp=document.createElement('div'); tmp.innerHTML=html.trim();
+    const a=tmp.firstElementChild; a.classList.add('depot-card-btn'); a.classList.remove('depot-link');
+    box.insertBefore(a,box.firstChild);
+  });
+  const dl=document.getElementById('detailDepotLink');
+  if(dl){
+    const k=currentNick?storageRepoKeys[currentNick]:null;
+    dl.hidden=!(k && depotLinkHtml(k));
+    if(!dl.hidden){ dl.href='/depot/'+encodeURIComponent(k); dl.dataset.depot=k; }
+  }
+}
+function depotCols(){
+  // [clé de tri du serveur, titre, sens du premier clic]
+  return [['archive','Archive','asc'],['nick','Nick','asc'],['date','Date','desc'],['duree','Durée','desc'],['orig','Taille orig.','desc'],
+          ['compr','Comp.','desc'],['dedup','Dédup.','desc'],['nfiles','Fichiers','desc'],['ajoutes','Ajoutés','desc'],['modifies','Modifiés','desc'],
+          ['supprimes','Supprimés','desc'],['origine','Origine','asc']];
+}
+// Clic sur un titre : même colonne = sens inversé, autre colonne = son sens naturel ; retour page 1
+function depotNextSort(q,tri){
+  const c=depotCols().find(x=>x[0]===tri); if(!c) return q;
+  const ordre=q.tri===tri ? (q.ordre==='asc'?'desc':'asc') : c[2];
+  return Object.assign({},q,{tri,ordre,page:1});
+}
+function depotDate(v){ return v?String(v).slice(0,16).replace('T',' '):'—'; }   // heure de l'archive telle que borg la donne (sans fuseau)
+function depotRowHtml(r){
+  const sz=v=>(typeof v==='number')?_fmtBytes(v):'—';
+  const n=v=>(typeof v==='number')?String(v):'—';
+  const ch=v=>(typeof v==='number')?((r.files_approx?'~':'')+String(v)):'—';
+  const nick=r.sans_nick?'<em class="depot-sans" title="Aucun nick d\'aucun fichier de conf servi ne couvre cette archive">sans nick</em>'
+    :((r.nicks||[]).map(x=>escapeHtml(x)).join(', ')||'—');
+  const dd=typeof r.deduplicated_size==='number'?sz(r.deduplicated_size)+(r.dedup_kind==='today'?' †':''):'—';
+  return `<tr><td>${escapeHtml(r.archive)}</td><td>${nick}</td><td class="nowrap">${escapeHtml(depotDate(r.date))}</td>`
+    +`<td class="num">${escapeHtml(_fmtDuration(typeof r.duration==='number'?r.duration:null))}</td>`
+    +`<td class="num">${escapeHtml(sz(r.original_size))}</td><td class="num">${escapeHtml(sz(r.compressed_size))}</td><td class="num">${escapeHtml(dd)}</td>`
+    +`<td class="num">${escapeHtml(n(r.nfiles))}</td><td class="num">${escapeHtml(ch(r.files_added))}</td><td class="num">${escapeHtml(ch(r.files_modified))}</td>`
+    +`<td class="num">${escapeHtml(ch(r.files_removed))}</td><td>${escapeHtml(r.origin||'—')}</td><td class="cm">${escapeHtml(r.comment||'—')}</td></tr>`;
+}
+function depotTableHtml(d){
+  const th=depotCols().map(([k,t])=>{
+    const cur=d.tri===k;
+    return `<th data-tri="${escapeAttr(k)}" tabindex="0" role="columnheader" aria-sort="${cur?(d.ordre==='asc'?'ascending':'descending'):'none'}" title="Trier par cette colonne">${escapeHtml(t)}</th>`;
+  }).join('')+'<th>Commentaire</th>';
+  const rows=(d.rows||[]).map(depotRowHtml).join('');
+  return `<table class="depot-table"><thead><tr>${th}</tr></thead><tbody>${rows||'<tr><td colspan="13">Aucune archive.</td></tr>'}</tbody></table>`;
+}
+function depotPagerHtml(d){
+  const pg=d.page||1, pages=d.pages||1;
+  return `<div class="depot-pager"><button class="secondary depot-page-btn" data-page="${pg-1}"${pg<=1?' disabled':''}>← Précédente</button>`
+    +`<span>page ${escapeHtml(pg)} / ${escapeHtml(pages)} — ${escapeHtml(d.total||0)} archive${(d.total||0)>1?'s':''} (${escapeHtml(d.per_page||50)} par page)</span>`
+    +`<button class="secondary depot-page-btn" data-page="${pg+1}"${pg>=pages?' disabled':''}>Suivante →</button></div>`;
+}
+function depotFilterHtml(d,q){
+  const nicks=(d.nicks||[]).filter(x=>x.state==='ok');
+  const sel=q.sans?'__sans__':(q.nick||'');
+  const opt=(v,t)=>`<option value="${escapeAttr(v)}"${v===sel?' selected':''}>${escapeHtml(t)}</option>`;
+  return `<div class="field" style="max-width:320px"><label for="depotFilter">Filtrer par nick</label><select id="depotFilter" class="depot-filter">`
+    +opt('','Tous')+nicks.map(x=>opt(x.nick,x.nick)).join('')+(d.admin?opt('__sans__','sans nick'):'')+`</select></div>`;
+}
+// Dernier Prune d'un nick (/access prune_last, 125b) : date et gain mesuré — jamais un graphique en 123b
+function depotPruneText(pl){
+  if(!pl || !pl.state) return '—';
+  const dt=depotDate(pl.finished_at||pl.started_at);
+  if(pl.state==='running') return 'en cours';
+  if(pl.state==='interrupted') return `⚠ interrompu (${dt})`;
+  if(pl.state==='error'||pl.state==='refused') return `⚠ en échec (${dt})`;
+  const g=pl.gain;
+  return dt+' · '+(typeof g==='number'?(g>0?'gain −'+_fmtBytes(g):'gain '+_fmtBytes(g)):'gain inconnu');
+}
+function depotBkpText(bl){
+  if(!bl || !bl.started_at) return '—';
+  return depotDate((bl.finished_at||bl.started_at).replace(' ','T'))+(bl.result==='error'?' ⚠':'');
+}
+function depotSpaceText(sp){
+  if(!sp || typeof sp!=='object') return null;
+  const p=[];
+  if(typeof sp.free==='number') p.push(`${sp.approx?'~':''}${_fmtBytes(sp.free)} libres`+(typeof sp.size==='number'?` sur ${sp.approx?'~':''}${_fmtBytes(sp.size)}`:''));
+  if(typeof sp.pct==='number') p.push(`${Math.round(sp.pct)} % occupé`);
+  if(typeof sp.days_left==='number') p.push(`~${Math.round(sp.days_left)} j restants`);
+  return p.length?p.join(', '):'inconnue';
+}
+function depotHeaderHtml(d,acc){
+  const an=(acc&&acc.nicks)||{};
+  let h='';
+  h+=d.scanned_at?`<p class="hint">Relevé du dépôt du ${escapeHtml(fmtUtc(d.scanned_at))} — refait à chaque Index d'un nick de ce dépôt.</p>`
+    :'<p class="hint">Aucun relevé : il sera fait au prochain Index.</p>';
+  if(d.unmeasured>0) h+=`<p class="hint">Tailles non encore mesurées : ${escapeHtml(d.unmeasured)} archive${d.unmeasured>1?'s':''} (mesurées en fond ou à l'Index du nick).</p>`;
+  const nicks=d.nicks||[];
+  if(nicks.length){
+    h+='<div style="overflow-x:auto"><table class="depot-nicks"><thead><tr><th>Nick</th><th>Archives</th><th>Plus ancienne</th><th>Plus récente</th>'
+      +'<th>Dernier Bkp</th><th>Dernier Prune</th><th>Taille orig.</th><th>Dédup. à la création</th></tr></thead><tbody>';
+    nicks.forEach(x=>{
+      const a=an[x.nick]||{};
+      if(x.state==='encrypted'){
+        h+=`<tr><td>${escapeHtml(x.nick)}</td><td colspan="7"><em>base chiffrée : passphrase absente du rc</em></td></tr>`; return;
+      }
+      if(x.state==='error'){
+        h+=`<tr><td>${escapeHtml(x.nick)}</td><td colspan="7"><em class="nick-err">${escapeHtml(x.error||'base illisible')}</em></td></tr>`; return;
+      }
+      const sz=v=>(typeof v==='number'&&v>0)?_fmtBytes(v):'—';
+      h+=`<tr><td>${escapeHtml(x.nick)}</td><td class="num">${escapeHtml(x.archives)}</td><td>${escapeHtml(depotDate(x.oldest))}</td><td>${escapeHtml(depotDate(x.newest))}</td>`
+        +`<td>${escapeHtml(depotBkpText(a.bkp_last))}</td><td>${escapeHtml(depotPruneText(a.prune_last))}</td>`
+        +`<td class="num">${escapeHtml(sz(x.original_size))}</td><td class="num">${escapeHtml(sz(x.deduplicated_size))}</td></tr>`;
+    });
+    h+='</tbody></table></div>';
+  }
+  const t=d.totals;
+  if(t){
+    const l=[];
+    l.push(`Archives : ${escapeHtml(d.archives_total)}${t.oldest?` (de ${escapeHtml(depotDate(t.oldest))} à ${escapeHtml(depotDate(t.newest))})`:''}`);
+    const size=typeof t.size==='number'?t.size:t.unique_csize;
+    if(typeof size==='number') l.push(`Taille dédupliquée : ${escapeHtml(_fmtBytes(size))}`+(t.size_measured_at?` (mesurée le ${escapeHtml(String(t.size_measured_at).slice(0,10))})`:''));
+    if(typeof t.ratio==='number') l.push(`Ratio de déduplication : ×${escapeHtml(t.ratio)}`);
+    if(typeof t.growth_per_month==='number') l.push(`Croissance : ${t.growth_per_month<0?'':'+'}${escapeHtml(_fmtBytes(t.growth_per_month))}/mois`);
+    const sp=depotSpaceText(t.space); if(sp) l.push(`Place : ${escapeHtml(sp)}`+(t.alert===true?' <span class="storage-alert">⚠ stockage presque plein</span>':''));
+    h+=`<p style="margin:12px 0 0">${l.join(' · ')}</p>`;
+  }
+  return h;
+}
+function depotLegendHtml(){
+  return '<p class="hint">† : taille unique aujourd\'hui (non mesurée à la création : place que cette archive seule occupe maintenant). Sans †, la taille dédupliquée est celle de la création de l\'archive. '
+    +'« — » : non mesurée ou sans objet (durée, fichiers ajoutés / modifiés / supprimés : archives d\'un nick seulement). « ~ » : compte incertain. '
+    +'La date de l\'archive est celle de borg (heure du serveur de sauvegarde).</p>';
+}
+function openDepot(id){
+  currentDepot=id;
+  depotQ={page:1,tri:'date',ordre:'desc',nick:'',sans:false};
+  document.getElementById('depotError').textContent='';
+  document.getElementById('depotBody').innerHTML=SPINNER;
+  showView('view-depot');
+  loadDepot();
+}
+async function loadDepot(retried){
+  const seq=++depotLoadSeq, id=currentDepot, q=depotQ;
+  const err=document.getElementById('depotError'), body=document.getElementById('depotBody');
+  err.textContent='';
+  const r=await apiCall('GET','/repo',{id,page:q.page,tri:q.tri,ordre:q.ordre,nick:q.nick||undefined,sans_nick:q.sans?'true':undefined},false);
+  if(seq!==depotLoadSeq || id!==currentDepot) return;   // une navigation plus récente a eu lieu entre-temps
+  if(r.httpStatus===401) return;
+  if(r.httpStatus===404 && r.detail==='Not Found'){ err.textContent='Page non disponible : borgHelperWWW trop ancien.'; body.innerHTML=''; return; }
+  if(r.httpStatus===404){ err.textContent='Dépôt inconnu ou inaccessible avec vos droits.'; body.innerHTML=''; return; }
+  if(r.httpStatus===501){ err.textContent=respError(r,'non disponible (borgHelper trop ancien)'); body.innerHTML=''; return; }
+  let d=null;
+  try{ d=JSON.parse(r.stdout||''); }catch(e){ d=null; }
+  if(!d || typeof d!=='object' || !Array.isArray(d.rows)){ err.textContent='Erreur : '+respError(r); body.innerHTML=''; return; }
+  // filtre devenu sans objet (nick plus lisible ou plus « ok », « sans nick » sans être admin) : filtre vidé, rechargé une fois
+  if(!retried && ((q.nick && !(d.nicks||[]).some(x=>x.nick===q.nick && x.state==='ok')) || (q.sans && !d.admin))){
+    depotQ=Object.assign({},q,{nick:'',sans:false,page:1}); return loadDepot(true);
+  }
+  if(d.errors && d.errors['*']) err.textContent='⚠ '+d.errors['*'];
+  depotQ=Object.assign({},q,{page:d.page||q.page});   // page bornée par le serveur
+  body.innerHTML=depotHeaderHtml(d,myAccess)+depotFilterHtml(d,depotQ)+'<div style="overflow-x:auto">'+depotTableHtml(d)+'</div>'+depotPagerHtml(d)+depotLegendHtml();
+}
+document.getElementById('depotBody').addEventListener('click',e=>{
+  const th=e.target.closest('th[data-tri]');
+  if(th){ depotQ=depotNextSort(depotQ,th.dataset.tri); loadDepot(); return; }
+  const pb=e.target.closest('.depot-page-btn');
+  if(pb && !pb.disabled){ depotQ=Object.assign({},depotQ,{page:+pb.dataset.page}); loadDepot(); }
+});
+document.getElementById('depotBody').addEventListener('keydown',e=>{
+  if(e.key!=='Enter' && e.key!==' ') return;
+  const th=e.target.closest('th[data-tri]');
+  if(th){ e.preventDefault(); depotQ=depotNextSort(depotQ,th.dataset.tri); loadDepot(); }
+});
+document.getElementById('depotBody').addEventListener('change',e=>{
+  if(!e.target.classList.contains('depot-filter')) return;
+  const v=e.target.value;
+  depotQ=Object.assign({},depotQ,{page:1,nick:(v&&v!=='__sans__')?v:'',sans:v==='__sans__'});
+  loadDepot();
+});
+document.getElementById('depotRefreshBtn').addEventListener('click',()=>{ if(currentDepot) loadDepot(); });
+// liens vers la page Dépôt (Stockages, cartes, page d'un nick) : clic simple = navigation dans la page ; Ctrl/Maj/Cmd-clic : l'adresse s'ouvre ailleurs
+document.addEventListener('click',e=>{
+  const a=e.target.closest('a[data-depot]');
+  if(!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+  e.preventDefault(); openDepot(a.dataset.depot);
+});
 
 let machinesLoadSeq=0;
 // Message de la liste des serveurs AJOUTÉ (une ligne de plus), jamais en remplacement d'un message déjà posé (« Serveur inconnu… »,
@@ -1119,6 +1363,7 @@ function drawMachineList(nicks,summary,states,lives){
   }
   machineCardsByNick={};
   Array.from(listEl.querySelectorAll('.machine-card')).forEach((card,i)=>{ machineCardsByNick[order[i]]=card; });
+  syncDepotLinks();   // UI 1.35.0 : « 📦 Dépôt » des cartes, si /storage est déjà lu (sinon posé à son arrivée)
   const jumpLink=(nick,label)=>
     `<a href="#" class="jump-link${errFlags[nick]?' jump-err':''}" data-nick="${escapeAttr(nick)}"`
     +(label===undefined?`>${escapeHtml(nick)}</a>`:` title="${escapeAttr(nick)}">${escapeHtml(label)}</a>`);
@@ -1259,6 +1504,7 @@ async function reloadMachineCard(nick){
   // UI 1.25.0 : titre tel que la liste l'a dessiné (nick nu en mode dossier), jamais relu sur un /access plus récent
   const tmp=document.createElement('div'); tmp.innerHTML=machineCardHtml(nick,s,!!getPassphrase(nick),isErr,machineCardLabels[nick],e.state==='stale',e.state!=='ok' ? liveNote(e.live) : '').trim();
   const card=tmp.firstElementChild; old.replaceWith(card); machineCardsByNick[nick]=card;
+  syncDepotLinks();
   syncMachineErr(nick,card,isErr);
   if(e.state!=='ok' && !bkpLive(e.live)) addFrontPoll(nick);
 }
@@ -2048,6 +2294,7 @@ function openMachine(nick){
   document.getElementById('actionPanel').innerHTML='<p class="hint">Choisir une action à gauche.</p>';
   currentActionId=null;
   showView('view-detail');
+  syncDepotLinks();   // UI 1.35.0 : lien « 📦 Dépôt » de la page du nick (repo_key de /storage, s'il est déjà lu)
   probePullNicks(nick);   // UI 1.28.0 (revue 1 row 2, revue 2 row 30) : page détail (lien direct compris) — ce nick seul, sans attendre /access
 }
 
@@ -2834,6 +3081,7 @@ function routePath(st){
     case 'view-detail': return '/serveur/'+e(st.nick);
     case 'view-history': return '/historique/'+e(st.nick);
     case 'view-notifications': return '/notifications';
+    case 'view-depot': return '/depot/'+e(st.depot);   // UI 1.35.0 : l'id est le repo_key (jamais l'hôte ni le chemin du dépôt)
     case 'view-browse':
       return '/explorer/'+e(st.nick)
         +(st.path?'/'+String(st.path).split('/').filter(Boolean).map(e).join('/'):'')
@@ -2852,6 +3100,7 @@ function pageTitle(st){
     case 'view-detail': return '🖥 '+st.nick+' — '+app;
     case 'view-history': return '📜 '+st.nick+' — Historique — '+app;
     case 'view-notifications': return '🔔 Notifications — '+app;
+    case 'view-depot': return '📦 Dépôt '+String(st.depot||'').slice(0,8)+' — '+app;
     case 'view-browse':
       return '🗂 '+st.nick+':/'+String(st.path||'').split('/').filter(Boolean).join('/')
         +(st.changes?' ('+st.changes.from+' → '+st.changes.to+')':st.archive?' @ '+st.archive:'')+' — '+app;
@@ -2867,6 +3116,7 @@ function parseRoute(pathname,search){
   if(head==='serveur' && nick && segs.length===2) return {view:'view-detail',nick};
   if(head==='historique' && nick && segs.length===2) return {view:'view-history',nick};
   if(head==='notifications' && segs.length===1) return {view:'view-notifications'};
+  if(head==='depot' && nick && segs.length===2) return {view:'view-depot',depot:nick};   // champ `depot`, jamais `nick` : applyRoute ne contrôle pas un nick
   if(head==='explorer' && nick){
     const q=new URLSearchParams(search||''), from=q.get('depuis'), to=q.get('jusqua');
     const changes=(from&&to)?{from,to}:null;   // les deux bornes ou rien (UI 1.16.0)
@@ -2878,7 +3128,7 @@ function parseRoute(pathname,search){
 let routeApplying=false;  // vrai pendant qu'une adresse est rejouée : aucune nouvelle entrée d'historique
 let routeSeq=0;           // numéro de la dernière application d'adresse / navigation utilisateur
 function currentRouteState(){
-  return {view:currentViewId,nick:currentViewId==='view-browse'?browseNick:currentNick,
+  return {view:currentViewId,nick:currentViewId==='view-browse'?browseNick:currentNick,depot:currentDepot,
           path:browsePath,archive:browseArchive,changes:browseChanges};
 }
 function currentRoutePath(){ return routePath(currentRouteState()); }
@@ -2932,6 +3182,7 @@ async function applyRoute(seed){
     switch(r.view){
       case 'view-detail': openMachine(r.nick); break;
       case 'view-history': openHistory(r.nick); break;
+      case 'view-depot': openDepot(r.depot); break;
       case 'view-notifications': openNotifications(); break;
       case 'view-browse':
         currentNick=r.nick; browseNick=r.nick; browsePath=r.path; browseArchive=r.archive; browseChanges=r.changes;

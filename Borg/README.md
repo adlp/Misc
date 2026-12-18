@@ -1308,10 +1308,10 @@ borgHelper -H <commande>    # fiche d'une commande : syntaxe, options, descripti
 borgHelper -v               # version
 ```
 
-Aide (1.0.206) — `-h` liste les 37 commandes (1.0.208 : + Storage), une ligne chacune, en sept groupes : **SAUVEGARDE** (Init, Bkp, Prune ⚡,
+Aide (1.0.206) — `-h` liste les 38 commandes (1.0.208 : + Storage ; 1.0.234 : + Depot), une ligne chacune, en sept groupes : **SAUVEGARDE** (Init, Bkp, Prune ⚡,
 DelBkp ⚡, Key, BkpReconcile), **CONSULTATION ET RESTAURATION** (Stats, LstBkp, LstBkpFls, DiffBkp, Mount, UMount, Restore),
 **INDEX ET RECHERCHE** (Index, Search, FileHist, TreeHist, TreeFind, DuIdx, IdxTop, DiffTop), **RAPPORTS ET ÉTAT** (Report,
-Status, RepoHistory, ArchiveHistory, Storage), **BASES LOCALES** (CacheInfo, CacheClean, IdxPurge ⚡, BorgCleanup, DbStatus, DbEncrypt,
+Status, RepoHistory, ArchiveHistory, Storage, Depot), **BASES LOCALES** (CacheInfo, CacheClean, IdxPurge ⚡, BorgCleanup, DbStatus, DbEncrypt,
 DbDecrypt, DbRekey), **CONNEXION** (Login), **DIAGNOSTIC** (CodecSelfTest, PerfBench) ; ⚡ = la commande supprime des
 données. `-H <commande>` affiche sa fiche : syntaxe, options (une par ligne), description, 2 à 4 exemples commentés. Nom
 insensible à la casse ; les anciens noms `ListBkp`, `ListBkpFiles`, `listbkpfls` sont acceptés. `-h` et une fiche
@@ -3074,6 +3074,30 @@ relance de `borgHelper` ; elle n'est jamais gardée si elle porte une erreur (co
 SES nicks lisibles), jamais celle d'un autre ; **en mémoire seulement, 5 min** (refaite à la requête suivante) ; ensembles demandés dans les 10 dernières minutes rafraîchis en fond par le watcher
 SEULEMENT quand l'empreinte de leurs nicks change (jamais de lancement sans lecteur).
 
+### `Depot`
+Archives vivantes de chaque dépôt (1.0.234, story 123b) — **sans jamais lancer borg, ssh ni df** : le relevé du dépôt entier fait à chaque Index
+(`repo_archive`, 1.0.229) et les mesures des nicks. Destinée à `GET /repo` de borgHelperWWW (page Dépôt de l'UI).
+
+```bash
+borgHelper -c Depot                          # tous les nicks que -n ALL énumère (section à clé ALL exclue, comme le relevé 123a) : un dépôt par ligne (texte)
+borgHelper -c Depot -n a -j                  # JSON : archives du dépôt de a, nicks du rc qui les couvrent, mesures
+borgHelper -c Depot -n ALL -N a,b -j         # tous les dépôts, mesures (diff.db) des seuls nicks a et b
+```
+
+| Option | Description |
+|--------|-------------|
+| `-n <nick1,nick2>` / `-n ALL` | Nicks dont les dépôts sont rendus (sans `-n` : `ALL`, comme `Storage`) ; `ALL` = tous les nicks que `-n ALL` énumère (section à clé `ALL` exclue, comme le relevé 123a), mais une section à clé `ALL` se nomme (`-n sx`) ; la couverture (`covered`) est toujours calculée avec TOUS les nicks du rc |
+| `-N <nicks>` | Nicks dont la `diff.db` est lue (défaut : ceux de `-n` ; `-N ''` : aucune — durée et ajoutés/modifiés/supprimés absents ; sans `-j` ni `-N` : aucune) ; un nom inconnu du rc est une erreur (comme `-n`) |
+| `-j` | JSON `{borghelper_version, wild, repos:[{repo_key, scanned_at, nicks:[{nick, state, pattern, stat}], archives:[…]}], errors}` |
+
+Un dépôt = un `repo_key` (l'empreinte de `Storage -j`). `scanned_at` : relevé le plus récent des nicks du rc qui le portent ; une archive absente de CE
+relevé est retirée (revue 123a #34) ; tailles manquantes reprises d'une autre copie à `archive_time` égal. `nicks[].state` : `ok`, `encrypted` (base chiffrée,
+passphrase absente du rc : jamais une exception ; ses mesures ne sont pas lues), `error` (base illisible, passphrase fausse) ; `pattern` : GLOB_ARCH développé
+(`null` : couvre tout — nick sans filtre, motif ininterprétable, tunnel non résolu). Par archive : `covered_by` (nicks du rc dont le motif la couvre), `covered`
+(`false` : « sans nick » dans ce rc ; `wild` : un nick du rc d'identité illisible couvre tout), `own` (mesures du premier nick mesuré qui la couvre : durée,
+`files_added/modified/removed/approx`, tailles de création) et `dedup_kind` (`creation`, `today` : « unique aujourd'hui » : taille du relevé, non mesurée à la création — archive couverte ou non —, `null`).
+Nick de `-n` inconnu : code 2 en CLI (code 1 par la bibliothèque, comme `-N` inconnu) ; `error` d'un nick **ou d'un nick du même dépôt** (history.db illisible : `survey_error`, nick nommé dont l'identité du dépôt est illisible) : code 1, les autres rendus. `dedup_kind` `today` : archive que le motif d'aucun nick ne couvre ; `creation` : taille de création du nick.
+
 ---
 
 
@@ -4161,6 +4185,15 @@ répété dans l'en-tête et le pied de page — visible sur toutes les pages.
    (dépôts, taille, croissance, par mois, depuis la première mesure et durée en jours) et une par dépôt (nicks, taille, date
    de mesure ou « aucune mesure »), erreurs par nick (ou par fichier de conf en échec, `préfixe:*`) dessous — `GET /storage`, seulement les nicks que l'appelant peut lire
    (mode dossier : une seule vue, noms `préfixe:nick`) ; masqué face à un serveur plus ancien. Voir [`Storage`](#storage).
+   Page **📦 Dépôt** (UI ≥ 1.35.0, borgHelperWWW ≥ 1.43.0, borgHelper ≥ 1.0.234 ; `/depot/<id>`, id = `repo_key` de `/storage`, jamais l'hôte ni le chemin) :
+   lien « 📦 Dépôt » sous chaque dépôt de Stockages, sur les cartes et sur la page d'un serveur (posés après `/storage`, absents face à un borgHelper plus
+   ancien). Contenu : fraîcheur (« Relevé du … » — « Aucun relevé : il sera fait au prochain Index »), une ligne par nick lisible (archives, plus ancienne et plus
+   récente, dernier Bkp, dernier Prune avec son gain mesuré — d'après `/access`, aucun graphique —, tailles ; « base chiffrée : passphrase absente du rc »),
+   totaux du dépôt (taille dédupliquée, ratio, croissance, place) **seulement pour qui lit tous les nicks du dépôt**, filtre par nick, tableau de toutes les
+   archives vivantes (nom, nick, date, durée, tailles, fichiers, ajoutés/modifiés/supprimés, origine, commentaire) triable au clic (`aria-sort`, clavier), 50 par
+   page, `†` = taille « unique aujourd'hui » (non mesurée à la création : archive hors de tout nick, ou d'un nick sans mesure) ; archives **sans nick** (aucun nick d'aucun fichier de conf servi ne les couvre :
+   borgmatic, à la main) visibles et filtrables par l'**admin de tous les nicks du dépôt** seulement (sans groupes : tout le monde). Noms d'archive et
+   commentaires échappés. Voir [`Depot`](#depot) et `GET /repo`.
    UI ≥ 1.27.0 (borgHelperWWW ≥ 1.34.0, borgHelper ≥ 1.0.209) : « ⚠ stockage presque plein » sous un stockage en alerte et,
    sous chaque dépôt mesuré, ligne « Place : 92 % occupé, 150.00 GB libres sur 1.88 TB, ~12 j restants — df ssh, 2026-10-20
    12:03 UTC » (« ~ » : capacité déclarée ; place inconnue : « depuis », sa raison et la dernière mesure connue) ; la carte d'un
@@ -4580,6 +4613,7 @@ elle serait resservie sans nouvel essai de migration.
 | GET | `/repohistory` | RepoHistory | ✓ |
 | GET | `/archivehistory` | ArchiveHistory | ✓ |
 | GET | `/storage` | Storage -j *(1.33.0 : sans `nick` — nicks que l'appelant peut lire seulement ; voir [`Storage`](#storage) ; 1.37.0 : vue gardée en facette)* | |
+| GET | `/repo` | Depot -n ALL -N <nicks lisibles> -j *(1.43.0 : `id` = `repo_key`, `page`, `tri`, `ordre`, `nick`, `sans_nick` ; un lancement par rc ; archives des nicks que l'appelant lit seulement, « sans nick » et totaux selon ses droits ; voir [`Depot`](#depot))* | |
 | GET | `/frontpage` | *(aucune commande lancée : facettes `Report -o -j --summary` gardées par nick, voir [Page de garde : `/frontpage`](#page-de-garde--frontpage))* | |
 | POST | `/idxpurge` | IdxPurge ⚡ | |
 | POST | `/push/subscribe` | *(aucune — spécifique à borgHelperWWW, voir [Notifications push](#notifications-push))* | |
